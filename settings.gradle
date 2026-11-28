@@ -10,6 +10,8 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        // Xposed API 82 is not on Maven Central; it lives here.
+        maven { url 'https://api.xposed.info/' }
     }
 }
 rootProject.name = 'xr-script-capture'
