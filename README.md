@@ -37,13 +37,21 @@ XR 的类运行在 `LspModuleClassLoader` 下，模块自身看不到它们，�
 3. 在 XR 里跑一轮任务（或等它自己定时跑）。
 4. 打开「XR脚本抓取」App：点「刷新」看列表，点一条查看全文。
    - 首次打开需要授予「所有文件访问权限」（Android 13 读该目录必需），按提示去设置里开。
-   - `.bin` 文件是字节码不是源码，查看页只显示前 4KB 的 hex。想看可读的反汇编，跑 `tools/pull-and-disassemble.py`（见下），它会把 `.dis.txt` 推回手机，App 里打开就能看。
+   - 顶部有一排后缀筛选：全部 / .js / .bin / .dis.txt / 触发。
+   - 点一个 `.bin` 会弹出选择：**解码查看**（本机直接反汇编成可读代码，存成同名
+     `.dis.txt`，下次点开直接看）或查看原始 hex。`.dis.txt` 是文本，点开直接看全文。
 5. 不需要时点「清空」删除全部抓取。
 
 ## 反汇编（字节码 → 可读代码）
 
 XR 下发的脚本以 QuickJS 字节码形式执行，`execute(byte[])` 抓到的 `.bin` 就是它。
-`tools/` 里有配套的反汇编工具（纯 Python，不用装 QuickJS）：
+有两条路可以把它变成可读代码：
+
+**（1）手机上直接解码（v1.4 起，推荐）：**列表里点一个 `.bin` →「解码查看」，
+反汇编器（`QbcDisassembler.java`，`tools/qbc_dis.py` 的纯 Java 移植，输出与
+Python 版逐字节一致）就在手机上跑，几十毫秒出结果，存成同名 `.dis.txt`。
+
+**（2）本机批量处理：**`tools/` 里有配套的 Python 工具：
 
 ```sh
 python3 tools/pull-and-disassemble.py
@@ -51,7 +59,8 @@ python3 tools/pull-and-disassemble.py
 
 它做三件事：从测试机把 `XRScriptCapture/` 拉回 `captures/`；把新出现的 `.bin`
 反汇编成同名 `.dis.txt`；再把 `.dis.txt` 推回手机，App 里直接打开就能看。
-已经反汇编过的不重复做。也可以只对单个文件跑：
+已经反汇编过的不重复做。App 的列表会把目录扫描和索引合并显示，所以推回来的
+`.dis.txt` 不用进索引也能在列表里看到。也可以只对单个文件跑：
 
 ```sh
 python3 tools/qbc_dis.py xxx.bin xxx.dis.txt
