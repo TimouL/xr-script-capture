@@ -40,6 +40,11 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  * are logged as proof the hooks execute, already-loaded classes are also
  * looked up through every thread's context classloader, and every log line
  * is mirrored to status.log for the app's diagnostics view.
+ *
+ * v1.4: the choke-point "saw ..." lines now fire only for the six target
+ * classes (before, every short obfuscated name flooded status.log with
+ * hundreds of lines). The bytecode disassembler moved into the app itself
+ * (QbcDisassembler), so a .bin can be decoded on-device from the list.
  */
 public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
@@ -130,15 +135,6 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         return false;
     }
 
-    /** Short single-segment names (obfuscated module classes like p01, qj3). */
-    private static boolean isShortName(String name) {
-        if (name == null || name.length() > 6 || name.indexOf('.') >= 0
-                || name.indexOf('$') >= 0 || name.indexOf('/') >= 0) {
-            return false;
-        }
-        return name.matches("[a-z][a-z0-9]*");
-    }
-
     private static void noteLoader(ClassLoader loader) {
         if (loader == null || !isHostProcess()) {
             return;
@@ -193,7 +189,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                                     if (n <= 3) {
                                         log("loadClass fired #" + n + ": " + clazz.getName());
                                     }
-                                    if (isShortName(clazz.getName())) {
+                                    if (isTarget(clazz.getName())) {
                                         log("saw loadClass " + clazz.getName() + " via "
                                                 + param.thisObject.getClass().getName());
                                     }
@@ -223,7 +219,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                                 }
                                 Class<?> clazz = (Class<?>) param.getResult();
                                 if (clazz != null) {
-                                    if (isShortName(clazz.getName())) {
+                                    if (isTarget(clazz.getName())) {
                                         log("saw findClass " + clazz.getName() + " via "
                                                 + param.thisObject.getClass().getName());
                                     }
@@ -252,7 +248,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                                 }
                                 Class<?> clazz = (Class<?>) param.getResult();
                                 if (clazz != null) {
-                                    if (isShortName(clazz.getName())) {
+                                    if (isTarget(clazz.getName())) {
                                         log("saw loadClassBinaryName " + clazz.getName());
                                     }
                                     noteLoader((ClassLoader) param.args[1]);
@@ -306,7 +302,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                                 }
                                 Class<?> clazz = (Class<?>) param.getResult();
                                 if (clazz != null) {
-                                    if (isShortName(clazz.getName())) {
+                                    if (isTarget(clazz.getName())) {
                                         log("saw defineClass " + clazz.getName() + " via "
                                                 + param.thisObject.getClass().getName());
                                     }
