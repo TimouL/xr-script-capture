@@ -1,8 +1,13 @@
 package com.tim.xrscriptcapture;
 
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Set;
 
+import dalvik.system.BaseDexClassLoader;
+import dalvik.system.DexFile;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.IXposedHookZygoteInit;
 import de.robv.android.xposed.XC_MethodHook;
@@ -14,18 +19,21 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  * LSPosed module entry: captures XRadiant cloud-delivered JS scripts.
  *
  * Scope: com.eg.android.AlipayGphone only (see xposedscope in the manifest).
- * XR's classes live under LspModuleClassLoader, invisible to this module's own
- * loader, so we watch ClassLoader.loadClass and install the real hooks the
- * moment each target class is loaded. Every hook body is guarded so a failure
- * can never crash the host app.
+ * XR's classes live under a child classloader, invisible to this module's own
+ * loader and to the app loader, so we watch the class-loading choke points
+ * and install the real hooks the moment each target class is defined. Every
+ * hook body is guarded so a failure can never crash the host app.
  *
- * v1.1 fix: the loadClass hook used to be installed only in
- * handleLoadPackage, which runs AFTER other modules' handleLoadPackage. XR
- * loads its engine classes eagerly at startup, so by the time our hook was
- * installed p01/qj3/rj3/QuickJSContext were already loaded and loadClass
- * never fired for them again (v1.0 captured nothing). The hook is now
- * installed in initZygote, which runs before any module's handleLoadPackage,
- * plus a proactive findClass attempt at attach and delayed retries.
+ * v1.1 history: hooking only ClassLoader.loadClass (installed in
+ * handleLoadPackage, then in initZygote) captured nothing — the six target
+ * classes were never seen by loadClass nor by findClass(appLoader), even
+ * while XR ran task rounds. Either XR loads its engine before our hook is
+ * installed, or its loader bypasses ClassLoader.loadClass. v1.2 therefore
+ * watches every choke point (loadClass, findClass, loadClassBinaryName,
+ * forName, defineClass) and, whenever any of them fires with a foreign
+ * loader, tries to resolve the targets through that loader (loader
+ * discovery). Short obfuscated class names are logged so the loading
+ * pattern is visible in the LSPosed log.
  */
 public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
@@ -44,12 +52,17 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
     };
 
     private static final Set<String> hooked = new HashSet<>();
-    private static volatile boolean loadClassHookInstalled = false;
+    private static final Set<ClassLoader> triedLoaders =
+            Collections.newSetFromMap(new IdentityHashMap<ClassLoader, Boolean>());
+    private static volatile boolean hooksInstalled = false;
     private static volatile Boolean isHostProcess = null;
+
+    /** Re-entry guard: our own loader-discovery calls must not re-trigger us. */
+    private static final ThreadLocal<Boolean> inDiscovery = new ThreadLocal<Boolean>();
 
     @Override
     public void initZygote(IXposedHookZygoteInit.StartupParam startupParam) {
-        installLoadClassHook();
+        installChokePointHooks();
     }
 
     @Override
@@ -58,7 +71,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             return;
         }
         log("attached to " + lpparam.packageName + " (pid " + android.os.Process.myPid() + ")");
-        installLoadClassHook();
+        installChokePointHooks();
         hookAlreadyLoaded(lpparam.classLoader);
         scheduleRetry(lpparam.classLoader);
     }
@@ -84,33 +97,201 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         return host;
     }
 
-    /** Install the ClassLoader.loadClass watcher once per process. */
-    private static synchronized void installLoadClassHook() {
-        if (loadClassHookInstalled) {
+    private static boolean isTarget(String name) {
+        for (String t : TARGETS) {
+            if (t.equals(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Short single-segment names (obfuscated module classes like p01, qj3). */
+    private static boolean isShortName(String name) {
+        if (name == null || name.length() > 6 || name.indexOf('.') >= 0
+                || name.indexOf('$') >= 0 || name.indexOf('/') >= 0) {
+            return false;
+        }
+        return name.matches("[a-z][a-z0-9]*");
+    }
+
+    private static void noteLoader(ClassLoader loader) {
+        if (loader == null || !isHostProcess()) {
             return;
         }
-        loadClassHookInstalled = true;
+        if (!triedLoaders.add(loader)) {
+            return; // already tried this loader
+        }
+        log("discovered loader " + loader.getClass().getName() + "@"
+                + Integer.toHexString(System.identityHashCode(loader)));
+        if (Boolean.TRUE.equals(inDiscovery.get())) {
+            return;
+        }
+        inDiscovery.set(Boolean.TRUE);
+        try {
+            for (String name : TARGETS) {
+                if (hooked.contains(name)) {
+                    continue;
+                }
+                try {
+                    Class<?> clazz = Class.forName(name, false, loader);
+                    log("resolved " + name + " via discovered loader");
+                    maybeHookClass(clazz);
+                } catch (Throwable ignored) {
+                }
+            }
+        } finally {
+            inDiscovery.set(Boolean.FALSE);
+        }
+    }
+
+    /** Install all class-loading choke-point hooks once per process. */
+    private static synchronized void installChokePointHooks() {
+        if (hooksInstalled) {
+            return;
+        }
+        hooksInstalled = true;
+
+        // 1. ClassLoader.loadClass(String, boolean)
         try {
             XposedHelpers.findAndHookMethod(ClassLoader.class, "loadClass",
                     String.class, boolean.class, new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
                             try {
-                                if (!isHostProcess()) {
+                                if (!isHostProcess()
+                                        || Boolean.TRUE.equals(inDiscovery.get())) {
                                     return;
                                 }
                                 Class<?> clazz = (Class<?>) param.getResult();
                                 if (clazz != null) {
+                                    if (isShortName(clazz.getName())) {
+                                        log("saw loadClass " + clazz.getName() + " via "
+                                                + param.thisObject.getClass().getName());
+                                    }
+                                    noteLoader((ClassLoader) param.thisObject);
                                     maybeHookClass(clazz);
                                 }
                             } catch (Throwable ignored) {
                             }
                         }
                     });
-            log("loadClass hook installed");
+            log("hook installed: ClassLoader.loadClass");
         } catch (Throwable t) {
-            log("failed to hook ClassLoader.loadClass: " + t);
-            loadClassHookInstalled = false;
+            log("hook ClassLoader.loadClass failed: " + t);
+        }
+
+        // 2. BaseDexClassLoader.findClass(String) — every dex class definition
+        // passes through here even when loadClass is overridden.
+        try {
+            XposedHelpers.findAndHookMethod(BaseDexClassLoader.class, "findClass",
+                    String.class, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                if (!isHostProcess()
+                                        || Boolean.TRUE.equals(inDiscovery.get())) {
+                                    return;
+                                }
+                                Class<?> clazz = (Class<?>) param.getResult();
+                                if (clazz != null) {
+                                    if (isShortName(clazz.getName())) {
+                                        log("saw findClass " + clazz.getName() + " via "
+                                                + param.thisObject.getClass().getName());
+                                    }
+                                    noteLoader((ClassLoader) param.thisObject);
+                                    maybeHookClass(clazz);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            log("hook installed: BaseDexClassLoader.findClass");
+        } catch (Throwable t) {
+            log("hook BaseDexClassLoader.findClass failed: " + t);
+        }
+
+        // 3. DexFile.loadClassBinaryName — direct dex loads bypass loadClass.
+        try {
+            XposedHelpers.findAndHookMethod(DexFile.class, "loadClassBinaryName",
+                    String.class, ClassLoader.class, List.class, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                if (!isHostProcess()
+                                        || Boolean.TRUE.equals(inDiscovery.get())) {
+                                    return;
+                                }
+                                Class<?> clazz = (Class<?>) param.getResult();
+                                if (clazz != null) {
+                                    if (isShortName(clazz.getName())) {
+                                        log("saw loadClassBinaryName " + clazz.getName());
+                                    }
+                                    noteLoader((ClassLoader) param.args[1]);
+                                    maybeHookClass(clazz);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            log("hook installed: DexFile.loadClassBinaryName");
+        } catch (Throwable t) {
+            log("hook DexFile.loadClassBinaryName failed: " + t);
+        }
+
+        // 4. Class.forName(String, boolean, ClassLoader) — explicit lookups.
+        try {
+            XposedHelpers.findAndHookMethod(Class.class, "forName",
+                    String.class, boolean.class, ClassLoader.class, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                if (!isHostProcess()
+                                        || Boolean.TRUE.equals(inDiscovery.get())) {
+                                    return;
+                                }
+                                String name = (String) param.args[0];
+                                Class<?> clazz = (Class<?>) param.getResult();
+                                if (isTarget(name) && clazz != null) {
+                                    noteLoader((ClassLoader) param.args[2]);
+                                    maybeHookClass(clazz);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            log("hook installed: Class.forName/3");
+        } catch (Throwable t) {
+            log("hook Class.forName/3 failed: " + t);
+        }
+
+        // 5. ClassLoader.defineClass — the actual definition point.
+        try {
+            XposedHelpers.findAndHookMethod(ClassLoader.class, "defineClass",
+                    String.class, byte[].class, int.class, int.class, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                if (!isHostProcess()
+                                        || Boolean.TRUE.equals(inDiscovery.get())) {
+                                    return;
+                                }
+                                Class<?> clazz = (Class<?>) param.getResult();
+                                if (clazz != null) {
+                                    if (isShortName(clazz.getName())) {
+                                        log("saw defineClass " + clazz.getName() + " via "
+                                                + param.thisObject.getClass().getName());
+                                    }
+                                    noteLoader((ClassLoader) param.thisObject);
+                                    maybeHookClass(clazz);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            log("hook installed: ClassLoader.defineClass");
+        } catch (Throwable t) {
+            log("hook ClassLoader.defineClass failed: " + t);
         }
     }
 
@@ -125,7 +306,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                 log("proactively found already-loaded " + name);
                 maybeHookClass(clazz);
             } catch (Throwable ignored) {
-                // Not loaded (yet) under this loader; the loadClass hook
+                // Not loaded (yet) under this loader; the choke-point hooks
                 // will catch it when it loads.
             }
         }
