@@ -13,7 +13,7 @@ import java.nio.charset.StandardCharsets;
 /** Shows one captured file in full, monospace, scrollable. */
 public class ScriptViewActivity extends Activity {
 
-private static final int MAX_SHOW = 200 * 1024;
+private static final int MAX_SHOW = 512 * 1024;
 private static final int HEX_SHOW = 4096;
 
 @Override
@@ -48,7 +48,7 @@ bodyView.setText("\n"
 String text = new String(data, StandardCharsets.UTF_8);
 if (text.length() > MAX_SHOW) {
 text = text.substring(0, MAX_SHOW)
-+ "\n\n……（过长，仅显示前 200 KB，共 "
++ "\n\n……（过长，仅显示前 512 KB，共 "
 + data.length + " 字节）";
 }
 bodyView.setText(text);
