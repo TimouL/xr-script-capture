@@ -26,6 +26,14 @@ import java.util.regex.Pattern;
  *   scope_next+1, closure flags u8, debug filename + line_num + pc2line,
  *   NO embedded source)
  * - opcodes: 2024-01-13 quickjs-opcode.h, SHORT_OPCODES on
+ * - atoms: stock JS_WriteObject2 with JS_WRITE_OBJ_BYTECODE, first_atom =
+ *   JS_ATOM_END = 227. Serialized atom index &lt; 227 is a predefined atom
+ *   (JS_ATOM_NULL + the 226 DEF entries of tools/quickjs-atom.h, in file
+ *   order); &gt;= 227 indexes the serialized atom table at idx - 227.
+ *   Record atoms (function/var/closure/debug-file/module names) are stored
+ *   as LEB128 of (idx &lt;&lt; 1); an odd value is a tagged-int atom.
+ *   (v1.4 got this wrong and indexed the table directly, shifting every
+ *   label; fixed in v1.5 to match the corrected qbc_dis.py.)
  *
  * No Android dependencies, so it can be unit-tested on a plain JVM:
  *   javac QbcDisassembler.java && java QbcDisassembler xxx.bin quickjs-opcode.h [out]
@@ -234,11 +242,70 @@ public final class QbcDisassembler {
         this.ops = ops;
     }
 
+    /** JS_ATOM_END in quickjs-2024-01-13. Serialized atom indices below
+     * this are predefined atoms; at or above it they index the serialized
+     * atom table at (idx - FIRST_ATOM). */
+    private static final int FIRST_ATOM = 227;
+
+    /** Predefined atoms, index 0..226: JS_ATOM_NULL ("null") followed by the
+     * 226 DEF entries of tools/quickjs-atom.h in file order. Embedded here
+     * (instead of an asset) so the JVM test path works unchanged. Generated
+     * from tools/quickjs-atom.h; must stay in sync with qbc_dis.py. */
+    private static final String[] PREDEF_ATOMS = {
+        "null", "null", "false", "true", "if", "else", "return", "var",
+        "this", "delete", "void", "typeof", "new", "in", "instanceof", "do",
+        "while", "for", "break", "continue", "switch", "case", "default", "throw",
+        "try", "catch", "finally", "function", "debugger", "with", "class", "const",
+        "enum", "export", "extends", "import", "super", "implements", "interface", "let",
+        "package", "private", "protected", "public", "static", "yield", "await", "empty_string",
+        "length", "fileName", "lineNumber", "message", "cause", "errors", "stack", "name",
+        "toString", "toLocaleString", "valueOf", "eval", "prototype", "constructor", "configurable", "writable",
+        "enumerable", "value", "get", "set", "of", "__proto__", "undefined", "number",
+        "boolean", "string", "object", "symbol", "integer", "unknown", "arguments", "callee",
+        "caller", "_eval_", "_ret_", "_var_", "_arg_var_", "_with_", "lastIndex", "target",
+        "index", "input", "defineProperties", "apply", "join", "concat", "split", "construct",
+        "getPrototypeOf", "setPrototypeOf", "isExtensible", "preventExtensions", "has", "deleteProperty", "defineProperty", "getOwnPropertyDescriptor",
+        "ownKeys", "add", "done", "next", "values", "source", "flags", "global",
+        "unicode", "raw", "new_target", "this_active_func", "home_object", "computed_field", "static_computed_field", "class_fields_init",
+        "brand", "hash_constructor", "as", "from", "meta", "_default_", "_star_", "Module",
+        "then", "resolve", "reject", "promise", "proxy", "revoke", "async", "exec",
+        "groups", "indices", "status", "reason", "globalThis", "bigint", "bigfloat", "bigdecimal",
+        "roundingMode", "maximumSignificantDigits", "maximumFractionDigits", "not_equal", "timed_out", "ok", "toJSON", "Object",
+        "Array", "Error", "Number", "String", "Boolean", "Symbol", "Arguments", "Math",
+        "JSON", "Date", "Function", "GeneratorFunction", "ForInIterator", "RegExp", "ArrayBuffer", "SharedArrayBuffer",
+        "Uint8ClampedArray", "Int8Array", "Uint8Array", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "BigInt64Array",
+        "BigUint64Array", "Float32Array", "Float64Array", "DataView", "BigInt", "BigFloat", "BigFloatEnv", "BigDecimal",
+        "OperatorSet", "Operators", "Map", "Set", "WeakMap", "WeakSet", "Map_Iterator", "Set_Iterator",
+        "Array_Iterator", "String_Iterator", "RegExp_String_Iterator", "Generator", "Proxy", "Promise", "PromiseResolveFunction", "PromiseRejectFunction",
+        "AsyncFunction", "AsyncFunctionResolve", "AsyncFunctionReject", "AsyncGeneratorFunction", "AsyncGenerator", "EvalError", "RangeError", "ReferenceError",
+        "SyntaxError", "TypeError", "URIError", "InternalError", "Private_brand", "Symbol_toPrimitive", "Symbol_iterator", "Symbol_match",
+        "Symbol_matchAll", "Symbol_replace", "Symbol_search", "Symbol_split", "Symbol_toStringTag", "Symbol_isConcatSpreadable", "Symbol_hasInstance", "Symbol_species",
+        "Symbol_unscopables", "Symbol_asyncIterator", "Symbol_operatorSet"
+    };
+
     private String atomName(long idx) {
-        if (idx >= 0 && idx < atoms.size()) {
-            return atoms.get((int) idx);
+        if (idx < 0) {
+            return "<atom#" + idx + "?>";
+        }
+        if (idx < FIRST_ATOM) {
+            return idx < PREDEF_ATOMS.length
+                    ? PREDEF_ATOMS[(int) idx] : "<predef#" + idx + "?>";
+        }
+        long j = idx - FIRST_ATOM;
+        if (j >= 0 && j < atoms.size()) {
+            return atoms.get((int) j);
         }
         return "<atom#" + idx + "?>";
+    }
+
+    /** Read one record atom: LEB128 of (idx &lt;&lt; 1); an odd value is a
+     * tagged-int atom. Mirrors read_atom() in qbc_dis.py. */
+    private String readAtom() {
+        long v = r.leb128();
+        if ((v & 1) != 0) {
+            return "<int#" + (v >> 1) + ">";
+        }
+        return atomName(v >> 1);
     }
 
     private Object[] parseValue() throws Exception {
@@ -274,8 +341,7 @@ public final class QbcDisassembler {
     }
 
     private Object[] parseModule() throws Exception {
-        long mn = r.leb128();
-        String name = atomName(mn);
+        String name = readAtom();
         long req = r.leb128();
         for (long i = 0; i < req; i++) {
             r.leb128();
@@ -312,7 +378,7 @@ public final class QbcDisassembler {
         f.flags = r.u16();
         r.u8(); // js_mode
         f.kind = (f.flags >> 4) & 3;
-        f.name = atomName(r.leb128());
+        f.name = readAtom();
         f.argCount = (int) r.leb128();
         f.varCount = (int) r.leb128();
         f.definedArgCount = (int) r.leb128();
@@ -322,24 +388,24 @@ public final class QbcDisassembler {
         f.bcLen = (int) r.leb128();
         long nvar = r.leb128();
         for (long i = 0; i < nvar; i++) {
-            long vn = r.leb128();
+            String vn = readAtom();
             r.leb128();
             r.leb128();
             r.u8();
-            f.vardefs.add(atomName(vn));
+            f.vardefs.add(vn);
         }
         for (int i = 0; i < f.closureVarCount; i++) {
-            long vn = r.leb128();
+            String vn = readAtom();
             r.leb128();
             r.u8();
-            f.closureVars.add(atomName(vn));
+            f.closureVars.add(vn);
         }
         f.bc = new byte[f.bcLen];
         System.arraycopy(r.data, r.pos, f.bc, 0, f.bcLen);
         r.pos += f.bcLen;
         boolean hasDebug = ((f.flags >> 10) & 1) != 0;
         if (hasDebug) {
-            f.debugFile = atomName(r.leb128());
+            f.debugFile = readAtom();
             f.debugLine = r.leb128();
             int pcl = (int) r.leb128();
             f.pc2line = new byte[pcl];
