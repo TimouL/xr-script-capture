@@ -122,13 +122,13 @@ def parse_value(indent):
 def parse_module(indent):
     global pos
     pfx = '  ' * indent
-    mn = leb128()
-    print(pfx + 'MODULE name=%r @%d' % (atom_name(mn), pos))
+    mn = read_atom()
+    print(pfx + 'MODULE name=%r @%d' % (mn, pos))
     req = leb128()
     print(pfx + ' req=%d' % req)
     for i in range(req):
-        rm = leb128()
-        print(pfx + '  req[%d] module=%r' % (i, atom_name(rm)))
+        rm = read_atom()
+        print(pfx + '  req[%d] module=%r' % (i, rm))
         parse_value(indent + 2)  # attributes
     exp = leb128()
     print(pfx + ' exports=%d' % exp)
@@ -138,10 +138,10 @@ def parse_module(indent):
             vi = leb128()
             print(pfx + '  export[%d] LOCAL var_idx=%d' % (i, vi), end='')
         else:
-            ri = leb128(); ln = leb128()
-            print(pfx + '  export[%d] type=%d req=%d local=%r' % (i, et, ri, atom_name(ln)), end='')
-        en = leb128()
-        print(' export_name=%r' % atom_name(en))
+            ri = leb128(); ln = read_atom()
+            print(pfx + '  export[%d] type=%d req=%d local=%r' % (i, et, ri, ln), end='')
+        en = read_atom()
+        print(' export_name=%r' % en)
     star = leb128()
     print(pfx + ' star_exports=%d' % star)
     for i in range(star):
@@ -149,8 +149,8 @@ def parse_module(indent):
     imp = leb128()
     print(pfx + ' imports=%d' % imp)
     for i in range(imp):
-        vi = leb128(); st = u8(); inm = leb128(); ri = leb128()
-        print(pfx + '  import[%d] var=%d star=%d name=%r req=%d' % (i, vi, st, atom_name(inm), ri))
+        vi = leb128(); st = u8(); inm = read_atom(); ri = leb128()
+        print(pfx + '  import[%d] var=%d star=%d name=%r req=%d' % (i, vi, st, inm, ri))
     tla = u8()
     print(pfx + ' has_tla=%d' % tla)
     print(pfx + ' func_obj:')
