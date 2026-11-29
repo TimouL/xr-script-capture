@@ -48,3 +48,21 @@ python3 pull-and-disassemble.py [--no-push] [--mirror=DIR]
 - 操作码：2024-01-13 版，SHORT_OPCODES 开启（字节 < 183 查表本身，
   否则查表 `[op+19]`）
 - 样本：37,970 字节，624 个原子，114 个函数，零解码错误
+
+## Atom resolution (corrected 2026-11-29)
+
+Bytecode atom indices follow stock QuickJS `JS_WriteObject2` with the
+`JS_WRITE_OBJ_BYTECODE` flag (`first_atom = JS_ATOM_END = 227`):
+
+- Record atoms (function/variable/module names, debug filename) are stored
+  as LEB128 of `(serialized_idx << 1)` (odd value = tagged-int atom).
+- Bytecode atom operands are u32 serialized indices, no shift.
+- Serialized index `< 227` = a predefined atom from `quickjs-atom.h`
+  (DEF order, index 0 = JS_ATOM_NULL); `>= 227` = `table[idx - 227]`.
+
+An earlier version of `qbc_dis.py` indexed the table directly, which
+mislabelled most atoms (off by 227, and record atoms off by x2). The
+AntFarm disassembly delivered 2026-11-29 ~13:15 has this error: its
+per-op counts and function names are wrong (real counts are 1-3 per op,
+56 `com.alipay` references total, not 333). The corrected files were
+regenerated and pushed to the phone 2026-11-29 ~14:52.
