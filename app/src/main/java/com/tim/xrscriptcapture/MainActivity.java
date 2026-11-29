@@ -31,6 +31,7 @@ public class MainActivity extends Activity {
 
     private TextView statusView;
     private TextView hintView;
+    private TextView diagView;
     private ListView listView;
     private final List<Entry> entries = new ArrayList<>();
     private ArrayAdapter<String> adapter;
@@ -51,6 +52,8 @@ public class MainActivity extends Activity {
 
         statusView = findViewById(R.id.status);
         hintView = findViewById(R.id.hint);
+        diagView = findViewById(R.id.diag);
+        diagView.setMovementMethod(new android.text.method.ScrollingMovementMethod());
         listView = findViewById(R.id.list);
         Button refreshBtn = findViewById(R.id.btn_refresh);
         Button clearBtn = findViewById(R.id.btn_clear);
@@ -158,6 +161,20 @@ public class MainActivity extends Activity {
             }
         }
         statusView.setText("共 " + scriptCount + " 个脚本（" + entries.size() + " 条记录） · 最近：" + last);
+
+        // Diagnostics: what the module itself reported from inside Alipay.
+        String diag = CaptureStore.readStatus(25);
+        if (diag.isEmpty()) {
+            if (!dir.exists()) {
+                diag = "抓取目录还不存在：模块在支付宝里还没有写过任何东西。\n"
+                        + "请确认：已在 LSPosed 里启用本模块（作用域只勾支付宝），\n"
+                        + "然后重启支付宝、跑一轮 XR 任务，再点刷新。";
+            } else {
+                diag = "目录已存在，但模块还没有写过诊断信息。\n"
+                        + "重启支付宝、跑一轮 XR 任务后再点刷新。";
+            }
+        }
+        diagView.setText(diag);
     }
 
     private void loadFromIndex() {
@@ -197,7 +214,7 @@ public class MainActivity extends Activity {
         }
         for (File f : files) {
             String n = f.getName();
-            if (n.equals("index.jsonl") || !f.isFile()) {
+            if (n.equals("index.jsonl") || n.equals("status.log") || !f.isFile()) {
                 continue;
             }
             Entry e = new Entry();
@@ -219,6 +236,9 @@ public class MainActivity extends Activity {
             return;
         }
         for (File f : files) {
+            if (f.getName().equals("status.log")) {
+                continue; // keep the diagnostics diary when clearing captures
+            }
             f.delete();
         }
         Toast.makeText(this, "已清空", Toast.LENGTH_SHORT).show();
