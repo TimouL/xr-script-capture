@@ -58,6 +58,19 @@ data = open(BIN, 'rb').read()
 N = len(data)
 pos = 0
 atoms = []
+FIRST_ATOM = 227  # JS_ATOM_END in quickjs-2024-01-13 (226 predefined DEF entries)
+_predef = ['null']  # idx 0 = JS_ATOM_NULL
+def _load_predef():
+    import os
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'quickjs-atom.h')
+    try:
+        for line in open(p, encoding='utf-8'):
+            line = line.strip()
+            if line.startswith('DEF('):
+                _predef.append(line.split(',', 1)[0][4:])
+    except OSError:
+        pass
+_load_predef()
 
 def u8():
     global pos; v = data[pos]; pos += 1; return v
@@ -94,7 +107,22 @@ def read_str():
         s = data[pos:pos + ln].decode('utf-8', 'replace'); pos += ln
     return s
 def atom_name(idx):
-    return atoms[idx] if 0 <= idx < len(atoms) else '<atom#%d?>' % idx
+    # serialized atom index -> name (stock QuickJS JS_WriteObject2/JS_ReadObject
+    # with JS_WRITE_OBJ_BYTECODE: first_atom = JS_ATOM_END = 227)
+    if idx < 0:
+        return '<atom#%d?>' % idx
+    if idx < FIRST_ATOM:
+        return _predef[idx] if idx < len(_predef) else '<predef#%d?>' % idx
+    j = idx - FIRST_ATOM
+    return atoms[j] if 0 <= j < len(atoms) else '<atom#%d?>' % idx
+
+def read_atom():
+    # record atoms are written by bc_put_atom as LEB128 of (idx << 1);
+    # odd value = tagged-int atom (numeric index)
+    v = leb128()
+    if v & 1:
+        return '<int#%d>' % (v >> 1)
+    return atom_name(v >> 1)
 
 # ---------------- structures ----------------
 class Func:
@@ -127,7 +155,7 @@ def parse_value():
 
 def parse_module():
     mn = leb128()
-    name = atom_name(mn)
+    name = atom_name(mn >> 1) if not (mn & 1) else '<int#%d>' % (mn >> 1)
     req = leb128()
     for _ in range(req):
         leb128(); parse_value()
@@ -150,23 +178,23 @@ def parse_function():
     f = Func()
     f.flags = u16(); f.js_mode = u8()
     f.kind = (f.flags >> 4) & 3
-    f.name = atom_name(leb128())
+    f.name = read_atom()
     f.arg_count = leb128(); f.var_count = leb128()
     f.defined_arg_count = leb128(); f.stack_size = leb128()
     f.closure_var_count = leb128(); f.cpool_count = leb128()
     f.bc_len = leb128()
     nvar = leb128()
     for _ in range(nvar):
-        vn = leb128(); leb128(); leb128(); u8()
-        f.vardefs.append(atom_name(vn))
+        vn = read_atom(); leb128(); leb128(); u8()
+        f.vardefs.append(vn)
     for _ in range(f.closure_var_count):
-        vn = leb128(); leb128(); u8()
-        f.closure_vars.append(atom_name(vn))
+        vn = read_atom(); leb128(); u8()
+        f.closure_vars.append(vn)
     f.bc_off = pos
     f.bc = data[pos:pos+f.bc_len]; pos += f.bc_len
     has_debug = (f.flags >> 10) & 1
     if has_debug:
-        f.debug_file = atom_name(leb128())
+        f.debug_file = read_atom()
         f.debug_line = leb128()
         pcl = leb128()
         f.pc2line = data[pos:pos+pcl]; pos += pcl
@@ -378,7 +406,7 @@ def disassemble(f, fid):
 
 # ---------------- output ----------------
 out_lines = []
-out_lines.append('QuickJS bytecode disassembly — AntFarm.js (XR capture execute_f2ba535f.bin)')
+out_lines.append('QuickJS bytecode disassembly - ' + __import__('os').path.basename(sys.argv[1]))
 out_lines.append('format: fork BC_VERSION=67, 2024-01-13 function records, master BC tags, 2024 opcodes (SHORT_OPCODES)')
 out_lines.append('atoms: %d, functions: %d' % (len(atoms), len(funcs)))
 out_lines.append('')
