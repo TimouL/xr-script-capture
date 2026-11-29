@@ -59,8 +59,33 @@ def read_str():
         pos += ln
     return s
 
+FIRST_ATOM = 227  # JS_ATOM_END (quickjs-2024-01-13); see tools/README.md
+_predef = ['null']
+def _load_predef():
+    import os
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'quickjs-atom.h')
+    try:
+        for line in open(p, encoding='utf-8'):
+            line = line.strip()
+            if line.startswith('DEF('):
+                _predef.append(line.split(',', 1)[0][4:])
+    except OSError:
+        pass
+_load_predef()
+
 def atom_name(idx):
-    return atoms[idx] if 0 <= idx < len(atoms) else '<OOB %d>' % idx
+    if idx < 0:
+        return '<OOB %d>' % idx
+    if idx < FIRST_ATOM:
+        return _predef[idx] if idx < len(_predef) else '<predef#%d?>' % idx
+    j = idx - FIRST_ATOM
+    return atoms[j] if 0 <= j < len(atoms) else '<OOB %d>' % idx
+
+def read_atom():
+    v = leb128()
+    if v & 1:
+        return '<int#%d>' % (v >> 1)
+    return atom_name(v >> 1)
 
 def parse_value(indent):
     global pos, depth
@@ -138,26 +163,26 @@ def parse_function(indent):
     flags = u16()
     js_mode = u8()
     has_debug = (flags >> 10) & 1
-    fn = leb128()
+    fn = read_atom()
     arg = leb128(); var = leb128(); defined = leb128(); stack = leb128()
     closure = leb128(); cpool = leb128(); bc_len = leb128()
     print(pfx + 'FUNCTION %r flags=0x%04x kind=%d js_mode=%d arg=%d var=%d defined=%d stack=%d closure=%d cpool=%d bc_len=%d @%d' % (
         atom_name(fn), flags, (flags >> 4) & 3, js_mode, arg, var, defined, stack, closure, cpool, bc_len, start))
     nvar = leb128()
     for i in range(nvar):
-        vn = leb128(); sl = leb128(); sn = leb128(); vf = u8()
-        print(pfx + '  vardef[%d] %r scope_level=%d scope_next=%d flags=0x%02x' % (i, atom_name(vn), sl, sn, vf))
+        vn = read_atom(); sl = leb128(); sn = leb128(); vf = u8()
+        print(pfx + '  vardef[%d] %r scope_level=%d scope_next=%d flags=0x%02x' % (i, vn, sl, sn, vf))
     for i in range(closure):
-        vn = leb128(); vi = leb128(); cf = u8()
-        print(pfx + '  closure[%d] %r var_idx=%d flags=0x%02x' % (i, atom_name(vn), vi, cf))
+        vn = read_atom(); vi = leb128(); cf = u8()
+        print(pfx + '  closure[%d] %r var_idx=%d flags=0x%02x' % (i, vn, vi, cf))
     bc_start = pos
     pos += bc_len
     print(pfx + '  bytecode @%d..%d (%d bytes)' % (bc_start, pos, bc_len))
     if has_debug:
-        dfn = leb128()
+        dfn = read_atom()
         line_num = leb128()
         pcl = leb128()
-        print(pfx + '  debug file=%r line=%d pc2line_len=%d @%d' % (atom_name(dfn), line_num, pcl, pos))
+        print(pfx + '  debug file=%r line=%d pc2line_len=%d @%d' % (dfn, line_num, pcl, pos))
         pos += pcl
     for i in range(cpool):
         print(pfx + '  cpool[%d]:' % i)
