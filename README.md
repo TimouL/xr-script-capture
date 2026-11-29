@@ -37,8 +37,32 @@ XR 的类运行在 `LspModuleClassLoader` 下，模块自身看不到它们，�
 3. 在 XR 里跑一轮任务（或等它自己定时跑）。
 4. 打开「XR脚本抓取」App：点「刷新」看列表，点一条查看全文。
    - 首次打开需要授予「所有文件访问权限」（Android 13 读该目录必需），按提示去设置里开。
-   - `.bin` 文件是字节码不是源码，查看页只显示前 4KB 的 hex。
+   - `.bin` 文件是字节码不是源码，查看页只显示前 4KB 的 hex。想看可读的反汇编，跑 `tools/pull-and-disassemble.py`（见下），它会把 `.dis.txt` 推回手机，App 里打开就能看。
 5. 不需要时点「清空」删除全部抓取。
+
+## 反汇编（字节码 → 可读代码）
+
+XR 下发的脚本以 QuickJS 字节码形式执行，`execute(byte[])` 抓到的 `.bin` 就是它。
+`tools/` 里有配套的反汇编工具（纯 Python，不用装 QuickJS）：
+
+```sh
+python3 tools/pull-and-disassemble.py
+```
+
+它做三件事：从测试机把 `XRScriptCapture/` 拉回 `captures/`；把新出现的 `.bin`
+反汇编成同名 `.dis.txt`；再把 `.dis.txt` 推回手机，App 里直接打开就能看。
+已经反汇编过的不重复做。也可以只对单个文件跑：
+
+```sh
+python3 tools/qbc_dis.py xxx.bin xxx.dis.txt
+```
+
+格式说明（反汇编器硬编码了这些结论）：XR 用的 QuickJS 分支把 `BC_VERSION`
+改成了 67；函数记录是 2024-01-13 版布局（7 个 count、vardef 带
+scope_level、closure 标志 1 字节、debug 带行号不带源码）；BC 标签号是新版
+（12 = 函数字节码，13 = 模块）；操作码表是 2024-01-13 版且开了 SHORT_OPCODES。
+已验证：蚂蚁庄园 `AntFarm.js`（37KB，114 个函数，624 个原子）零错误解出，
+所有跳转目标都落在指令边界上。`tools/qbc_parse.py` 是格式探查用的结构打印器。
 
 ## 构建
 
