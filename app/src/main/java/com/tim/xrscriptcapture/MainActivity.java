@@ -84,22 +84,19 @@ public class MainActivity extends Activity {
         View.OnClickListener filterListener = new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                switch (v.getId()) {
-                    case R.id.filter_all:
-                        currentFilter = "all";
-                        break;
-                    case R.id.filter_js:
-                        currentFilter = "js";
-                        break;
-                    case R.id.filter_bin:
-                        currentFilter = "bin";
-                        break;
-                    case R.id.filter_dis:
-                        currentFilter = "dis";
-                        break;
-                    case R.id.filter_trigger:
-                        currentFilter = "trigger";
-                        break;
+                // if/else, not switch: R.id values are not compile-time
+                // constants in this build, so case labels fail to compile.
+                int id = v.getId();
+                if (id == R.id.filter_all) {
+                    currentFilter = "all";
+                } else if (id == R.id.filter_js) {
+                    currentFilter = "js";
+                } else if (id == R.id.filter_bin) {
+                    currentFilter = "bin";
+                } else if (id == R.id.filter_dis) {
+                    currentFilter = "dis";
+                } else if (id == R.id.filter_trigger) {
+                    currentFilter = "trigger";
                 }
                 reload();
             }
