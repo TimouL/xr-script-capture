@@ -34,6 +34,12 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  * loader, tries to resolve the targets through that loader (loader
  * discovery). Short obfuscated class names are logged so the loading
  * pattern is visible in the LSPosed log.
+ *
+ * v1.3: the host check no longer caches a "no" verdict (a false value
+ * computed too early would silence every hook), the first loadClass fires
+ * are logged as proof the hooks execute, already-loaded classes are also
+ * looked up through every thread's context classloader, and every log line
+ * is mirrored to status.log for the app's diagnostics view.
  */
 public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
@@ -55,7 +61,15 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
     private static final Set<ClassLoader> triedLoaders =
             Collections.newSetFromMap(new IdentityHashMap<ClassLoader, Boolean>());
     private static volatile boolean hooksInstalled = false;
-    private static volatile Boolean isHostProcess = null;
+    /** Set in handleLoadPackage (which always runs in the app process with
+     * the correct package). Never cache a "not host" verdict: a false value
+     * computed too early (e.g. inherited from an earlier context) would
+     * silence every hook forever. */
+    private static volatile boolean hostAttached = false;
+    private static volatile Boolean hostCache = null;
+    /** Proves the choke-point hooks actually execute (first 3 fires logged). */
+    private static final java.util.concurrent.atomic.AtomicInteger loadClassFires =
+            new java.util.concurrent.atomic.AtomicInteger(0);
 
     /** Re-entry guard: our own loader-discovery calls must not re-trigger us. */
     private static final ThreadLocal<Boolean> inDiscovery = new ThreadLocal<Boolean>();
@@ -70,7 +84,9 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         if (!HOST_PKG.equals(lpparam.packageName)) {
             return;
         }
-        log("attached to " + lpparam.packageName + " (pid " + android.os.Process.myPid() + ")");
+        log("attached to " + lpparam.packageName + " (pid " + android.os.Process.myPid()
+                + ") cmdline=" + readCmdline() + " host=" + isHostProcess());
+        hostAttached = true;
         installChokePointHooks();
         hookAlreadyLoaded(lpparam.classLoader);
         scheduleRetry(lpparam.classLoader);
@@ -78,23 +94,31 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
 
     /** True when this process is Alipay (main or any sub-process). */
     private static boolean isHostProcess() {
-        if (isHostProcess != null) {
-            return isHostProcess;
+        if (hostAttached) {
+            return true;
         }
-        boolean host = false;
+        if (hostCache != null) {
+            return hostCache;
+        }
+        boolean host = readCmdline().startsWith(HOST_PKG);
+        if (host) {
+            hostCache = Boolean.TRUE; // only a "yes" is cached
+        }
+        return host;
+    }
+
+    private static String readCmdline() {
         try {
             java.io.FileInputStream fis = new java.io.FileInputStream("/proc/self/cmdline");
             byte[] buf = new byte[256];
             int n = fis.read(buf);
             fis.close();
             if (n > 0) {
-                String cmd = new String(buf, 0, n, "UTF-8").trim();
-                host = cmd.startsWith(HOST_PKG);
+                return new String(buf, 0, n, "UTF-8").trim();
             }
         } catch (Throwable ignored) {
         }
-        isHostProcess = host;
-        return host;
+        return "";
     }
 
     private static boolean isTarget(String name) {
@@ -163,8 +187,12 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                                         || Boolean.TRUE.equals(inDiscovery.get())) {
                                     return;
                                 }
+                                int n = loadClassFires.incrementAndGet();
                                 Class<?> clazz = (Class<?>) param.getResult();
                                 if (clazz != null) {
+                                    if (n <= 3) {
+                                        log("loadClass fired #" + n + ": " + clazz.getName());
+                                    }
                                     if (isShortName(clazz.getName())) {
                                         log("saw loadClass " + clazz.getName() + " via "
                                                 + param.thisObject.getClass().getName());
@@ -297,17 +325,38 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
 
     /** Try to hook target classes that are already loaded (e.g. XR was first). */
     private static void hookAlreadyLoaded(ClassLoader cl) {
-        for (String name : TARGETS) {
-            if (hooked.contains(name)) {
+        java.util.Set<ClassLoader> loaders = new HashSet<>();
+        if (cl != null) {
+            loaders.add(cl);
+        }
+        try {
+            loaders.add(Thread.currentThread().getContextClassLoader());
+            loaders.add(ClassLoader.getSystemClassLoader());
+            for (Thread t : Thread.getAllStackTraces().keySet()) {
+                try {
+                    loaders.add(t.getContextClassLoader());
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        for (ClassLoader loader : loaders) {
+            if (loader == null) {
                 continue;
             }
-            try {
-                Class<?> clazz = XposedHelpers.findClass(name, cl);
-                log("proactively found already-loaded " + name);
-                maybeHookClass(clazz);
-            } catch (Throwable ignored) {
-                // Not loaded (yet) under this loader; the choke-point hooks
-                // will catch it when it loads.
+            for (String name : TARGETS) {
+                if (hooked.contains(name)) {
+                    continue;
+                }
+                try {
+                    Class<?> clazz = XposedHelpers.findClass(name, loader);
+                    log("proactively found already-loaded " + name + " via "
+                            + loader.getClass().getName());
+                    maybeHookClass(clazz);
+                } catch (Throwable ignored) {
+                    // Not loaded (yet) under this loader; the choke-point hooks
+                    // will catch it when it loads.
+                }
             }
         }
     }
@@ -514,5 +563,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             XposedBridge.log(TAG + " " + msg);
         } catch (Throwable ignored) {
         }
+        // Mirror into status.log so the app's diagnostics view shows it.
+        CaptureStore.status(msg);
     }
 }
