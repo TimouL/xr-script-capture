@@ -37,6 +37,72 @@ public final class CaptureStore {
     public static final File DIR = new File(
             "/sdcard/Android/media/com.eg.android.AlipayGphone/XRScriptCapture");
     private static final File INDEX = new File(DIR, "index.jsonl");
+    /** Human-readable module diary, shown in the app's diagnostics view. */
+    private static final File STATUS = new File(DIR, "status.log");
+    private static final int MAX_STATUS_LINES = 200;
+
+    /** Re-entry guard: file I/O inside a class-load hook must not re-log. */
+    private static final ThreadLocal<Boolean> writingStatus = new ThreadLocal<>();
+
+    /** Append one diagnostics line ("HH:mm:ss msg") to status.log. Never throws. */
+    public static void status(String msg) {
+        if (msg == null || Boolean.TRUE.equals(writingStatus.get())) {
+            return;
+        }
+        writingStatus.set(Boolean.TRUE);
+        synchronized (CaptureStore.class) {
+            try {
+                if (!DIR.exists() && !DIR.mkdirs() && !DIR.exists()) {
+                    return; // not writable from this process (e.g. not Alipay)
+                }
+                String line = TS.format(new Date()) + " " + msg + "\n";
+                // Cap the file: rewrite with only the tail when it grows past the limit.
+                if (STATUS.exists() && STATUS.length() > 64 * 1024) {
+                    String tail = readTail(STATUS, MAX_STATUS_LINES / 2);
+                    try (OutputStreamWriter w = new OutputStreamWriter(
+                            new FileOutputStream(STATUS, false), StandardCharsets.UTF_8)) {
+                        w.write(tail);
+                    }
+                }
+                try (OutputStreamWriter w = new OutputStreamWriter(
+                        new FileOutputStream(STATUS, true), StandardCharsets.UTF_8)) {
+                    w.write(line);
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                writingStatus.set(Boolean.FALSE);
+            }
+        }
+    }
+
+    /** Last N lines of status.log for the diagnostics view ("" when none). */
+    public static String readStatus(int maxLines) {
+        if (!STATUS.exists()) {
+            return "";
+        }
+        return readTail(STATUS, maxLines);
+    }
+
+    private static String readTail(File f, int maxLines) {
+        try (BufferedReader r = new BufferedReader(
+                new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+            java.util.ArrayDeque<String> q = new java.util.ArrayDeque<>();
+            String line;
+            while ((line = r.readLine()) != null) {
+                q.addLast(line);
+                while (q.size() > maxLines) {
+                    q.removeFirst();
+                }
+            }
+            StringBuilder sb = new StringBuilder();
+            for (String l : q) {
+                sb.append(l).append('\n');
+            }
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
 
     private static final Set<String> seenMd5 = new HashSet<>();
     private static final Map<String, Long> lastTrigger = new HashMap<>();
