@@ -20,13 +20,22 @@ import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
-/** Lists captured scripts; tap one to view it in plaintext. */
+/** Lists captured scripts; tap one to view it in plaintext.
+ * v1.4: the list merges index.jsonl with a directory scan, so files that
+ * were not recorded by the module itself (e.g. .dis.txt pushed back from
+ * the VM, or decoded on-device) also show up. A suffix filter narrows the
+ * list, and tapping a .bin offers on-device disassembly. */
 public class MainActivity extends Activity {
 
     private TextView statusView;
@@ -34,7 +43,15 @@ public class MainActivity extends Activity {
     private TextView diagView;
     private ListView listView;
     private final List<Entry> entries = new ArrayList<>();
+    /** Entries actually shown (after the suffix filter); click positions index this list. */
+    private final List<Entry> shown = new ArrayList<>();
     private ArrayAdapter<String> adapter;
+    private String currentFilter = "all";
+    private Button filterAllBtn;
+    private Button filterJsBtn;
+    private Button filterBinBtn;
+    private Button filterDisBtn;
+    private Button filterTriggerBtn;
 
     static final class Entry {
         String hook;
@@ -59,21 +76,57 @@ public class MainActivity extends Activity {
         Button clearBtn = findViewById(R.id.btn_clear);
         Button permBtn = findViewById(R.id.btn_perm);
 
+        filterAllBtn = findViewById(R.id.filter_all);
+        filterJsBtn = findViewById(R.id.filter_js);
+        filterBinBtn = findViewById(R.id.filter_bin);
+        filterDisBtn = findViewById(R.id.filter_dis);
+        filterTriggerBtn = findViewById(R.id.filter_trigger);
+        View.OnClickListener filterListener = new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                switch (v.getId()) {
+                    case R.id.filter_all:
+                        currentFilter = "all";
+                        break;
+                    case R.id.filter_js:
+                        currentFilter = "js";
+                        break;
+                    case R.id.filter_bin:
+                        currentFilter = "bin";
+                        break;
+                    case R.id.filter_dis:
+                        currentFilter = "dis";
+                        break;
+                    case R.id.filter_trigger:
+                        currentFilter = "trigger";
+                        break;
+                }
+                reload();
+            }
+        };
+        filterAllBtn.setOnClickListener(filterListener);
+        filterJsBtn.setOnClickListener(filterListener);
+        filterBinBtn.setOnClickListener(filterListener);
+        filterDisBtn.setOnClickListener(filterListener);
+        filterTriggerBtn.setOnClickListener(filterListener);
+
         adapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_2,
                 android.R.id.text1, new ArrayList<String>());
         listView.setAdapter(adapter);
         listView.setOnItemClickListener(new AdapterView.OnItemClickListener() {
             @Override
             public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
-                Entry e = entries.get(position);
+                Entry e = shown.get(position);
                 if (e.file == null || e.file.isEmpty()) {
                     Toast.makeText(MainActivity.this, "这条只是触发记录，没有文件", Toast.LENGTH_SHORT).show();
                     return;
                 }
-                Intent it = new Intent(MainActivity.this, ScriptViewActivity.class);
-                it.putExtra("path", new File(CaptureStore.DIR, e.file).getAbsolutePath());
-                it.putExtra("title", e.file);
-                startActivity(it);
+                File f = new File(CaptureStore.DIR, e.file);
+                if ("bin".equals(e.kind)) {
+                    showBinDialog(f, e.file);
+                } else {
+                    openViewer(f, e.file);
+                }
             }
         });
 
@@ -120,6 +173,96 @@ public class MainActivity extends Activity {
         reload();
     }
 
+    /** Tap a .bin capture: decode it on-device, or look at the raw bytes. */
+    private void showBinDialog(final File binFile, final String fileName) {
+        final String disName = fileName.substring(0, fileName.length() - 4) + ".dis.txt";
+        final File disFile = new File(CaptureStore.DIR, disName);
+        final boolean alreadyDecoded = disFile.exists()
+                && disFile.lastModified() >= binFile.lastModified();
+        new AlertDialog.Builder(this)
+                .setTitle(fileName)
+                .setMessage(alreadyDecoded
+                        ? "已有反汇编结果（" + disName + "），直接查看或重新解码。"
+                        : "这是 QuickJS 字节码，可以在本机直接解码成可读代码。")
+                .setPositiveButton(alreadyDecoded ? "查看反汇编" : "解码查看",
+                        new android.content.DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(android.content.DialogInterface d, int which) {
+                                if (alreadyDecoded) {
+                                    openViewer(disFile, disName);
+                                } else {
+                                    decodeAndOpen(binFile, disFile, disName);
+                                }
+                            }
+                        })
+                .setNeutralButton("查看原始 hex",
+                        new android.content.DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(android.content.DialogInterface d, int which) {
+                                openViewer(binFile, fileName);
+                            }
+                        })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** Disassemble a .bin on a background thread, save the .dis.txt next to
+     * it, then open it. Decoding is fast (tens of ms for a ~40 KB script). */
+    private void decodeAndOpen(final File binFile, final File disFile, final String disName) {
+        Toast.makeText(this, "正在解码…", Toast.LENGTH_SHORT).show();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    byte[] data = readFully(binFile);
+                    String text;
+                    try (InputStream op = getAssets().open("quickjs-opcode.h")) {
+                        text = QbcDisassembler.disassemble(data, op,
+                                "QuickJS bytecode disassembly - " + binFile.getName());
+                    }
+                    try (OutputStreamWriter w = new OutputStreamWriter(
+                            new FileOutputStream(disFile), StandardCharsets.UTF_8)) {
+                        w.write(text);
+                    }
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            reload();
+                            openViewer(disFile, disName);
+                        }
+                    });
+                } catch (final Exception e) {
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            Toast.makeText(MainActivity.this,
+                                    "解码失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                        }
+                    });
+                }
+            }
+        }, "XRScriptCapture-decode").start();
+    }
+
+    private void openViewer(File f, String title) {
+        Intent it = new Intent(MainActivity.this, ScriptViewActivity.class);
+        it.putExtra("path", f.getAbsolutePath());
+        it.putExtra("title", title);
+        startActivity(it);
+    }
+
+    private static byte[] readFully(File f) throws Exception {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        try (FileInputStream in = new FileInputStream(f)) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                out.write(buf, 0, n);
+            }
+        }
+        return out.toByteArray();
+    }
+
     private void reload() {
         boolean hasPerm = Environment.isExternalStorageManager();
         hintView.setVisibility(hasPerm ? View.GONE : View.VISIBLE);
@@ -130,9 +273,10 @@ public class MainActivity extends Activity {
         File dir = CaptureStore.DIR;
         if (dir.exists()) {
             loadFromIndex();
-            if (entries.isEmpty()) {
-                scanDir(dir);
-            }
+            // Always merge the directory scan: files the module never indexed
+            // (.dis.txt pushed back from the VM, decoded on-device, or left
+            // over after the index was cleared) must still show up.
+            scanDir(dir);
         }
         // newest first
         Collections.sort(entries, new java.util.Comparator<Entry>() {
@@ -141,19 +285,27 @@ public class MainActivity extends Activity {
                 return b.timeStr.compareTo(a.timeStr);
             }
         });
-        List<String> lines = new ArrayList<>();
+        shown.clear();
         for (Entry e : entries) {
+            if (matchesFilter(e)) {
+                shown.add(e);
+            }
+        }
+        List<String> lines = new ArrayList<>();
+        for (Entry e : shown) {
             String title = (e.file == null || e.file.isEmpty()) ? e.name : e.file;
             String sub = e.hook + " · " + e.kind + " · " + formatSize(e.size) + " · " + e.timeStr;
             lines.add(title + "\n" + sub);
         }
         adapter.addAll(lines);
         adapter.notifyDataSetChanged();
+        updateFilterButtons();
 
         int scriptCount = 0;
         String last = "—";
         for (Entry e : entries) {
-            if (!"trigger".equals(e.kind)) {
+            // .dis.txt files are derived views of a .bin, not separate scripts.
+            if (!"trigger".equals(e.kind) && !"dis".equals(e.kind)) {
                 scriptCount++;
                 if (last.equals("—")) {
                     last = e.timeStr;
@@ -175,6 +327,21 @@ public class MainActivity extends Activity {
             }
         }
         diagView.setText(diag);
+    }
+
+    private boolean matchesFilter(Entry e) {
+        if ("all".equals(currentFilter)) {
+            return true;
+        }
+        return currentFilter.equals(e.kind);
+    }
+
+    private void updateFilterButtons() {
+        filterAllBtn.setEnabled(!"all".equals(currentFilter));
+        filterJsBtn.setEnabled(!"js".equals(currentFilter));
+        filterBinBtn.setEnabled(!"bin".equals(currentFilter));
+        filterDisBtn.setEnabled(!"dis".equals(currentFilter));
+        filterTriggerBtn.setEnabled(!"trigger".equals(currentFilter));
     }
 
     private void loadFromIndex() {
@@ -208,20 +375,35 @@ public class MainActivity extends Activity {
     }
 
     private void scanDir(File dir) {
+        Set<String> indexed = new HashSet<>();
+        for (Entry e : entries) {
+            if (e.file != null) {
+                indexed.add(e.file);
+            }
+        }
         File[] files = dir.listFiles();
         if (files == null) {
             return;
         }
         for (File f : files) {
             String n = f.getName();
-            if (n.equals("index.jsonl") || n.equals("status.log") || !f.isFile()) {
+            if (n.equals("index.jsonl") || n.equals("status.log") || !f.isFile()
+                    || indexed.contains(n)) {
                 continue;
             }
             Entry e = new Entry();
             e.file = n;
             e.name = n;
             e.hook = "—";
-            e.kind = n.endsWith(".js") ? "js" : "bin";
+            if (n.endsWith(".dis.txt")) {
+                e.kind = "dis";
+            } else if (n.endsWith(".js")) {
+                e.kind = "js";
+            } else if (n.endsWith(".bin")) {
+                e.kind = "bin";
+            } else {
+                e.kind = "file";
+            }
             e.size = f.length();
             e.timeStr = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",
                     java.util.Locale.getDefault()).format(new java.util.Date(f.lastModified()));
