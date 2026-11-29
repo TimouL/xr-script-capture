@@ -50,6 +50,53 @@
             android:visibility="gone" />
     </LinearLayout>
 
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/filter_all"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="全部"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/filter_js"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text=".js"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/filter_bin"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text=".bin"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/filter_dis"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text=".dis.txt"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/filter_trigger"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="触发"
+            android:textSize="12sp" />
+    </LinearLayout>
+
     <TextView
         android:id="@+id/diag_title"
         android:layout_width="match_parent"
