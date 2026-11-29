@@ -50,6 +50,25 @@
             android:visibility="gone" />
     </LinearLayout>
 
+    <TextView
+        android:id="@+id/diag_title"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:text="诊断（模块在支付宝里的实时状态）："
+        android:textSize="13sp" />
+
+    <TextView
+        android:id="@+id/diag"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:maxHeight="180dp"
+        android:scrollbars="vertical"
+        android:text="暂无诊断信息：模块还没有写过状态。装好模块、重启支付宝、跑一轮任务后再点刷新。"
+        android:textSize="12sp"
+        android:typeface="monospace" />
+
     <ListView
         android:id="@+id/list"
         android:layout_width="match_parent"
