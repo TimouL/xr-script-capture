@@ -18,7 +18,7 @@ XR 的类运行在 `LspModuleClassLoader` 下，模块自身看不到它们，�
 | `QuickJSContext.execute(byte[])` | 待执行的字节 |
 | `h25.F(long)` / `f14.H(String)` | 解码辅助函数返回的字符串 |
 | `ob.F(ob, g64, jv3, long, int)`（v1.6） | requestString 家族的返回值：op + 入参 + 原始响应 JSON（只抓白名单 op，见下） |
-| `ii3.call(Object[])`（v1.7） | `BaseTaskRpcCall.xlightPlugin` 的入参（场景码/任务类型）与 boolean 返回值（只记 id=7 的调用） |
+| `ii3.call(Object[])`（v1.7，v1.8 修正 id 为 8） | `BaseTaskRpcCall.xlightPlugin` 的入参（场景码/任务类型）与 boolean 返回值（只记 id=8 的调用） |
 | WebView `loadUrl` / `setWebViewClient` → `shouldInterceptRequest`（v1.7） | 页面加载的 URL + HTTP 方法（只记 URL，不读内容；只记农场/广告相关 URL，见下） |
 
 所有钩子体都包在 try/catch 里，出错也不会让支付宝崩溃；日志走 `XposedBridge.log`，标签 `[XRScriptCapture]`。
@@ -33,7 +33,7 @@ XR 的类运行在 `LspModuleClassLoader` 下，模块自身看不到它们，�
 
 ### xlightPlugin 调用记录（v1.7）
 
-脚本执行农场广告任务时只调一次 Native 方法：`BaseTaskRpcCall.xlightPlugin(a, displayName, '{"iepTaskSceneCode": "<场景码>","iepTaskType": "<任务类型>"}')`，返回 boolean。hook 点是 XR 的 JS 函数分发器 `ii3.call(Object[])`（字段 `a` 是函数 id，`xlightPlugin = 7`，dex 静态确认），after 里只读入参和返回值。只写 index，不写文件：kind 为 `xlight`，name 为 `scene=<场景码> type=<任务类型> result=<true/false>`（超 200 字符截断）。每日上限 500 条（实际约 50 次/天）。
+脚本执行农场广告任务时只调一次 Native 方法：`BaseTaskRpcCall.xlightPlugin(a, displayName, '{"iepTaskSceneCode": "<场景码>","iepTaskType": "<任务类型>"}')`，返回 boolean。hook 点是 XR 的 JS 函数分发器 `ii3.call(Object[])`（字段 `a` 是函数 id，`xlightPlugin = 8`；v1.7 误写成 7，case 7 实际是 programInvoke，v1.8 修正，见 `xlight-hook-diagnosis.md`），after 里只读入参和返回值。只写 index，不写文件：kind 为 `xlight`，name 为 `scene=<场景码> type=<任务类型> result=<true/false>`（超 200 字符截断）。每日上限 500 条（实际约 50 次/天）。
 
 ### WebView URL 记录（v1.7）
 
@@ -43,7 +43,7 @@ XR 的类运行在 `LspModuleClassLoader` 下，模块自身看不到它们，�
 
 ### ob.F op 点名册（v1.7，防翻车诊断）
 
-在 `ob.F` 的 after-hook 里、白名单判断之外，另记一本轻量点名册：每次调用只取字段 `a`（op 名）做计数，不记参数、不记响应。内存里维护 op→count，落盘为同目录下的 `rpc_census_<日期>.json`（`{"date","updated","ops":{...}}`，只含 op 名与次数），每累计 100 次或每 60 秒刷一次（先到者为准，进程随时可能被杀）。目的：明早一看点名册就知道 `refinedOperation` 到底走没走 `ob.F`（字段映射万一错了，白名单筛不对，点名册里能立刻看出来）。字段 `a` 取不到或不是 String 时跳过计数，不抛异常。
+在 `ob.F` 的 after-hook 里、白名单判断之外，另记一本轻量点名册：每次调用只取字段 `a`（op 名）做计数，不记参数、不记响应。内存里维护 op→count，落盘为同目录下的 `rpc_census_<日期>_<pid>.json`（`{"date","pid","updated","ops":{...}}`，只含 op 名与次数），每累计 100 次或每 60 秒刷一次（先到者为准，进程随时可能被杀）。目的：明早一看点名册就知道 `refinedOperation` 到底走没走 `ob.F`（字段映射万一错了，白名单筛不对，点名册里能立刻看出来）。字段 `a` 取不到或不是 String 时跳过计数，不抛异常。v1.8 起每进程一个文件：v1.7 是所有进程共用一个 `rpc_census_<日期>.json`、整文件覆盖写，后刷盘的进程会把先刷的盖掉（2026-11-30 的文件 62 个 op 里缺 `refinedOperation`、`interaction.*`，尽管三者都走过 `ob.F`）；看全量时把同日期的各 pid 文件加总。日期是 UTC（与 `index.jsonl` 的 timeStr 一致）。
 
 ### 定时抓取（v1.7）
 
@@ -57,6 +57,7 @@ App 主界面（列表上方）有一排「定时抓取」开关 + 开始/结束
 
 - `com.alipay.antorchard.refinedOperation`（农场多阶段任务）
 - `com.alipay.adtask.biz.mobilegw.service.interaction.create` / `.finish`（广告互动）
+- `com.alipay.adexchange.ad.facade.xlightPlugin`（v1.8：xlight 广告 facade，响应里的 `playingResult.playingBizId` 是 xlight 任务 id 的唯一来源）
 
 每条记录一个 JSON 文本文件：`rpc_<op>_<时间戳>_<序号>.js`，内容为 `{"op","params","meta","response"}`（params 是脚本侧入参外包一层 `[{...}]` 的线上传输体；meta 是请求对象里的附加串；response 是原始响应 JSON）。index 里 kind 为 `rpc`、name 为 op，App 列表「全部」里可见，点开即全文。
 

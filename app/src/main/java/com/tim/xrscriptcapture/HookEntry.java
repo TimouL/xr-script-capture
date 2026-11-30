@@ -69,7 +69,8 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
     /** XR 共享 RPC 执行入口 ob.F（v1.6，见 hookOb）。 */
     private static final String CLS_OB = "ob";
     /** XR 的 JS 函数分发器 ii3.call（v1.7，见 hookIi3）：字段 a 是函数 id，
-     * xlightPlugin = 7。 */
+     * xlightPlugin = 8（v1.7 误写成 7；case 7 是 programInvoke，见
+     * xlight-hook-diagnosis.md，v1.8 修正）。 */
     private static final String CLS_II3 = "ii3";
 
     private static final String[] TARGETS = {
@@ -666,11 +667,12 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
     }
 
     // ii3.call(Object[]): Object — XR 的 JS 函数分发器；字段 a 是函数 id，
-    // xlightPlugin = 7（packed-switch key 7 的 case 里拼了
-    // com.alipay.adexchange.ad.facade.xlightPlugin 的调用参数；dex 静态确认）。
+    // xlightPlugin = 8（packed-switch key 8 的 case 里拼了
+    // com.alipay.adexchange.ad.facade.xlightPlugin 的调用参数；v1.7 误写成 7，
+    // 诊断见 xlight-hook-diagnosis.md，v1.8 修正）。
     // JS 侧调用 BaseTaskRpcCall.xlightPlugin(a, displayName,
     // '{"iepTaskSceneCode": "...","iepTaskType": "..."}')，返回 Boolean。
-    // hook 在 after 里只读参数和返回值，绝不改任何东西；id 不是 7 直接返回。
+    // hook 在 after 里只读参数和返回值，绝不改任何东西；id 不是 8 直接返回。
     private static void hookIi3(final Class<?> clazz) {
         final java.lang.reflect.Field fieldA;
         try {
@@ -685,7 +687,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     try {
-                        if (fieldA.getInt(param.thisObject) != 7) {
+                        if (fieldA.getInt(param.thisObject) != 8) {
                             return; // 只关心 xlightPlugin
                         }
                         Object[] args = (Object[]) param.args[0];
@@ -701,7 +703,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                     }
                 }
             });
-            log("hooked ii3.call (xlightPlugin, id=7)");
+            log("hooked ii3.call (xlightPlugin, id=8)");
         } catch (Throwable t) {
             log("hook ii3.call failed: " + t);
             hooked.remove(CLS_II3);

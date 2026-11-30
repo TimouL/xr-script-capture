@@ -186,12 +186,16 @@ public final class CaptureStore {
     /**
      * 默认只抓这些 op 的返回值（代码内可扩展白名单；无 UI 配置页）。
      * 覆盖本次目标：农场 refinedOperation 多阶段任务 + adtask 互动
-     * create/finish（丰收扩展与活动获得同属这一族）。
+     * create/finish（丰收扩展与活动获得同属这一族）+ xlightPlugin facade
+     *（v1.8：响应里的 playingResult.playingBizId 是 xlight 任务 id 的唯一来源，
+     * 只看 ii3.call 入参看不到它）。facade 一轮约 50 次，农场 xlight 任务
+     * 按天去重，200 条/op/天够用。
      */
     public static final Set<String> RPC_OP_WHITELIST = new HashSet<>(Arrays.asList(
             "com.alipay.antorchard.refinedOperation",
             "com.alipay.adtask.biz.mobilegw.service.interaction.create",
-            "com.alipay.adtask.biz.mobilegw.service.interaction.finish"));
+            "com.alipay.adtask.biz.mobilegw.service.interaction.finish",
+            "com.alipay.adexchange.ad.facade.xlightPlugin"));
     /** 单 op 每日最多记录条数（refinedOperation 一轮约 50 次调用，留足余量）。 */
     public static final int MAX_RPC_PER_OP_PER_DAY = 200;
     /** 每日 RPC 记录总字节上限（硬防护，超了当天不再写）。 */
@@ -424,9 +428,13 @@ public final class CaptureStore {
     /**
      * ob.F 每次调用只记 op 名与次数，不记参数、不记响应。用来回答
      * "refinedOperation 到底走没走 ob.F"——字段映射万一错了，白名单筛
-     * 不对，点名册里能立刻看出来。落盘文件 rpc_census_<日期>.json，
-     * 只含 op 名与次数；每累计 100 次或每 60 秒刷一次（先到者为准，
+     * 不对，点名册里能立刻看出来。落盘文件 rpc_census_<日期>_<pid>.json，
+     * 只含 op 名与次数（另带 pid 字段）；每累计 100 次或每 60 秒刷一次（先到者为准，
      * 进程随时可能被杀，间隔不能太长）。
+     * v1.8：每进程一个文件——v1.7 是所有进程共用一个 rpc_census_<日期>.json、
+     * 整文件覆盖写，后刷盘的进程会把先刷的盖掉（2026-11-30 的文件 62 个 op 里
+     * 缺 refinedOperation、interaction.*，尽管三者都走过 ob.F）。看全量时把
+     * 同日期的各 pid 文件加总。日期是 UTC（与 index.jsonl 的 timeStr 一致）。
      */
     private static final int CENSUS_FLUSH_EVERY_CALLS = 100;
     private static final long CENSUS_FLUSH_EVERY_MS = 60_000L;
@@ -468,6 +476,7 @@ public final class CaptureStore {
             ensureDir();
             StringBuilder sb = new StringBuilder();
             sb.append("{\"date\":\"").append(censusDay).append("\"");
+            sb.append(",\"pid\":").append(android.os.Process.myPid());
             sb.append(",\"updated\":\"").append(TS.format(new Date(now))).append("\"");
             sb.append(",\"ops\":{");
             boolean first = true;
@@ -480,7 +489,8 @@ public final class CaptureStore {
                         .append(e.getValue().intValue());
             }
             sb.append("}}");
-            File f = new File(DIR, "rpc_census_" + censusDay + ".json");
+            File f = new File(DIR, "rpc_census_" + censusDay + "_"
+                    + android.os.Process.myPid() + ".json");
             writeFile(f, sb.toString().getBytes(StandardCharsets.UTF_8));
             censusSinceFlush = 0;
             censusLastFlush = now;
