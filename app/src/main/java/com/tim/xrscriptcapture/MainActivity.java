@@ -301,8 +301,9 @@ public class MainActivity extends Activity {
         int scriptCount = 0;
         String last = "—";
         for (Entry e : entries) {
-            // .dis.txt files are derived views of a .bin, not separate scripts.
-            if (!"trigger".equals(e.kind) && !"dis".equals(e.kind)) {
+            // .dis.txt files are derived views of a .bin, not separate scripts;
+            // rpc records are RPC captures, not scripts either.
+            if (!"trigger".equals(e.kind) && !"dis".equals(e.kind) && !"rpc".equals(e.kind)) {
                 scriptCount++;
                 if (last.equals("—")) {
                     last = e.timeStr;

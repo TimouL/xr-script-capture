@@ -45,6 +45,15 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  * classes (before, every short obfuscated name flooded status.log with
  * hundreds of lines). The bytecode disassembler moved into the app itself
  * (QbcDisassembler), so a .bin can be decoded on-device from the list.
+ *
+ * v1.6: seventh target "ob" — XR's shared RPC executor
+ * ob.F(ob, g64, jv3, long, int): String. requestString / requestStringAll
+ * (and Mtop paths) all funnel through it; the jv3 request object carries
+ * op (field a), the [{params}] wire body (field b) and an extra string
+ * (field c); the return value is the raw response JSON. Only whitelisted
+ * ops are recorded (CaptureStore.RPC_OP_WHITELIST), with per-op daily
+ * caps, so the hook itself stays cheap: field a is read first and
+ * non-whitelisted calls return before touching anything else.
  */
 public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
@@ -57,9 +66,11 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
     private static final String CLS_QJS = "com.whl.quickjs.wrapper.QuickJSContext";
     private static final String CLS_H25 = "h25";
     private static final String CLS_F14 = "f14";
+    /** XR 共享 RPC 执行入口 ob.F（v1.6，见 hookOb）。 */
+    private static final String CLS_OB = "ob";
 
     private static final String[] TARGETS = {
-            CLS_P01, CLS_QJ3, CLS_RJ3, CLS_QJS, CLS_H25, CLS_F14
+            CLS_P01, CLS_QJ3, CLS_RJ3, CLS_QJS, CLS_H25, CLS_F14, CLS_OB
     };
 
     private static final Set<String> hooked = new HashSet<>();
@@ -406,6 +417,8 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                 hookH25(clazz);
             } else if (CLS_F14.equals(name)) {
                 hookF14(clazz);
+            } else if (CLS_OB.equals(name)) {
+                hookOb(clazz);
             } else {
                 hooked.remove(name); // not a target; allow a later re-check
             }
@@ -552,6 +565,72 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                     }
                 });
         log("hooked f14.H");
+    }
+
+    // ob.F(ob, g64, jv3, long, int): String — XR 的共享 RPC 执行入口。
+    // requestString / requestStringAll / requestStringNew / requestStringAllList
+    // 四个 JS 全局函数（Lji3.call 的 case 0–3，另有 Mtop 等原生路径）最终都
+    // 调它。jv3 请求对象（ctor (String, String, String) → 字段 a/b/c）：
+    //   a = op（如 com.alipay.antorchard.refinedOperation）
+    //   b = 入参体：脚本侧 params 字符串外包一层 [{...}]（Lta1.r/k 拼的）
+    //   c = 附加串（未被网络层使用，随记录一并保存）
+    // 返回值是原始响应 JSON 字符串。hook 在 after 里只读参数和返回值，
+    // 绝不改任何东西；先读 a 做白名单判断，白名单外直接返回，字段 b/c
+    // 与返回值只在白名单内才读。
+    private static void hookOb(final Class<?> clazz) {
+        ClassLoader loader = clazz.getClassLoader();
+        Class<?> g64Class;
+        Class<?> jv3Class;
+        try {
+            g64Class = Class.forName("g64", false, loader);
+            jv3Class = Class.forName("jv3", false, loader);
+        } catch (Throwable t) {
+            log("hook ob.F failed: cannot resolve g64/jv3: " + t);
+            hooked.remove(CLS_OB); // 允许重试循环稍后再试
+            return;
+        }
+        final java.lang.reflect.Field fieldA;
+        final java.lang.reflect.Field fieldB;
+        final java.lang.reflect.Field fieldC;
+        try {
+            fieldA = jv3Class.getField("a");
+            fieldB = jv3Class.getField("b");
+            fieldC = jv3Class.getField("c");
+        } catch (Throwable t) {
+            log("hook ob.F failed: cannot resolve jv3 fields: " + t);
+            hooked.remove(CLS_OB);
+            return;
+        }
+        try {
+            XposedHelpers.findAndHookMethod(clazz, "F", clazz, g64Class, jv3Class,
+                    long.class, int.class, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                Object req = param.args[2];
+                                if (req == null) {
+                                    return;
+                                }
+                                String op = (String) fieldA.get(req);
+                                if (!CaptureStore.isRpcOpWhitelisted(op)) {
+                                    return;
+                                }
+                                String params = (String) fieldB.get(req);
+                                String meta = (String) fieldC.get(req);
+                                String resp = (String) param.getResult();
+                                if (resp == null || resp.isEmpty()) {
+                                    return;
+                                }
+                                CaptureStore.captureRpc("ob.F", op, params, meta, resp);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            log("hooked ob.F (requestString RPC capture)");
+        } catch (Throwable t) {
+            log("hook ob.F failed: " + t);
+            hooked.remove(CLS_OB);
+        }
     }
 
     static void log(String msg) {

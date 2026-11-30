@@ -17,6 +17,7 @@ XR 的类运行在 `LspModuleClassLoader` 下，模块自身看不到它们，�
 | `QuickJSContext.compile / compileModule / evaluate / evaluateModule` | 源码字符串（若有） |
 | `QuickJSContext.execute(byte[])` | 待执行的字节 |
 | `h25.F(long)` / `f14.H(String)` | 解码辅助函数返回的字符串 |
+| `ob.F(ob, g64, jv3, long, int)`（v1.6） | requestString 家族的返回值：op + 入参 + 原始响应 JSON（只抓白名单 op，见下） |
 
 所有钩子体都包在 try/catch 里，出错也不会让支付宝崩溃；日志走 `XposedBridge.log`，标签 `[XRScriptCapture]`。
 
@@ -26,7 +27,22 @@ XR 的类运行在 `LspModuleClassLoader` 下，模块自身看不到它们，�
 
 - 文件名：`<脚本名>_<md5前8位>.js`（可读文本）或 `.bin`（疑似字节码）
 - 同一 MD5 只存一次（内存 + `index.jsonl` 去重，重启后仍有效）
-- `index.jsonl`：每行一条 JSON（time / hook / name / size / md5 / kind / file），kind 为 `js` / `bin` / `trigger`
+- `index.jsonl`：每行一条 JSON（time / hook / name / size / md5 / kind / file），kind 为 `js` / `bin` / `trigger` / `rpc`
+
+### RPC 返回值抓取（v1.6）
+
+`ob.F` 是 XR 的共享 RPC 执行入口（requestString 家族与 Mtop 路径最终都走它），返回值就是原始响应 JSON。只抓白名单里的 op（写死在 `CaptureStore.RPC_OP_WHITELIST`，可扩展，无 UI 配置页）：
+
+- `com.alipay.antorchard.refinedOperation`（农场多阶段任务）
+- `com.alipay.adtask.biz.mobilegw.service.interaction.create` / `.finish`（广告互动）
+
+每条记录一个 JSON 文本文件：`rpc_<op>_<时间戳>_<序号>.js`，内容为 `{"op","params","meta","response"}`（params 是脚本侧入参外包一层 `[{...}]` 的线上传输体；meta 是请求对象里的附加串；response 是原始响应 JSON）。index 里 kind 为 `rpc`、name 为 op，App 列表「全部」里可见，点开即全文。
+
+量级防护（requestString 每轮可达成百上千次，全量抓会打爆存储）：
+
+- 白名单外一律不记；单 op 每日最多 200 条；每日 RPC 总量上限 20MB
+- 单条记录上限 256KB（响应 200KB、入参 20KB、附加串 1KB，超了截断并标注）
+- 同一次调用即使响应相同也算独立事件（不做 MD5 去重）
 
 注意：只能抓到模块启用后 XR 实际执行过的脚本；之前跑过的不会回溯。XR 每次启动会重新下载脚本，覆盖面一两天内会慢慢补全。
 
