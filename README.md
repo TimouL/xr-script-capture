@@ -18,6 +18,8 @@ XR 的类运行在 `LspModuleClassLoader` 下，模块自身看不到它们，�
 | `QuickJSContext.execute(byte[])` | 待执行的字节 |
 | `h25.F(long)` / `f14.H(String)` | 解码辅助函数返回的字符串 |
 | `ob.F(ob, g64, jv3, long, int)`（v1.6） | requestString 家族的返回值：op + 入参 + 原始响应 JSON（只抓白名单 op，见下） |
+| `ii3.call(Object[])`（v1.7） | `BaseTaskRpcCall.xlightPlugin` 的入参（场景码/任务类型）与 boolean 返回值（只记 id=7 的调用） |
+| WebView `loadUrl` / `setWebViewClient` → `shouldInterceptRequest`（v1.7） | 页面加载的 URL + HTTP 方法（只记 URL，不读内容；只记农场/广告相关 URL，见下） |
 
 所有钩子体都包在 try/catch 里，出错也不会让支付宝崩溃；日志走 `XposedBridge.log`，标签 `[XRScriptCapture]`。
 
@@ -27,7 +29,27 @@ XR 的类运行在 `LspModuleClassLoader` 下，模块自身看不到它们，�
 
 - 文件名：`<脚本名>_<md5前8位>.js`（可读文本）或 `.bin`（疑似字节码）
 - 同一 MD5 只存一次（内存 + `index.jsonl` 去重，重启后仍有效）
-- `index.jsonl`：每行一条 JSON（time / hook / name / size / md5 / kind / file），kind 为 `js` / `bin` / `trigger` / `rpc`
+- `index.jsonl`：每行一条 JSON（time / hook / name / size / md5 / kind / file），kind 为 `js` / `bin` / `trigger` / `rpc` / `xlight` / `h5`
+
+### xlightPlugin 调用记录（v1.7）
+
+脚本执行农场广告任务时只调一次 Native 方法：`BaseTaskRpcCall.xlightPlugin(a, displayName, '{"iepTaskSceneCode": "<场景码>","iepTaskType": "<任务类型>"}')`，返回 boolean。hook 点是 XR 的 JS 函数分发器 `ii3.call(Object[])`（字段 `a` 是函数 id，`xlightPlugin = 7`，dex 静态确认），after 里只读入参和返回值。只写 index，不写文件：kind 为 `xlight`，name 为 `scene=<场景码> type=<任务类型> result=<true/false>`（超 200 字符截断）。每日上限 500 条（实际约 50 次/天）。
+
+### WebView URL 记录（v1.7）
+
+移植自 Sesame-m-mod 的 `H5CaptureHook`（0.1835）：hook 系统 WebView + 支付宝 Nebula 的 `APWebView` / `APWebViewClient`（Nebula 不继承系统 WebView；UC WebView 不覆盖）。`loadUrl`（页面导航兜底）与 `shouldInterceptRequest`（两个重载都按名挂）只记 URL + HTTP 方法，不读 body、不拦截、不改返回值。只写 index，不写文件：kind 为 `h5`，name 为 `<方法> <URL>`（超 300 字符截断）。
+
+过滤（不含标记的 URL 直接丢弃）：`yuyan`、`multi-stage-task`、`spaceCodeFeeds`、`antorchard`、`antfarm`、`adtask`（不区分大小写）。同一 URL 60 秒内只记一次，每日上限 2000 条。
+
+### ob.F op 点名册（v1.7，防翻车诊断）
+
+在 `ob.F` 的 after-hook 里、白名单判断之外，另记一本轻量点名册：每次调用只取字段 `a`（op 名）做计数，不记参数、不记响应。内存里维护 op→count，落盘为同目录下的 `rpc_census_<日期>.json`（`{"date","updated","ops":{...}}`，只含 op 名与次数），每累计 100 次或每 60 秒刷一次（先到者为准，进程随时可能被杀）。目的：明早一看点名册就知道 `refinedOperation` 到底走没走 `ob.F`（字段映射万一错了，白名单筛不对，点名册里能立刻看出来）。字段 `a` 取不到或不是 String 时跳过计数，不抛异常。
+
+### 定时抓取（v1.7）
+
+App 主界面（列表上方）有一排「定时抓取」开关 + 开始/结束时间按钮（点开时间选择器，24 小时制）。开关默认关：全天抓取（v1.6 行为）；开时只在窗口内记录。设置存成抓取目录下的 `capture_settings.json`（`{"enabled":true,"start":"00:00","end":"02:00"}`），UI 写、hook 读；hook 侧缓存设置，每 60 秒检查文件 mtime，变了才重读，变更最迟 60 秒后生效。
+
+窗口语义（设备本地时间）：开始 <= 结束时为 `[开始, 结束)`；开始 > 结束时为跨夜窗口（如 23:00–02:00）；开始 == 结束时窗口为空。窗口关住所有记录路径（脚本、rpc、xlight、h5、点名册都走同一个 `isWithinWindow()` 判定）。设置变化时在 `status.log` 留一行，App 诊断区可见。文件缺失/损坏或时间写坏时一律回到全天抓取，不静默停抓。「清空」不会删设置文件。
 
 ### RPC 返回值抓取（v1.6）
 

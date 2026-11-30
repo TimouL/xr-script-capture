@@ -29,12 +29,17 @@ import java.util.concurrent.atomic.AtomicInteger;
  * Index: index.jsonl, one JSON object per line:
  *   {time, timeStr, hook, name, size, md5, kind, file}
  * kind: "js" (readable text), "bin" (suspected bytecode), "trigger" (rj3.E
- * event, no file), "rpc" (requestString 返回值抓取，见 captureRpc)。
+ * event, no file), "rpc" (requestString 返回值抓取，见 captureRpc),
+ * "xlight" (BaseTaskRpcCall.xlightPlugin 调用记录，见 captureXlight),
+ * "h5" (WebView 页面 URL 记录，见 captureH5)。
  *
  * RPC 抓取（v1.6）：hook XR 的共享 RPC 入口 ob.F，只记录白名单 op 的
  * op + 入参 + 原始响应。注意 RPC 记录不走 MD5 去重——同一次调用即使
  * 响应字节相同也是独立事件；量级改由白名单 + 单 op 每日上限 + 每日
  * 总字节上限控制（见 RPC_* 常量）。
+ *
+ * xlight / H5 记录（v1.7）：只写 index，不写文件——记录本身很小，
+ * 全部信息都在 index 的 name 字段里（场景码/任务类型/结果、方法+URL）。
  */
 public final class CaptureStore {
 
@@ -120,7 +125,7 @@ public final class CaptureStore {
 
     /** Capture raw bytes (from p01.b / getModuleBytecode / execute). */
     public static void capture(String hook, String name, byte[] data) {
-        if (data == null || data.length == 0) {
+        if (data == null || data.length == 0 || !isWithinWindow()) {
             return;
         }
         synchronized (CaptureStore.class) {
@@ -155,6 +160,9 @@ public final class CaptureStore {
     /** Record an rj3.E trigger event (no bytes, no file). At most one entry
      * per script name per 60 s to keep the index readable. */
     public static void logTrigger(String hook, String name) {
+        if (!isWithinWindow()) {
+            return;
+        }
         if (name == null) {
             name = "";
         }
@@ -216,7 +224,7 @@ public final class CaptureStore {
      */
     public static void captureRpc(String hook, String op, String params,
                                   String meta, String response) {
-        if (op == null || response == null || response.isEmpty()) {
+        if (op == null || response == null || response.isEmpty() || !isWithinWindow()) {
             return;
         }
         synchronized (CaptureStore.class) {
@@ -298,6 +306,192 @@ public final class CaptureStore {
                 + "_" + rpcSeq.incrementAndGet() + ".js";
     }
 
+    // ---- xlightPlugin 调用记录（v1.7） ----
+
+    /** xlightPlugin 每日最多记录条数（农场广告任务约 50 次/天，留足余量）。 */
+    public static final int MAX_XLIGHT_PER_DAY = 500;
+    private static String xlightDay = "";
+    private static int xlightDayCount = 0;
+
+    /**
+     * 记录一次 BaseTaskRpcCall.xlightPlugin 调用：场景码 + 任务类型 +
+     * boolean 返回值。只写 index（kind="xlight"，file 为空），不写文件——
+     * 全部信息都在 name 里，时间戳由 index 自带。量级防护：每日上限。
+     */
+    public static void captureXlight(String sceneCode, String taskType, String result) {
+        if (!isWithinWindow()) {
+            return;
+        }
+        synchronized (CaptureStore.class) {
+            try {
+                ensureDir();
+                String today = RPC_DAY.format(new Date());
+                if (!today.equals(xlightDay)) {
+                    xlightDay = today;
+                    xlightDayCount = 0;
+                }
+                if (xlightDayCount >= MAX_XLIGHT_PER_DAY) {
+                    return;
+                }
+                String name = "scene=" + safe(sceneCode) + " type=" + safe(taskType)
+                        + " result=" + safe(result);
+                if (name.length() > 200) {
+                    name = name.substring(0, 200);
+                }
+                appendIndex("xlightPlugin", name, 0, "", "xlight", "");
+                xlightDayCount++;
+            } catch (Throwable t) {
+                HookEntry.log("captureXlight failed: " + t);
+            }
+        }
+    }
+
+    // ---- WebView URL 记录（v1.7） ----
+
+    /**
+     * 只记与农场/广告相关的 URL（含任一标记，不区分大小写；其余丢弃）。
+     * 标记取自已确认的农场广告任务页面形态：yuyan 多阶段任务页
+     * （multi-stage-task.html?spaceCodeFeeds=…）、农场与 adtask 相关地址。
+     */
+    public static final String[] H5_URL_MARKERS = {
+            "yuyan", "multi-stage-task", "spaceCodeFeeds",
+            "antorchard", "antfarm", "adtask"};
+    /** H5 记录每日最多条数。 */
+    public static final int MAX_H5_PER_DAY = 2000;
+    /** 同一 URL 60 秒内只记一次（shouldInterceptRequest 会对每个子资源各触发一次）。 */
+    private static final long H5_SAME_URL_MIN_INTERVAL_MS = 60_000L;
+    private static String h5Day = "";
+    private static int h5DayCount = 0;
+    private static final Map<String, Long> lastH5 = new HashMap<>();
+
+    /** hook 侧先判断，避免无关 URL 走到记录逻辑。 */
+    public static boolean isH5UrlWanted(String url) {
+        if (url == null || url.isEmpty()) {
+            return false;
+        }
+        String lower = url.toLowerCase(Locale.US);
+        for (String m : H5_URL_MARKERS) {
+            if (lower.contains(m)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 记录一次 WebView 页面/资源加载：HTTP 方法 + URL。只记 URL，不读 body、
+     * 不拦截、不改返回值。只写 index（kind="h5"，file 为空），name 为
+     * "<方法> <URL>"（过长截断）。量级防护：URL 过滤 → 同 URL 60 秒节流 →
+     * 每日上限。
+     */
+    public static void captureH5(String method, String url) {
+        if (!isWithinWindow() || !isH5UrlWanted(url)) {
+            return;
+        }
+        synchronized (CaptureStore.class) {
+            try {
+                ensureDir();
+                String today = RPC_DAY.format(new Date());
+                if (!today.equals(h5Day)) {
+                    h5Day = today;
+                    h5DayCount = 0;
+                    lastH5.clear();
+                }
+                if (h5DayCount >= MAX_H5_PER_DAY) {
+                    return;
+                }
+                long now = System.currentTimeMillis();
+                Long last = lastH5.get(url);
+                if (last != null && now - last < H5_SAME_URL_MIN_INTERVAL_MS) {
+                    return;
+                }
+                lastH5.put(url, now);
+                String name = (method == null || method.isEmpty() ? "?" : method)
+                        + " " + url;
+                if (name.length() > 300) {
+                    name = name.substring(0, 300);
+                }
+                appendIndex("H5", name, 0, "", "h5", "");
+                h5DayCount++;
+            } catch (Throwable t) {
+                HookEntry.log("captureH5 failed: " + t);
+            }
+        }
+    }
+
+    // ---- ob.F op 点名册（v1.7，防翻车诊断） ----
+
+    /**
+     * ob.F 每次调用只记 op 名与次数，不记参数、不记响应。用来回答
+     * "refinedOperation 到底走没走 ob.F"——字段映射万一错了，白名单筛
+     * 不对，点名册里能立刻看出来。落盘文件 rpc_census_<日期>.json，
+     * 只含 op 名与次数；每累计 100 次或每 60 秒刷一次（先到者为准，
+     * 进程随时可能被杀，间隔不能太长）。
+     */
+    private static final int CENSUS_FLUSH_EVERY_CALLS = 100;
+    private static final long CENSUS_FLUSH_EVERY_MS = 60_000L;
+    private static String censusDay = "";
+    private static final Map<String, Integer> rpcCensus = new HashMap<>();
+    private static int censusSinceFlush = 0;
+    private static long censusLastFlush = 0;
+
+    /** 在 ob.F after-hook 里、白名单判断之外调用；op 取不到或不是 String 时跳过。 */
+    public static void noteRpcOp(String op) {
+        if (op == null || op.isEmpty() || !isWithinWindow()) {
+            return;
+        }
+        synchronized (CaptureStore.class) {
+            try {
+                String today = RPC_DAY.format(new Date());
+                if (!today.equals(censusDay)) {
+                    censusDay = today;
+                    rpcCensus.clear();
+                    censusSinceFlush = 0;
+                    censusLastFlush = 0;
+                }
+                Integer n = rpcCensus.get(op);
+                rpcCensus.put(op, (n == null ? 0 : n.intValue()) + 1);
+                censusSinceFlush++;
+                long now = System.currentTimeMillis();
+                if (censusSinceFlush >= CENSUS_FLUSH_EVERY_CALLS
+                        || now - censusLastFlush >= CENSUS_FLUSH_EVERY_MS) {
+                    flushCensusLocked(now);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** 调用方已持有 CaptureStore.class 锁；只写小文件，不记日志（避免重入）。 */
+    private static void flushCensusLocked(long now) {
+        try {
+            ensureDir();
+            StringBuilder sb = new StringBuilder();
+            sb.append("{\"date\":\"").append(censusDay).append("\"");
+            sb.append(",\"updated\":\"").append(TS.format(new Date(now))).append("\"");
+            sb.append(",\"ops\":{");
+            boolean first = true;
+            for (Map.Entry<String, Integer> e : rpcCensus.entrySet()) {
+                if (!first) {
+                    sb.append(',');
+                }
+                first = false;
+                sb.append("\"").append(jsonEsc(e.getKey())).append("\":")
+                        .append(e.getValue().intValue());
+            }
+            sb.append("}}");
+            File f = new File(DIR, "rpc_census_" + censusDay + ".json");
+            writeFile(f, sb.toString().getBytes(StandardCharsets.UTF_8));
+            censusSinceFlush = 0;
+            censusLastFlush = now;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String safe(String s) {
+        return s == null ? "" : s;
+    }
+
     private static String jsonEsc(String s) {
         StringBuilder sb = new StringBuilder(s.length() + 16);
         for (int i = 0; i < s.length(); i++) {
@@ -327,6 +521,200 @@ public final class CaptureStore {
             }
         }
         return sb.toString();
+    }
+
+    // ---- 定时抓取设置（v1.7） ----
+
+    /**
+     * 定时抓取设置文件：UI（模块 App 进程）写，hook（支付宝进程）读。
+     * 格式：{"enabled":true,"start":"00:00","end":"02:00"}，时间均为设备本地时间 HH:mm。
+     * hook 侧缓存设置，每 60 秒检查一次文件 mtime，变了才重读；设置变更最迟 60 秒后生效。
+     * 文件缺失、损坏或开关关闭时均为全天抓取（v1.6 行为）。
+     */
+    public static final File SETTINGS_FILE = new File(DIR, "capture_settings.json");
+    private static final long SETTINGS_RECHECK_MS = 60_000L;
+    private static boolean settingsEnabled = false;
+    private static int settingsStartMin = 0;
+    private static int settingsEndMin = 0;
+    private static long settingsLastCheckMs = 0;
+    private static long settingsFileMtime = -1;
+    /** 上次写入 status.log 的设置摘要，避免重复刷屏。 */
+    private static String settingsLoggedKey = null;
+
+    /**
+     * 统一窗口判定：所有记录路径（脚本/rpc/xlight/h5/点名册）都先过它。
+     * 开关关（默认）→ 全天放行；开关开 → 只在窗口内放行。
+     * 窗口语义（设备本地时间）：开始 <= 结束时为 [开始, 结束)；开始 > 结束时为
+     * 跨夜窗口（如 23:00–02:00）；开始 == 结束时窗口为空。出错时一律放行，
+     * 绝不因设置问题静默停抓。
+     */
+    public static boolean isWithinWindow() {
+        synchronized (CaptureStore.class) {
+            try {
+                long now = System.currentTimeMillis();
+                if (now - settingsLastCheckMs >= SETTINGS_RECHECK_MS) {
+                    settingsLastCheckMs = now;
+                    loadSettingsLocked();
+                }
+                if (!settingsEnabled) {
+                    return true;
+                }
+                java.util.Calendar cal = java.util.Calendar.getInstance();
+                int nowMin = cal.get(java.util.Calendar.HOUR_OF_DAY) * 60
+                        + cal.get(java.util.Calendar.MINUTE);
+                if (settingsStartMin <= settingsEndMin) {
+                    return nowMin >= settingsStartMin && nowMin < settingsEndMin;
+                } else {
+                    // 跨夜窗口，如 23:00–02:00
+                    return nowMin >= settingsStartMin || nowMin < settingsEndMin;
+                }
+            } catch (Throwable ignored) {
+                return true;
+            }
+        }
+    }
+
+    /** 调用方已持有 CaptureStore.class 锁。文件 mtime 未变时不解析。 */
+    private static void loadSettingsLocked() {
+        long mtime = SETTINGS_FILE.exists() ? SETTINGS_FILE.lastModified() : -1;
+        if (mtime == settingsFileMtime) {
+            return;
+        }
+        settingsFileMtime = mtime;
+        settingsEnabled = false;
+        settingsStartMin = 0;
+        settingsEndMin = 0;
+        if (mtime < 0) {
+            logSettingsLocked(); // 文件被删：回到全天抓取
+            return;
+        }
+        try {
+            String json = new String(readAllBytes(SETTINGS_FILE), StandardCharsets.UTF_8);
+            int i = json.indexOf("\"enabled\"");
+            if (i >= 0) {
+                int c = json.indexOf(':', i + 9);
+                if (c >= 0) {
+                    settingsEnabled = json.substring(c + 1).trim().startsWith("true");
+                }
+            }
+            int sm = parseTimeMin(extractField(json, "start"));
+            int em = parseTimeMin(extractField(json, "end"));
+            if (settingsEnabled && (sm < 0 || em < 0)) {
+                settingsEnabled = false; // 时间写坏了就放行，不静默停抓
+            } else {
+                if (sm >= 0) {
+                    settingsStartMin = sm;
+                }
+                if (em >= 0) {
+                    settingsEndMin = em;
+                }
+            }
+        } catch (Throwable ignored) {
+            settingsEnabled = false;
+        }
+        logSettingsLocked();
+    }
+
+    /** 设置变化时在 status.log 留一行，方便在 App 诊断区看到当前窗口。 */
+    private static void logSettingsLocked() {
+        String key = settingsEnabled
+                ? "on " + formatTimeMin(settingsStartMin) + "-" + formatTimeMin(settingsEndMin)
+                : "off";
+        if (key.equals(settingsLoggedKey)) {
+            return;
+        }
+        settingsLoggedKey = key;
+        status("定时抓取：" + (settingsEnabled
+                ? "只在 " + formatTimeMin(settingsStartMin) + "–"
+                        + formatTimeMin(settingsEndMin) + "（本地时间）内记录"
+                : "已关闭，全天抓取"));
+    }
+
+    /** UI 侧保存设置：立即写文件；hook 侧最迟 60 秒后读到新值。 */
+    public static void saveSettings(boolean enabled, String start, String end) {
+        synchronized (CaptureStore.class) {
+            try {
+                ensureDir();
+                String json = "{\"enabled\":" + enabled
+                        + ",\"start\":\"" + jsonEsc(start == null ? "00:00" : start) + "\""
+                        + ",\"end\":\"" + jsonEsc(end == null ? "00:00" : end) + "\"}";
+                writeFile(SETTINGS_FILE, json.getBytes(StandardCharsets.UTF_8));
+                settingsLastCheckMs = 0; // 本进程下次判定立即重读
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** UI 侧读取当前设置：{enabled, start, end}；文件缺失时为 {false, "00:00", "00:00"}。 */
+    public static String[] readSettings() {
+        String[] def = {"false", "00:00", "00:00"};
+        if (!SETTINGS_FILE.exists()) {
+            return def;
+        }
+        try {
+            String json = new String(readAllBytes(SETTINGS_FILE), StandardCharsets.UTF_8);
+            int i = json.indexOf("\"enabled\"");
+            if (i >= 0) {
+                int c = json.indexOf(':', i + 9);
+                if (c >= 0) {
+                    def[0] = json.substring(c + 1).trim().startsWith("true") ? "true" : "false";
+                }
+            }
+            String s = extractField(json, "start");
+            String e = extractField(json, "end");
+            if (parseTimeMin(s) >= 0) {
+                def[1] = s;
+            }
+            if (parseTimeMin(e) >= 0) {
+                def[2] = e;
+            }
+        } catch (Throwable ignored) {
+        }
+        return def;
+    }
+
+    /** "HH:mm" → 自午夜起的分钟数；非法返回 -1。 */
+    public static int parseTimeMin(String s) {
+        if (s == null) {
+            return -1;
+        }
+        try {
+            String[] parts = s.trim().split(":");
+            if (parts.length != 2) {
+                return -1;
+            }
+            int h = Integer.parseInt(parts[0]);
+            int m = Integer.parseInt(parts[1]);
+            if (h < 0 || h > 23 || m < 0 || m > 59) {
+                return -1;
+            }
+            return h * 60 + m;
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    /** 分钟数 → "HH:mm"。 */
+    public static String formatTimeMin(int min) {
+        if (min < 0) {
+            min = 0;
+        }
+        if (min > 1439) {
+            min = 1439;
+        }
+        return String.format(Locale.US, "%02d:%02d", min / 60, min % 60);
+    }
+
+    private static byte[] readAllBytes(File f) throws Exception {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        try (FileInputStream in = new FileInputStream(f)) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                out.write(buf, 0, n);
+            }
+        }
+        return out.toByteArray();
     }
 
     // ---- internals ----

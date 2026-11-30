@@ -68,9 +68,12 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
     private static final String CLS_F14 = "f14";
     /** XR 共享 RPC 执行入口 ob.F（v1.6，见 hookOb）。 */
     private static final String CLS_OB = "ob";
+    /** XR 的 JS 函数分发器 ii3.call（v1.7，见 hookIi3）：字段 a 是函数 id，
+     * xlightPlugin = 7。 */
+    private static final String CLS_II3 = "ii3";
 
     private static final String[] TARGETS = {
-            CLS_P01, CLS_QJ3, CLS_RJ3, CLS_QJS, CLS_H25, CLS_F14, CLS_OB
+            CLS_P01, CLS_QJ3, CLS_RJ3, CLS_QJS, CLS_H25, CLS_F14, CLS_OB, CLS_II3
     };
 
     private static final Set<String> hooked = new HashSet<>();
@@ -171,8 +174,27 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                 } catch (Throwable ignored) {
                 }
             }
+            tryResolveWebView(loader);
         } finally {
             inDiscovery.set(Boolean.FALSE);
+        }
+    }
+
+    /** WebView 类与 Nebula client 不在 TARGETS 里：同样按名解析，缺失跳过
+     *（如 com.alipay.mywebview.sdk.WebView 不在 base.apk 里）。 */
+    private static void tryResolveWebView(ClassLoader loader) {
+        String[] names = {
+                WEBVIEW_CLASSES[0], WEBVIEW_CLASSES[1], WEBVIEW_CLASSES[2],
+                NEBULA_WEBVIEW_CLIENT_CLASS};
+        for (String name : names) {
+            if (hooked.contains(name)) {
+                continue;
+            }
+            try {
+                Class<?> clazz = Class.forName(name, false, loader);
+                maybeHookClass(clazz);
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -365,6 +387,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                     // will catch it when it loads.
                 }
             }
+            tryResolveWebView(loader);
         }
     }
 
@@ -419,6 +442,12 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                 hookF14(clazz);
             } else if (CLS_OB.equals(name)) {
                 hookOb(clazz);
+            } else if (CLS_II3.equals(name)) {
+                hookIi3(clazz);
+            } else if (isWebViewClass(name)) {
+                hookWebViewClass(clazz);
+            } else if (NEBULA_WEBVIEW_CLIENT_CLASS.equals(name)) {
+                hookClientClass(clazz);
             } else {
                 hooked.remove(name); // not a target; allow a later re-check
             }
@@ -612,6 +641,9 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                                     return;
                                 }
                                 String op = (String) fieldA.get(req);
+                                // 点名册（v1.7）：白名单判断之外，先记 op 名——字段映射
+                                // 万一错了，这里能立刻看到 refinedOperation 到底走没走 ob.F。
+                                CaptureStore.noteRpcOp(op);
                                 if (!CaptureStore.isRpcOpWhitelisted(op)) {
                                     return;
                                 }
@@ -631,6 +663,245 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             log("hook ob.F failed: " + t);
             hooked.remove(CLS_OB);
         }
+    }
+
+    // ii3.call(Object[]): Object — XR 的 JS 函数分发器；字段 a 是函数 id，
+    // xlightPlugin = 7（packed-switch key 7 的 case 里拼了
+    // com.alipay.adexchange.ad.facade.xlightPlugin 的调用参数；dex 静态确认）。
+    // JS 侧调用 BaseTaskRpcCall.xlightPlugin(a, displayName,
+    // '{"iepTaskSceneCode": "...","iepTaskType": "..."}')，返回 Boolean。
+    // hook 在 after 里只读参数和返回值，绝不改任何东西；id 不是 7 直接返回。
+    private static void hookIi3(final Class<?> clazz) {
+        final java.lang.reflect.Field fieldA;
+        try {
+            fieldA = findField(clazz, "a");
+        } catch (Throwable t) {
+            log("hook ii3.call failed: cannot resolve field a: " + t);
+            hooked.remove(CLS_II3); // 允许重试循环稍后再试
+            return;
+        }
+        try {
+            XposedHelpers.findAndHookMethod(clazz, "call", Object[].class, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        if (fieldA.getInt(param.thisObject) != 7) {
+                            return; // 只关心 xlightPlugin
+                        }
+                        Object[] args = (Object[]) param.args[0];
+                        if (args == null || args.length < 3) {
+                            return;
+                        }
+                        String json = args[2] instanceof String ? (String) args[2] : null;
+                        String scene = extractJsonString(json, "iepTaskSceneCode");
+                        String type = extractJsonString(json, "iepTaskType");
+                        CaptureStore.captureXlight(scene, type,
+                                String.valueOf(param.getResult()));
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            log("hooked ii3.call (xlightPlugin, id=7)");
+        } catch (Throwable t) {
+            log("hook ii3.call failed: " + t);
+            hooked.remove(CLS_II3);
+        }
+    }
+
+    /** getField 不到时退到 getDeclaredField + setAccessible（混淆字段未必 public）。 */
+    private static java.lang.reflect.Field findField(Class<?> clazz, String name)
+            throws Exception {
+        try {
+            return clazz.getField(name);
+        } catch (NoSuchFieldException e) {
+            java.lang.reflect.Field f = clazz.getDeclaredField(name);
+            f.setAccessible(true);
+            return f;
+        }
+    }
+
+    /** 从小 JSON 里按名取字符串值（如 {"iepTaskSceneCode": "…"}），取不到返回 ""。 */
+    private static String extractJsonString(String json, String key) {
+        if (json == null) {
+            return "";
+        }
+        String needle = "\"" + key + "\"";
+        int i = json.indexOf(needle);
+        if (i < 0) {
+            return "";
+        }
+        int colon = json.indexOf(':', i + needle.length());
+        if (colon < 0) {
+            return "";
+        }
+        int q1 = json.indexOf('"', colon + 1);
+        if (q1 < 0) {
+            return "";
+        }
+        int q2 = json.indexOf('"', q1 + 1);
+        if (q2 < 0) {
+            return "";
+        }
+        return json.substring(q1 + 1, q2);
+    }
+
+    // ---- WebView hook（v1.7）：只记 URL，不碰内容 ----
+    // 移植自 mod 的 H5CaptureHook（0.1835）：系统 WebView + 支付宝 Nebula
+    // APWebView/APWebViewClient；Nebula 不继承系统 WebView，UC WebView 不覆盖。
+    // Layer 1：WebView.loadUrl（页面导航兜底）；Layer 2：setWebViewClient 后对
+    // 实际 client 类挂 shouldInterceptRequest（两个重载都按名挂）。
+    // before-hook 只读 URL/方法，不读 body、不拦截、不改返回值。
+    private static final String[] WEBVIEW_CLASSES = {
+            "android.webkit.WebView",
+            "com.alipay.mywebview.sdk.WebView",
+            "com.alipay.mobile.nebula.webview.APWebView"
+    };
+    private static final String NEBULA_WEBVIEW_CLIENT_CLASS =
+            "com.alipay.mobile.nebula.webview.APWebViewClient";
+    private static final Set<String> hookedLoadUrlClasses =
+            Collections.synchronizedSet(new HashSet<String>());
+    private static final Set<String> hookedSetClientClasses =
+            Collections.synchronizedSet(new HashSet<String>());
+    private static final Set<String> hookedClientClasses =
+            Collections.synchronizedSet(new HashSet<String>());
+
+    private static boolean isWebViewClass(String name) {
+        for (String c : WEBVIEW_CLASSES) {
+            if (c.equals(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void hookWebViewClass(Class<?> clazz) {
+        hookLoadUrl(clazz);
+        hookSetWebViewClient(clazz);
+    }
+
+    private static void hookLoadUrl(Class<?> clazz) {
+        if (!hookedLoadUrlClasses.add(clazz.getName())) {
+            return;
+        }
+        hookAllMethodsByName(clazz, "loadUrl", new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                try {
+                    if (param.args == null || param.args.length == 0
+                            || !(param.args[0] instanceof String)) {
+                        return;
+                    }
+                    CaptureStore.captureH5("loadUrl", (String) param.args[0]);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        log("hooked WebView.loadUrl: " + clazz.getName());
+    }
+
+    private static void hookSetWebViewClient(Class<?> clazz) {
+        if (!hookedSetClientClasses.add(clazz.getName())) {
+            return;
+        }
+        hookAllMethodsByName(clazz, "setWebViewClient", new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                try {
+                    if (param.args == null || param.args.length == 0 || param.args[0] == null) {
+                        return;
+                    }
+                    hookClientClass(param.args[0].getClass());
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        log("hooked WebView.setWebViewClient: " + clazz.getName());
+    }
+
+    /** 对实际 client 类沿继承链挂 shouldInterceptRequest。不能直接 hook 基类
+     * WebViewClient，支付宝实际用的是子类（Nebula 是 APWebViewClient），
+     * 基类方法被重写后 hook 不生效。 */
+    private static void hookClientClass(Class<?> clazz) {
+        Class<?> current = clazz;
+        while (current != null && current != Object.class) {
+            if (hookedClientClasses.add(current.getName())) {
+                hookAllMethodsByName(current, "shouldInterceptRequest", interceptHook);
+            }
+            current = current.getSuperclass();
+        }
+    }
+
+    private static final XC_MethodHook interceptHook = new XC_MethodHook() {
+        @Override
+        protected void beforeHookedMethod(MethodHookParam param) {
+            try {
+                if (param.args == null || param.args.length < 2) {
+                    return;
+                }
+                String url = null;
+                String method = "?";
+                Object req = param.args[1];
+                if (req instanceof String) {
+                    // 旧重载 (WebView, String)：只有 URL，没有方法信息
+                    url = (String) req;
+                } else if (req != null) {
+                    // 新重载 (WebView, WebResourceRequest)：反射取 URL 与方法
+                    url = reflectRequestUrl(req);
+                    method = reflectRequestMethod(req);
+                }
+                if (url == null) {
+                    return;
+                }
+                CaptureStore.captureH5(method, url);
+            } catch (Throwable ignored) {
+            }
+        }
+    };
+
+    /** 反射取请求 URL：APWebResourceRequest / WebResourceRequest 都有 getUrl()（返回 Uri）。 */
+    private static String reflectRequestUrl(Object req) {
+        try {
+            java.lang.reflect.Method m = req.getClass().getMethod("getUrl");
+            Object u = m.invoke(req);
+            if (u instanceof String) {
+                return (String) u;
+            }
+            if (u != null) {
+                return u.toString();
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /** 反射取请求方法：APWebResourceRequest / WebResourceRequest 都有 getMethod()。 */
+    private static String reflectRequestMethod(Object req) {
+        try {
+            java.lang.reflect.Method m = req.getClass().getMethod("getMethod");
+            Object v = m.invoke(req);
+            if (v instanceof String && ((String) v).length() > 0) {
+                return (String) v;
+            }
+        } catch (Throwable ignored) {
+        }
+        return "?";
+    }
+
+    /** 等价于 XposedBridge.hookAllMethods：遍历本类声明的同名方法逐个挂载。 */
+    private static int hookAllMethodsByName(Class<?> clazz, String methodName,
+                                            XC_MethodHook callback) {
+        int count = 0;
+        for (java.lang.reflect.Method m : clazz.getDeclaredMethods()) {
+            if (!m.getName().equals(methodName)) {
+                continue;
+            }
+            try {
+                XposedBridge.hookMethod(m, callback);
+                count++;
+            } catch (Throwable ignored) {
+            }
+        }
+        return count;
     }
 
     static void log(String msg) {

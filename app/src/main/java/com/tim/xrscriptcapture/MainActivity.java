@@ -2,6 +2,7 @@ package com.tim.xrscriptcapture;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.TimePickerDialog;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
@@ -11,8 +12,11 @@ import android.view.View;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.CompoundButton;
 import android.widget.ListView;
+import android.widget.Switch;
 import android.widget.TextView;
+import android.widget.TimePicker;
 import android.widget.Toast;
 
 import org.json.JSONObject;
@@ -52,6 +56,16 @@ public class MainActivity extends Activity {
     private Button filterBinBtn;
     private Button filterDisBtn;
     private Button filterTriggerBtn;
+
+    /** 定时抓取设置（v1.7）：开关 + 开始/结束时间，写 capture_settings.json，hook 侧读。 */
+    private Switch schedSwitch;
+    private Button schedStartBtn;
+    private Button schedEndBtn;
+    private boolean schedEnabled;
+    private int schedStartMin;
+    private int schedEndMin;
+    /** refreshSchedUi 里 setChecked 会触发监听，用它防递归保存。 */
+    private boolean schedUiUpdating;
 
     static final class Entry {
         String hook;
@@ -106,6 +120,36 @@ public class MainActivity extends Activity {
         filterBinBtn.setOnClickListener(filterListener);
         filterDisBtn.setOnClickListener(filterListener);
         filterTriggerBtn.setOnClickListener(filterListener);
+
+        // 定时抓取（v1.7）：开关默认关（全天抓取）；开时只在窗口内记录。
+        schedSwitch = findViewById(R.id.sched_switch);
+        schedStartBtn = findViewById(R.id.sched_start);
+        schedEndBtn = findViewById(R.id.sched_end);
+        loadSchedSettings();
+        schedSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                if (schedUiUpdating) {
+                    return;
+                }
+                schedEnabled = isChecked;
+                saveSchedSettings();
+                refreshSchedUi();
+            }
+        });
+        schedStartBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showSchedTimePicker(true);
+            }
+        });
+        schedEndBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showSchedTimePicker(false);
+            }
+        });
+        refreshSchedUi();
 
         adapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_2,
                 android.R.id.text1, new ArrayList<String>());
@@ -301,13 +345,17 @@ public class MainActivity extends Activity {
         int scriptCount = 0;
         String last = "—";
         for (Entry e : entries) {
-            // .dis.txt files are derived views of a .bin, not separate scripts;
-            // rpc records are RPC captures, not scripts either.
-            if (!"trigger".equals(e.kind) && !"dis".equals(e.kind) && !"rpc".equals(e.kind)) {
-                scriptCount++;
-                if (last.equals("—")) {
-                    last = e.timeStr;
-                }
+            // .dis.txt 文件是 .bin 的派生视图，rpc/xlight/h5 是抓取记录不是脚本，
+            // 点名册与设置文件也不是脚本——都不计入脚本数。
+            if ("trigger".equals(e.kind) || "dis".equals(e.kind) || "rpc".equals(e.kind)
+                    || "xlight".equals(e.kind) || "h5".equals(e.kind)
+                    || (e.file != null && (e.file.startsWith("rpc_census_")
+                            || e.file.equals("capture_settings.json")))) {
+                continue;
+            }
+            scriptCount++;
+            if (last.equals("—")) {
+                last = e.timeStr;
             }
         }
         statusView.setText("共 " + scriptCount + " 个脚本（" + entries.size() + " 条记录） · 最近：" + last);
@@ -416,12 +464,64 @@ public class MainActivity extends Activity {
             return;
         }
         for (File f : files) {
-            if (f.getName().equals("status.log")) {
-                continue; // keep the diagnostics diary when clearing captures
+            if (f.getName().equals("status.log")
+                    || f.getName().equals("capture_settings.json")) {
+                continue; // 保留诊断日志与定时抓取设置；清空只删抓取记录
             }
             f.delete();
         }
         Toast.makeText(this, "已清空", Toast.LENGTH_SHORT).show();
+    }
+
+    /** 定时抓取设置（v1.7）：从 capture_settings.json 读当前值。 */
+    private void loadSchedSettings() {
+        String[] s = CaptureStore.readSettings();
+        schedEnabled = "true".equals(s[0]);
+        int sm = CaptureStore.parseTimeMin(s[1]);
+        int em = CaptureStore.parseTimeMin(s[2]);
+        schedStartMin = sm >= 0 ? sm : 0;
+        schedEndMin = em >= 0 ? em : 0;
+    }
+
+    private void refreshSchedUi() {
+        schedUiUpdating = true;
+        try {
+            schedSwitch.setChecked(schedEnabled);
+            schedStartBtn.setText("开始 " + CaptureStore.formatTimeMin(schedStartMin));
+            schedEndBtn.setText("结束 " + CaptureStore.formatTimeMin(schedEndMin));
+            schedStartBtn.setEnabled(schedEnabled);
+            schedEndBtn.setEnabled(schedEnabled);
+        } finally {
+            schedUiUpdating = false;
+        }
+    }
+
+    /** 改动立即写文件；支付宝进程里的 hook 最迟 60 秒后读到新值。 */
+    private void saveSchedSettings() {
+        CaptureStore.saveSettings(schedEnabled,
+                CaptureStore.formatTimeMin(schedStartMin),
+                CaptureStore.formatTimeMin(schedEndMin));
+        Toast.makeText(this, schedEnabled
+                ? "已保存：只在 " + CaptureStore.formatTimeMin(schedStartMin)
+                        + "–" + CaptureStore.formatTimeMin(schedEndMin) + " 抓取（1 分钟内生效）"
+                : "已保存：全天抓取", Toast.LENGTH_SHORT).show();
+    }
+
+    private void showSchedTimePicker(final boolean isStart) {
+        int cur = isStart ? schedStartMin : schedEndMin;
+        new TimePickerDialog(this, new TimePickerDialog.OnTimeSetListener() {
+            @Override
+            public void onTimeSet(TimePicker view, int hourOfDay, int minute) {
+                int v = hourOfDay * 60 + minute;
+                if (isStart) {
+                    schedStartMin = v;
+                } else {
+                    schedEndMin = v;
+                }
+                saveSchedSettings();
+                refreshSchedUi();
+            }
+        }, cur / 60, cur % 60, true).show();
     }
 
     private static String formatSize(long bytes) {
