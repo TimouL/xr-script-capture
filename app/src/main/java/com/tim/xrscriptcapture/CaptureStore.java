@@ -36,7 +36,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * RPC 抓取（v1.6）：hook XR 的共享 RPC 入口 ob.F，只记录白名单 op 的
  * op + 入参 + 原始响应。注意 RPC 记录不走 MD5 去重——同一次调用即使
  * 响应字节相同也是独立事件；量级改由白名单 + 单 op 每日上限 + 每日
- * 总字节上限控制（见 RPC_* 常量）。
+ * 总字节上限控制（见 RPC_* 常量）。v1.9：农场50条不限量开关开着且落在
+ * 定时窗口内时，三个上限全部放开（见 isFarmUncapped）。
  *
  * xlight / H5 记录（v1.7）：只写 index，不写文件——记录本身很小，
  * 全部信息都在 index 的 name 字段里（场景码/任务类型/结果、方法+URL）。
@@ -225,6 +226,8 @@ public final class CaptureStore {
      * index 里 kind="rpc"、name=op。每条调用都是独立事件，不做 MD5 去重。
      * 量级防护（都在 CaptureStore.class 锁内）：白名单 → 单 op 每日上限
      * → 每日总字节上限；字段先按字节截断，整条再卡 256KB。
+     * v1.9：农场50条不限量生效时（isFarmUncapped），三个上限全部跳过，
+     * 响应存全文；入参/附加串的截断不变。
      */
     public static void captureRpc(String hook, String op, String params,
                                   String meta, String response) {
@@ -243,21 +246,22 @@ public final class CaptureStore {
                 if (!RPC_OP_WHITELIST.contains(op)) {
                     return;
                 }
+                boolean uncapped = isFarmUncapped();
                 Integer n = rpcDayCount.get(op);
                 int count = n == null ? 0 : n.intValue();
-                if (count >= MAX_RPC_PER_OP_PER_DAY) {
+                if (!uncapped && count >= MAX_RPC_PER_OP_PER_DAY) {
                     return;
                 }
-                String record = buildRpcRecord(op, params, meta, response);
+                String record = buildRpcRecord(op, params, meta, response, uncapped);
                 byte[] data = record.getBytes(StandardCharsets.UTF_8);
-                if (data.length > MAX_RPC_RECORD_BYTES) {
+                if (!uncapped && data.length > MAX_RPC_RECORD_BYTES) {
                     // 字段已按字节截断，理论上到不了这里；万一超了直接截断
                     // 整条（JSON 可能不完整，但文件仍可读、索引 size 真实）。
                     byte[] cut = new byte[MAX_RPC_RECORD_BYTES];
                     System.arraycopy(data, 0, cut, 0, MAX_RPC_RECORD_BYTES);
                     data = cut;
                 }
-                if (rpcDayBytes + data.length > MAX_RPC_DAY_BYTES) {
+                if (!uncapped && rpcDayBytes + data.length > MAX_RPC_DAY_BYTES) {
                     return;
                 }
                 String md5 = md5Hex(data);
@@ -273,10 +277,14 @@ public final class CaptureStore {
     }
 
     private static String buildRpcRecord(String op, String params,
-                                         String meta, String response) {
+                                         String meta, String response, boolean uncapped) {
         String p = truncateBytes(params, MAX_RPC_PARAMS_BYTES, "\n...[params truncated]");
         String m = truncateBytes(meta, MAX_RPC_META_BYTES, "...[truncated]");
-        String r = truncateBytes(response, MAX_RPC_RESPONSE_BYTES, "\n...[response truncated]");
+        // 不限量时响应存全文，不截断：playingBizId 在 facade 响应最末尾，
+        // 200KB 截断会把它切掉。入参/附加串的截断不受不限量影响。
+        String r = uncapped
+                ? (response == null ? "" : response)
+                : truncateBytes(response, MAX_RPC_RESPONSE_BYTES, "\n...[response truncated]");
         StringBuilder sb = new StringBuilder();
         sb.append("{\"op\":\"").append(jsonEsc(op)).append("\"");
         sb.append(",\"params\":\"").append(jsonEsc(p)).append("\"");
@@ -537,13 +545,16 @@ public final class CaptureStore {
 
     /**
      * 定时抓取设置文件：UI（模块 App 进程）写，hook（支付宝进程）读。
-     * 格式：{"enabled":true,"start":"00:00","end":"02:00"}，时间均为设备本地时间 HH:mm。
+     * 格式：{"enabled":true,"start":"00:00","end":"02:00","farmUncapped":false}，
+     * 时间均为设备本地时间 HH:mm。v1.9 的 farmUncapped：农场50条不限量，
+     * 只在定时窗口内生效（见 isFarmUncapped）。
      * hook 侧缓存设置，每 60 秒检查一次文件 mtime，变了才重读；设置变更最迟 60 秒后生效。
      * 文件缺失、损坏或开关关闭时均为全天抓取（v1.6 行为）。
      */
     public static final File SETTINGS_FILE = new File(DIR, "capture_settings.json");
     private static final long SETTINGS_RECHECK_MS = 60_000L;
     private static boolean settingsEnabled = false;
+    private static boolean settingsFarmUncapped = false;
     private static int settingsStartMin = 0;
     private static int settingsEndMin = 0;
     private static long settingsLastCheckMs = 0;
@@ -584,6 +595,21 @@ public final class CaptureStore {
         }
     }
 
+    /**
+     * 农场50条不限量（v1.9）：三个条件同时成立才生效——
+     * farmUncapped 开着、定时抓取开着、当前时间落在定时窗口内。
+     * isWithinWindow() 在定时开关关闭时全天放行，所以必须显式再查
+     * settingsEnabled，否则不限量会在全天抓取下失控。调用方已持有
+     * CaptureStore.class 锁时可直接调（synchronized 可重入）。
+     * 只影响 captureRpc（白名单农场 op 的三个上限）；xlight/h5 上限、
+     * 点名册与 isWithinWindow() 对各记录路径的门控都不动。
+     */
+    public static boolean isFarmUncapped() {
+        synchronized (CaptureStore.class) {
+            return settingsFarmUncapped && settingsEnabled && isWithinWindow();
+        }
+    }
+
     /** 调用方已持有 CaptureStore.class 锁。文件 mtime 未变时不解析。 */
     private static void loadSettingsLocked() {
         long mtime = SETTINGS_FILE.exists() ? SETTINGS_FILE.lastModified() : -1;
@@ -592,6 +618,7 @@ public final class CaptureStore {
         }
         settingsFileMtime = mtime;
         settingsEnabled = false;
+        settingsFarmUncapped = false;
         settingsStartMin = 0;
         settingsEndMin = 0;
         if (mtime < 0) {
@@ -605,6 +632,13 @@ public final class CaptureStore {
                 int c = json.indexOf(':', i + 9);
                 if (c >= 0) {
                     settingsEnabled = json.substring(c + 1).trim().startsWith("true");
+                }
+            }
+            int fi = json.indexOf("\"farmUncapped\"");
+            if (fi >= 0) {
+                int c = json.indexOf(':', fi + 14);
+                if (c >= 0) {
+                    settingsFarmUncapped = json.substring(c + 1).trim().startsWith("true");
                 }
             }
             int sm = parseTimeMin(extractField(json, "start"));
@@ -621,6 +655,7 @@ public final class CaptureStore {
             }
         } catch (Throwable ignored) {
             settingsEnabled = false;
+            settingsFarmUncapped = false;
         }
         logSettingsLocked();
     }
@@ -629,6 +664,7 @@ public final class CaptureStore {
     private static void logSettingsLocked() {
         String key = settingsEnabled
                 ? "on " + formatTimeMin(settingsStartMin) + "-" + formatTimeMin(settingsEndMin)
+                        + (settingsFarmUncapped ? " uncapped" : "")
                 : "off";
         if (key.equals(settingsLoggedKey)) {
             return;
@@ -637,17 +673,20 @@ public final class CaptureStore {
         status("定时抓取：" + (settingsEnabled
                 ? "只在 " + formatTimeMin(settingsStartMin) + "–"
                         + formatTimeMin(settingsEndMin) + "（本地时间）内记录"
+                        + (settingsFarmUncapped ? "；农场50条不限量开" : "")
                 : "已关闭，全天抓取"));
     }
 
     /** UI 侧保存设置：立即写文件；hook 侧最迟 60 秒后读到新值。 */
-    public static void saveSettings(boolean enabled, String start, String end) {
+    public static void saveSettings(boolean enabled, String start, String end,
+                                    boolean farmUncapped) {
         synchronized (CaptureStore.class) {
             try {
                 ensureDir();
                 String json = "{\"enabled\":" + enabled
                         + ",\"start\":\"" + jsonEsc(start == null ? "00:00" : start) + "\""
-                        + ",\"end\":\"" + jsonEsc(end == null ? "00:00" : end) + "\"}";
+                        + ",\"end\":\"" + jsonEsc(end == null ? "00:00" : end) + "\""
+                        + ",\"farmUncapped\":" + farmUncapped + "}";
                 writeFile(SETTINGS_FILE, json.getBytes(StandardCharsets.UTF_8));
                 settingsLastCheckMs = 0; // 本进程下次判定立即重读
             } catch (Throwable ignored) {
@@ -655,9 +694,11 @@ public final class CaptureStore {
         }
     }
 
-    /** UI 侧读取当前设置：{enabled, start, end}；文件缺失时为 {false, "00:00", "00:00"}。 */
+    /** UI 侧读取当前设置：{enabled, start, end, farmUncapped}；
+     * 文件缺失时为 {false, "00:00", "00:00", "false"}；老文件没有
+     * farmUncapped 字段时读作 false。 */
     public static String[] readSettings() {
-        String[] def = {"false", "00:00", "00:00"};
+        String[] def = {"false", "00:00", "00:00", "false"};
         if (!SETTINGS_FILE.exists()) {
             return def;
         }
@@ -668,6 +709,13 @@ public final class CaptureStore {
                 int c = json.indexOf(':', i + 9);
                 if (c >= 0) {
                     def[0] = json.substring(c + 1).trim().startsWith("true") ? "true" : "false";
+                }
+            }
+            int fi = json.indexOf("\"farmUncapped\"");
+            if (fi >= 0) {
+                int c = json.indexOf(':', fi + 14);
+                if (c >= 0) {
+                    def[3] = json.substring(c + 1).trim().startsWith("true") ? "true" : "false";
                 }
             }
             String s = extractField(json, "start");

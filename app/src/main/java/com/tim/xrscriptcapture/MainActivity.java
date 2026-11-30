@@ -64,6 +64,10 @@ public class MainActivity extends Activity {
     private boolean schedEnabled;
     private int schedStartMin;
     private int schedEndMin;
+    /** 农场50条不限量（v1.9）：只在定时窗口内生效；定时抓取关时置灰。 */
+    private Switch farmUncappedSwitch;
+    private TextView farmHint;
+    private boolean farmUncapped;
     /** refreshSchedUi 里 setChecked 会触发监听，用它防递归保存。 */
     private boolean schedUiUpdating;
 
@@ -147,6 +151,22 @@ public class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 showSchedTimePicker(false);
+            }
+        });
+        // 农场50条不限量（v1.9）：只在定时窗口内生效；定时抓取关时置灰。
+        farmUncappedSwitch = findViewById(R.id.farm_uncapped_switch);
+        farmHint = findViewById(R.id.farm_hint);
+        farmUncappedSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                if (schedUiUpdating) {
+                    return;
+                }
+                farmUncapped = isChecked;
+                writeSchedSettings();
+                Toast.makeText(MainActivity.this, farmUncapped
+                        ? "已保存：农场50条不限量开（只在定时窗口内生效，抓完一轮记得关）"
+                        : "已保存：农场50条不限量关", Toast.LENGTH_SHORT).show();
             }
         });
         refreshSchedUi();
@@ -481,6 +501,7 @@ public class MainActivity extends Activity {
         int em = CaptureStore.parseTimeMin(s[2]);
         schedStartMin = sm >= 0 ? sm : 0;
         schedEndMin = em >= 0 ? em : 0;
+        farmUncapped = s.length > 3 && "true".equals(s[3]);
     }
 
     private void refreshSchedUi() {
@@ -491,16 +512,28 @@ public class MainActivity extends Activity {
             schedEndBtn.setText("结束 " + CaptureStore.formatTimeMin(schedEndMin));
             schedStartBtn.setEnabled(schedEnabled);
             schedEndBtn.setEnabled(schedEnabled);
+            // 不限量只在定时窗口内生效：定时抓取关时置灰，值保留，
+            // 再开定时抓取即恢复；hook 侧同样以定时开关为门控。
+            farmUncappedSwitch.setChecked(farmUncapped);
+            farmUncappedSwitch.setEnabled(schedEnabled);
+            farmHint.setText(schedEnabled
+                    ? "不限量只在定时窗口内生效；一轮约 30–50MB，抓完一轮记得关。"
+                    : "需先开启定时抓取，不限量只在定时窗口内生效。");
         } finally {
             schedUiUpdating = false;
         }
     }
 
     /** 改动立即写文件；支付宝进程里的 hook 最迟 60 秒后读到新值。 */
-    private void saveSchedSettings() {
+    private void writeSchedSettings() {
         CaptureStore.saveSettings(schedEnabled,
                 CaptureStore.formatTimeMin(schedStartMin),
-                CaptureStore.formatTimeMin(schedEndMin));
+                CaptureStore.formatTimeMin(schedEndMin), farmUncapped);
+    }
+
+    /** 改动立即写文件并提示窗口；支付宝进程里的 hook 最迟 60 秒后读到新值。 */
+    private void saveSchedSettings() {
+        writeSchedSettings();
         Toast.makeText(this, schedEnabled
                 ? "已保存：只在 " + CaptureStore.formatTimeMin(schedStartMin)
                         + "–" + CaptureStore.formatTimeMin(schedEndMin) + " 抓取（1 分钟内生效）"

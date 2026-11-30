@@ -127,6 +127,28 @@
             android:textSize="13sp" />
     </LinearLayout>
 
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:orientation="horizontal"
+        android:gravity="center_vertical">
+
+        <Switch
+            android:id="@+id/farm_uncapped_switch"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="农场50条不限量" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/farm_hint"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:text="需先开启定时抓取，不限量只在定时窗口内生效。"
+        android:textSize="12sp" />
+
     <TextView
         android:id="@+id/diag_title"
         android:layout_width="match_parent"
