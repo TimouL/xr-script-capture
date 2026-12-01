@@ -131,7 +131,10 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         hostAttached = true;
         installChokePointHooks();
         hookAlreadyLoaded(lpparam.classLoader);
-        tryHookMtop(lpparam.classLoader);
+        // 注意：这里绝不能调 tryHookMtop()——它要取 LauncherApplicationAgent.getInstance()，
+        // 内部等框架初始化的 CountDownLatch，而框架初始化要等主线程走完
+        // handleBindApplication，死锁会把主线程卡死（白屏，v2.0.2 已证实）。
+        // Mtop hook 只由 scheduleRetry 的后台线程装。
         scheduleRetry(lpparam.classLoader);
     }
 
@@ -764,26 +767,53 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
     // 先读 apiName 再判断，不碰参数与返回值。
     // 只读不改：after-hook，只读入参 JSONObject 与返回值，绝不改任何东西。
     // 时机：MtopService 在支付宝初始化后才可解析；解析不到时不报错，
-    // 由 scheduleRetry 定期重试（handleLoadPackage 与每次重试都会调这里）。
+    // 只由 scheduleRetry 的后台线程定期重试。handleLoadPackage 绝不能调这里：
+    // getInstance() 内部等框架初始化的 CountDownLatch，主线程调它就是死锁
+    // （白屏，v2.0.2 已证实）。即使在后台线程，getInstance() 也可能永久
+    // park，所以解析全程走带 10 秒超时的 worker 线程，超时就放弃这次尝试。
     private static synchronized void tryHookMtop(final ClassLoader loader) {
         if (mtopHooked || loader == null || !isHostProcess()) {
             return;
         }
+        final Object[] svcBox = new Object[1];
+        Thread resolver = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Class<?> laaClass = Class.forName(CLS_LAA, false, loader);
+                    Object app = laaClass.getMethod("getInstance").invoke(null);
+                    if (app == null) {
+                        return;
+                    }
+                    Object ctx = app.getClass().getMethod("getMicroApplicationContext").invoke(app);
+                    if (ctx == null) {
+                        return;
+                    }
+                    svcBox[0] = ctx.getClass().getMethod("findServiceByInterface", String.class)
+                            .invoke(ctx, CLS_MTOP_SERVICE);
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "XRScriptCapture-mtop-resolve");
+        resolver.setDaemon(true);
+        resolver.start();
         try {
-            Class<?> laaClass = Class.forName(CLS_LAA, false, loader);
-            Object app = laaClass.getMethod("getInstance").invoke(null);
-            if (app == null) {
-                return;
-            }
-            Object ctx = app.getClass().getMethod("getMicroApplicationContext").invoke(app);
-            if (ctx == null) {
-                return;
-            }
-            Object svc = ctx.getClass().getMethod("findServiceByInterface", String.class)
-                    .invoke(ctx, CLS_MTOP_SERVICE);
-            if (svc == null) {
-                return;
-            }
+            resolver.join(10000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return;
+        }
+        if (resolver.isAlive()) {
+            // getInstance() 还卡在框架初始化的锁上；放弃这次尝试，scheduleRetry
+            // 下次再试。daemon worker 留在锁上（锁放开后它自己结束，结果丢弃）。
+            log("hook Mtop: resolve timed out (framework not ready), will retry");
+            return;
+        }
+        Object svc = svcBox[0];
+        if (svc == null) {
+            return;
+        }
+        try {
             final Class<?> jsonCls = Class.forName(CLS_FASTJSON_OBJECT, false, loader);
             final java.lang.reflect.Method getString =
                     jsonCls.getMethod("getString", String.class);

@@ -84,6 +84,11 @@ App 主界面（列表上方）有一排「定时抓取」开关 + 开始/结束
 - **界面看到所有内容**：rpc 点开直接看完整 JSON（op + 入参 + 响应）；xlight/h5/trigger 点开看详情，不再是「没有文件」的提示；所有 kind 都能进列表、能被标签筛出来。点名册与设置文件不再进列表（它们不是抓取内容）。
 - **H5 全量**：URL 标记过滤去掉，全量记录；同一 URL 60 秒节流保留。
 
+### v2.0.3（2026-12-02）：Mtop hook 改后台装，修死锁白屏
+
+- **问题**：v2.0.2 只把写盘挪到了后台线程，但白屏的真凶不是写盘——是 `handleLoadPackage` 在主线程同步调 `tryHookMtop()`，它反射调 `LauncherApplicationAgent.getInstance()`，内部等框架初始化的 CountDownLatch，而框架初始化要等主线程走完 `handleBindApplication`，**死锁**。MIUI 慢应用告警 5 次采样主线程全停在 `CountDownLatch.await()`，进程 42 秒后被系统杀掉，一次 `Displayed` 都没有。v1.9 没有 Mtop hook 所以从不白屏。
+- **修法**：`handleLoadPackage` 里删掉同步的 `tryHookMtop()` 调用，Mtop hook 只由 `scheduleRetry` 的后台线程装（每 10s/30s/60s/120s 重试，框架起来后自然装上）；`tryHookMtop` 里的 `getInstance()` + 取服务全程走带 10 秒超时的 daemon worker 线程，超时就放弃这次尝试、不拖住重试线程。异步写盘器保留；**抓取全量不动**，不加白名单、不采样、不关 hook。
+
 ### v2.0.2（2026-12-02）：后台写盘，修白屏（抓取全量不动）
 
 - **问题**：v2.0 拿掉 RPC 白名单/上限 + 新加 Mtop hook 后，每一次 RPC/Mtop 调用都在调用线程上同步写盘（`writeFile` + `appendIndex`，全局锁）。支付宝启动时几百次 RPC/Mtop 很多在主线程上，累计写盘把主线程堵死 → 分身支付宝启动白屏（手机上装的 v2.0.1，关掉抓取模块才恢复）。
