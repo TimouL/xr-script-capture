@@ -46,6 +46,11 @@ import java.util.concurrent.atomic.AtomicInteger;
  * 点名册里 0 条 mtop。hook 点是支付宝 MtopService 的
  * syncRequestFastJson(JSONObject)（mod 的 MtopCaller 已证实该入口可用），
  * 只记 XR 的 4 个 Mtop API 家族（见 MTOP_API_PREFIXES）。
+ *
+ * v2.0.2：后台单线程写盘（修白屏）。v2.0 拿掉 RPC 白名单/上限 + 新加 Mtop
+ * hook 后，每次 RPC/Mtop 都在调用线程上同步写盘，支付宝启动时几百次调用
+ * 把主线程堵死 → 白屏。现在所有 capture 入口只在调用线程做内存里的事，
+ * 写文件 + 写 index 丢进后台队列立刻返回；抓取内容/量级一律不变。
  */
 public final class CaptureStore {
 
@@ -122,6 +127,202 @@ public final class CaptureStore {
         }
     }
 
+    // ---- v2.0.2：后台单线程写盘器（修白屏） ----
+    //
+    // 根因：v2.0 拿掉 RPC 白名单/上限 + 新加 Mtop hook 后，每一次 RPC/Mtop
+    // 调用都在调用线程上同步写盘（writeFile + appendIndex，全局锁）。支付宝
+    // 启动时几百次 RPC/Mtop 很多在主线程上，累计写盘把主线程堵死 → 白屏。
+    // 修法：所有 capture 入口只在调用线程做内存里的事（拼记录、算 md5、
+    // 生成文件名、更新 dirBytes、拼 index 行文本），写文件 + 写 index 丢进
+    // 队列立刻返回；后台单线程按顺序写盘。抓取内容/量级一律不变（不加白名单、
+    // 不采样、不丢记录、不关 hook）。isWithinWindow/hasCapacity 的读操作仍在
+    // 调用线程（60s 缓存，量小）；建目录/读 index/扫目录只在后台线程首次写盘
+    // 时做一次，调用线程不再碰文件。
+    private static final int WRITE_QUEUE_CAPACITY = 2000;
+    private static final long WRITE_QUEUE_OFFER_TIMEOUT_MS = 200;
+    private static final java.util.concurrent.BlockingQueue<WriteTask> writeQueue =
+            new java.util.concurrent.LinkedBlockingQueue<>(WRITE_QUEUE_CAPACITY);
+    private static volatile boolean writerStarted = false;
+
+    /** 一条待写盘任务：内容文件（index-only 任务为 null）+ 已拼好的 index 行。 */
+    private static final class WriteTask {
+        final File file;
+        final byte[] fileBytes;
+        final byte[] indexBytes;
+
+        WriteTask(File file, byte[] fileBytes, byte[] indexBytes) {
+            this.file = file;
+            this.fileBytes = fileBytes;
+            this.indexBytes = indexBytes;
+        }
+    }
+
+    /** 首次抓取时启动写盘线程（只启动一次；启动本身不做磁盘 I/O）。 */
+    private static void ensureWriterStarted() {
+        if (writerStarted) {
+            return;
+        }
+        synchronized (CaptureStore.class) {
+            if (writerStarted) {
+                return;
+            }
+            writerStarted = true;
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    writerLoop();
+                }
+            }, "XRScriptCapture-Writer");
+            t.setDaemon(true);
+            t.start();
+        }
+    }
+
+    /** 写盘线程主循环：先做一次磁盘初始化，再按顺序写盘；单条失败不杀线程。 */
+    private static void writerLoop() {
+        try {
+            writerInit();
+        } catch (Throwable ignored) {
+        }
+        for (;;) {
+            WriteTask task;
+            try {
+                task = writeQueue.take();
+            } catch (InterruptedException e) {
+                continue;
+            }
+            try {
+                if (task.file != null && task.fileBytes != null) {
+                    writeFile(task.file, task.fileBytes);
+                }
+                if (task.indexBytes != null) {
+                    appendIndexBytes(task.indexBytes);
+                }
+            } catch (Throwable ignored) {
+                // 单条写盘失败不杀写盘线程，其余记录继续写
+            }
+        }
+    }
+
+    /** 写盘线程首次动作：建目录、读 index 重建去重集、扫目录算占用。 */
+    private static void writerInit() {
+        try {
+            if (!DIR.exists()) {
+                DIR.mkdirs();
+            }
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            if (INDEX.exists()) {
+                try (BufferedReader r = new BufferedReader(
+                        new InputStreamReader(new FileInputStream(INDEX),
+                                StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = r.readLine()) != null) {
+                        String md5 = extractField(line, "md5");
+                        if (md5 != null && !md5.isEmpty()) {
+                            seen.add(md5);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            long total = 0;
+            try {
+                File[] files = DIR.listFiles();
+                if (files != null) {
+                    for (File f : files) {
+                        if (f.isFile()) {
+                            total += f.length();
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            final long scanned = total;
+            synchronized (CaptureStore.class) {
+                seenMd5.addAll(seen);
+                // 合并不覆盖：调用线程可能已为已入队文件累加过 dirBytes
+                if (dirBytes < scanned) {
+                    dirBytes = scanned;
+                }
+                capacityInit = true;
+                indexLoaded = true;
+            }
+        } catch (Throwable ignored) {
+            synchronized (CaptureStore.class) {
+                capacityInit = true;
+                indexLoaded = true;
+            }
+        }
+    }
+
+    /**
+     * 把写盘任务丢进后台队列立刻返回。队列满时按 200ms 切片等待，绝不丢记录；
+     * 写盘线程卡住超过 2s 的兜底是调用线程直接写（仍不丢记录，实测不应触发）。
+     */
+    private static void enqueueWrite(File file, byte[] fileBytes, byte[] indexBytes) {
+        ensureWriterStarted();
+        WriteTask task = new WriteTask(file, fileBytes, indexBytes);
+        long waitedMs = 0;
+        for (;;) {
+            try {
+                if (writeQueue.offer(task, WRITE_QUEUE_OFFER_TIMEOUT_MS,
+                        java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    return;
+                }
+            } catch (InterruptedException e) {
+                // 被中断也继续入队（不丢记录）
+            }
+            waitedMs += WRITE_QUEUE_OFFER_TIMEOUT_MS;
+            if (waitedMs >= 2000) {
+                try {
+                    if (!DIR.exists()) {
+                        DIR.mkdirs();
+                    }
+                    if (file != null && fileBytes != null) {
+                        writeFile(file, fileBytes);
+                    }
+                    if (indexBytes != null) {
+                        appendIndexBytes(indexBytes);
+                    }
+                } catch (Throwable ignored) {
+                }
+                return;
+            }
+        }
+    }
+
+    /** 拼一条 index 行（纯内存，不碰文件；调用方在锁内调用）。 */
+    private static byte[] buildIndexLineBytes(String hook, String name, int size,
+                                              String md5, String kind, String file) {
+        long now = System.currentTimeMillis();
+        String[] tags = tagsFor(hook, name, kind);
+        StringBuilder line = new StringBuilder();
+        line.append("{\"time\":").append(now);
+        line.append(",\"timeStr\":\"").append(formatTime(now)).append("\"");
+        line.append(",\"hook\":\"").append(esc(hook)).append("\"");
+        line.append(",\"name\":\"").append(esc(name == null ? "" : name)).append("\"");
+        line.append(",\"size\":").append(size);
+        line.append(",\"md5\":\"").append(md5).append("\"");
+        line.append(",\"kind\":\"").append(kind).append("\"");
+        line.append(",\"file\":\"").append(esc(file)).append("\"");
+        line.append(",\"tags\":[");
+        for (int i = 0; i < tags.length; i++) {
+            if (i > 0) {
+                line.append(',');
+            }
+            line.append("\"").append(esc(tags[i])).append("\"");
+        }
+        line.append("]}\n");
+        return line.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** 后台写盘线程：把一条已拼好的 index 行追加进 index.jsonl。 */
+    private static void appendIndexBytes(byte[] bytes) throws Exception {
+        try (FileOutputStream out = new FileOutputStream(INDEX, true)) {
+            out.write(bytes);
+        }
+    }
+
     private static final Set<String> seenMd5 = new HashSet<>();
     private static final Map<String, Long> lastTrigger = new HashMap<>();
     private static boolean indexLoaded = false;
@@ -154,14 +355,16 @@ public final class CaptureStore {
         return f.format(new java.util.Date(epochMs));
     }
 
-    /** Capture raw bytes (from p01.b / getModuleBytecode / execute). */
+    /** Capture raw bytes (from p01.b / getModuleBytecode / execute).
+     * v2.0.2：调用线程只做内存里的事（md5/去重/文件名/index 行），写盘走后台队列。 */
     public static void capture(String hook, String name, byte[] data) {
         if (data == null || data.length == 0 || !isWithinWindow()) {
             return;
         }
+        File file;
+        byte[] indexBytes;
         synchronized (CaptureStore.class) {
             try {
-                ensureDir();
                 String md5 = md5Hex(data);
                 if (seenMd5.contains(md5)) {
                     return; // already captured
@@ -173,15 +376,18 @@ public final class CaptureStore {
                     onCapacityHit();
                     return;
                 }
-                writeFile(new File(DIR, fileName), data);
-                dirBytes += data.length;
-                dirBytes += appendIndex(hook, name, data.length, md5, text ? "js" : "bin", fileName);
+                indexBytes = buildIndexLineBytes(hook, name, data.length, md5,
+                        text ? "js" : "bin", fileName);
+                file = new File(DIR, fileName);
+                dirBytes += data.length + indexBytes.length;
                 seenMd5.add(md5);
                 capacityWarned = false;
             } catch (Throwable t) {
                 HookEntry.log("capture failed (" + hook + "): " + t);
+                return;
             }
         }
+        enqueueWrite(file, data, indexBytes);
     }
 
     /** Capture a String (from QuickJS compile/evaluate or decode helpers). */
@@ -196,7 +402,8 @@ public final class CaptureStore {
     }
 
     /** Record an rj3.E trigger event (no bytes, no file). At most one entry
-     * per script name per 60 s to keep the index readable. */
+     * per script name per 60 s to keep the index readable.
+     * v2.0.2：只拼 index 行，写盘走后台队列。 */
     public static void logTrigger(String hook, String name) {
         if (!isWithinWindow()) {
             return;
@@ -204,9 +411,9 @@ public final class CaptureStore {
         if (name == null) {
             name = "";
         }
+        byte[] indexBytes;
         synchronized (CaptureStore.class) {
             try {
-                ensureDir();
                 long now = System.currentTimeMillis();
                 Long last = lastTrigger.get(name);
                 if (last != null && now - last < 60_000L) {
@@ -217,11 +424,14 @@ public final class CaptureStore {
                     onCapacityHit();
                     return;
                 }
-                dirBytes += appendIndex(hook, name, 0, "", "trigger", "");
+                indexBytes = buildIndexLineBytes(hook, name, 0, "", "trigger", "");
+                dirBytes += indexBytes.length;
                 capacityWarned = false;
             } catch (Throwable ignored) {
+                return;
             }
         }
+        enqueueWrite(null, null, indexBytes);
     }
 
     // ---- RPC 返回值抓取（v1.6，v2.0 全量） ----
@@ -242,31 +452,36 @@ public final class CaptureStore {
      * 记录一条 RPC 调用：op + 入参 + 原始响应，写成一个 JSON 文本文件，
      * index 里 kind="rpc"、name=op。每条调用都是独立事件，不做 MD5 去重。
      * v2.0：全文存，不截断；唯一门控是容量上限。
+     * v2.0.2：调用线程只拼记录/算 md5/拼 index 行，写盘走后台队列。
      */
     public static void captureRpc(String hook, String op, String params,
                                   String meta, String response) {
         if (op == null || response == null || response.isEmpty() || !isWithinWindow()) {
             return;
         }
+        File file;
+        byte[] data;
+        byte[] indexBytes;
         synchronized (CaptureStore.class) {
             try {
-                ensureDir();
                 String record = buildRpcRecord(op, params, meta, response);
-                byte[] data = record.getBytes(StandardCharsets.UTF_8);
+                data = record.getBytes(StandardCharsets.UTF_8);
                 if (!hasCapacity(data.length + 512)) {
                     onCapacityHit();
                     return;
                 }
                 String md5 = md5Hex(data);
                 String fileName = rpcFileName(op);
-                writeFile(new File(DIR, fileName), data);
-                dirBytes += data.length;
-                dirBytes += appendIndex(hook, op, data.length, md5, "rpc", fileName);
+                indexBytes = buildIndexLineBytes(hook, op, data.length, md5, "rpc", fileName);
+                file = new File(DIR, fileName);
+                dirBytes += data.length + indexBytes.length;
                 capacityWarned = false;
             } catch (Throwable t) {
                 HookEntry.log("captureRpc failed (" + hook + "): " + t);
+                return;
             }
         }
+        enqueueWrite(file, data, indexBytes);
     }
 
     private static String buildRpcRecord(String op, String params,
@@ -319,34 +534,39 @@ public final class CaptureStore {
      * 记录一次 Mtop 同步调用：api 名 + 入参 dataText + 原始响应，全文存。
      * 每条一个 JSON 文本文件，index 里 kind="mtop"、name=api 名。
      * 量级只由容量上限控制。
+     * v2.0.2：调用线程只拼记录/算 md5/拼 index 行，写盘走后台队列。
      */
     public static void captureMtop(String hook, String api, String dataText,
                                    String response) {
         if (api == null || api.isEmpty() || !isWithinWindow()) {
             return;
         }
+        File file;
+        byte[] data;
+        byte[] indexBytes;
         synchronized (CaptureStore.class) {
             try {
-                ensureDir();
                 StringBuilder sb = new StringBuilder();
                 sb.append("{\"api\":\"").append(jsonEsc(api)).append("\"");
                 sb.append(",\"data\":\"").append(jsonEsc(dataText == null ? "" : dataText)).append("\"");
                 sb.append(",\"response\":\"").append(jsonEsc(response == null ? "" : response)).append("\"}");
-                byte[] data = sb.toString().getBytes(StandardCharsets.UTF_8);
+                data = sb.toString().getBytes(StandardCharsets.UTF_8);
                 if (!hasCapacity(data.length + 512)) {
                     onCapacityHit();
                     return;
                 }
                 String md5 = md5Hex(data);
                 String fileName = mtopFileName(api);
-                writeFile(new File(DIR, fileName), data);
-                dirBytes += data.length;
-                dirBytes += appendIndex(hook, api, data.length, md5, "mtop", fileName);
+                indexBytes = buildIndexLineBytes(hook, api, data.length, md5, "mtop", fileName);
+                file = new File(DIR, fileName);
+                dirBytes += data.length + indexBytes.length;
                 capacityWarned = false;
             } catch (Throwable t) {
                 HookEntry.log("captureMtop failed (" + hook + "): " + t);
+                return;
             }
         }
+        enqueueWrite(file, data, indexBytes);
     }
 
     private static String mtopFileName(String api) {
@@ -365,26 +585,30 @@ public final class CaptureStore {
      * boolean 返回值。只写 index（kind="xlight"，file 为空），不写文件——
      * 全部信息都在 name 里，时间戳由 index 自带。
      * v2.0：去掉每日 500 条上限，靠 60 秒节流（无）与容量上限控制。
+     * v2.0.2：只拼 index 行，写盘走后台队列。
      */
     public static void captureXlight(String sceneCode, String taskType, String result) {
         if (!isWithinWindow()) {
             return;
         }
+        byte[] indexBytes;
         synchronized (CaptureStore.class) {
             try {
-                ensureDir();
                 String name = "scene=" + safe(sceneCode) + " type=" + safe(taskType)
                         + " result=" + safe(result);
                 if (!hasCapacity(name.length() + 512)) {
                     onCapacityHit();
                     return;
                 }
-                dirBytes += appendIndex("xlightPlugin", name, 0, "", "xlight", "");
+                indexBytes = buildIndexLineBytes("xlightPlugin", name, 0, "", "xlight", "");
+                dirBytes += indexBytes.length;
                 capacityWarned = false;
             } catch (Throwable t) {
                 HookEntry.log("captureXlight failed: " + t);
+                return;
             }
         }
+        enqueueWrite(null, null, indexBytes);
     }
 
     // ---- WebView URL 记录（v1.7，v2.0 全量） ----
@@ -401,14 +625,15 @@ public final class CaptureStore {
      * 记录一次 WebView 页面/资源加载：HTTP 方法 + URL。只记 URL，不读 body、
      * 不拦截、不改返回值。只写 index（kind="h5"，file 为空），name 为
      * "<方法> <URL>"，全文不截断。量级防护：同 URL 60 秒节流 → 容量上限。
+     * v2.0.2：只拼 index 行，写盘走后台队列。
      */
     public static void captureH5(String method, String url) {
         if (url == null || url.isEmpty() || !isWithinWindow()) {
             return;
         }
+        byte[] indexBytes;
         synchronized (CaptureStore.class) {
             try {
-                ensureDir();
                 long now = System.currentTimeMillis();
                 Long last = lastH5.get(url);
                 if (last != null && now - last < H5_SAME_URL_MIN_INTERVAL_MS) {
@@ -424,12 +649,15 @@ public final class CaptureStore {
                     onCapacityHit();
                     return;
                 }
-                dirBytes += appendIndex("H5", name, 0, "", "h5", "");
+                indexBytes = buildIndexLineBytes("H5", name, 0, "", "h5", "");
+                dirBytes += indexBytes.length;
                 capacityWarned = false;
             } catch (Throwable t) {
                 HookEntry.log("captureH5 failed: " + t);
+                return;
             }
         }
+        enqueueWrite(null, null, indexBytes);
     }
 
     // ---- ob.F op 点名册（v1.7，防翻车诊断） ----
@@ -453,11 +681,14 @@ public final class CaptureStore {
     private static int censusSinceFlush = 0;
     private static long censusLastFlush = 0;
 
-    /** 在 ob.F after-hook 里、白名单判断之外调用；op 取不到或不是 String 时跳过。 */
+    /** 在 ob.F after-hook 里、白名单判断之外调用；op 取不到或不是 String 时跳过。
+     * v2.0.2：点名册刷盘也走后台队列（每 100 次或 60 秒才刷一次，量小）。 */
     public static void noteRpcOp(String op) {
         if (op == null || op.isEmpty() || !isWithinWindow()) {
             return;
         }
+        byte[] censusBytes = null;
+        File censusFile = null;
         synchronized (CaptureStore.class) {
             try {
                 String today = RPC_DAY.format(new Date());
@@ -473,39 +704,38 @@ public final class CaptureStore {
                 long now = System.currentTimeMillis();
                 if (censusSinceFlush >= CENSUS_FLUSH_EVERY_CALLS
                         || now - censusLastFlush >= CENSUS_FLUSH_EVERY_MS) {
-                    flushCensusLocked(now);
+                    censusBytes = buildCensusBytesLocked(now);
+                    censusFile = new File(DIR, "rpc_census_" + censusDay + "_"
+                            + android.os.Process.myPid() + ".json");
                 }
             } catch (Throwable ignored) {
             }
         }
+        if (censusBytes != null && censusFile != null) {
+            enqueueWrite(censusFile, censusBytes, null);
+        }
     }
 
-    /** 调用方已持有 CaptureStore.class 锁；只写小文件，不记日志（避免重入）。 */
-    private static void flushCensusLocked(long now) {
-        try {
-            ensureDir();
-            StringBuilder sb = new StringBuilder();
-            sb.append("{\"date\":\"").append(censusDay).append("\"");
-            sb.append(",\"pid\":").append(android.os.Process.myPid());
-            sb.append(",\"updated\":\"").append(formatTime(now)).append("\"");
-            sb.append(",\"ops\":{");
-            boolean first = true;
-            for (Map.Entry<String, Integer> e : rpcCensus.entrySet()) {
-                if (!first) {
-                    sb.append(',');
-                }
-                first = false;
-                sb.append("\"").append(jsonEsc(e.getKey())).append("\":")
-                        .append(e.getValue().intValue());
+    /** 调用方已持有 CaptureStore.class 锁；只拼点名册 JSON 字节，不写文件。 */
+    private static byte[] buildCensusBytesLocked(long now) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("{\"date\":\"").append(censusDay).append("\"");
+        sb.append(",\"pid\":").append(android.os.Process.myPid());
+        sb.append(",\"updated\":\"").append(formatTime(now)).append("\"");
+        sb.append(",\"ops\":{");
+        boolean first = true;
+        for (Map.Entry<String, Integer> e : rpcCensus.entrySet()) {
+            if (!first) {
+                sb.append(',');
             }
-            sb.append("}}");
-            File f = new File(DIR, "rpc_census_" + censusDay + "_"
-                    + android.os.Process.myPid() + ".json");
-            writeFile(f, sb.toString().getBytes(StandardCharsets.UTF_8));
-            censusSinceFlush = 0;
-            censusLastFlush = now;
-        } catch (Throwable ignored) {
+            first = false;
+            sb.append("\"").append(jsonEsc(e.getKey())).append("\":")
+                    .append(e.getValue().intValue());
         }
+        sb.append("}}");
+        censusSinceFlush = 0;
+        censusLastFlush = now;
+        return sb.toString().getBytes(StandardCharsets.UTF_8);
     }
 
     private static String safe(String s) {
@@ -1003,36 +1233,6 @@ public final class CaptureStore {
         try (FileOutputStream out = new FileOutputStream(f)) {
             out.write(data);
         }
-    }
-
-    /** 写一条 index 行（含 tags），返回该行的字节数（供容量累计）。 */
-    private static int appendIndex(String hook, String name, int size,
-                                   String md5, String kind, String file) throws Exception {
-        long now = System.currentTimeMillis();
-        String[] tags = tagsFor(hook, name, kind);
-        StringBuilder line = new StringBuilder();
-        line.append("{\"time\":").append(now);
-        line.append(",\"timeStr\":\"").append(formatTime(now)).append("\"");
-        line.append(",\"hook\":\"").append(esc(hook)).append("\"");
-        line.append(",\"name\":\"").append(esc(name == null ? "" : name)).append("\"");
-        line.append(",\"size\":").append(size);
-        line.append(",\"md5\":\"").append(md5).append("\"");
-        line.append(",\"kind\":\"").append(kind).append("\"");
-        line.append(",\"file\":\"").append(esc(file)).append("\"");
-        line.append(",\"tags\":[");
-        for (int i = 0; i < tags.length; i++) {
-            if (i > 0) {
-                line.append(',');
-            }
-            line.append("\"").append(esc(tags[i])).append("\"");
-        }
-        line.append("]}\n");
-        byte[] bytes = line.toString().getBytes(StandardCharsets.UTF_8);
-        try (OutputStreamWriter w = new OutputStreamWriter(
-                new FileOutputStream(INDEX, true), StandardCharsets.UTF_8)) {
-            w.write(line.toString());
-        }
-        return bytes.length;
     }
 
     private static String fileNameFor(String name, String md5, String ext) {
