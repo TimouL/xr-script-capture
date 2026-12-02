@@ -22,6 +22,7 @@ XR 的类运行在 `LspModuleClassLoader` 下，模块自身看不到它们，�
 | `MtopService.syncRequestFastJson(JSONObject)`（v2.0） | XR 的 Mtop 调用：api 名 + 入参 + 原始响应（只记 XR 的 4 个 Mtop API 家族，见下） |
 | `xs1.c(String, String, String, Map, Map, c13, dm0)`（v2.0.4） | XR 的厂商 HTTP 请求：URL + 方法 + 请求体 + 查询参数 + 请求头（OkHttp，见下） |
 | `es1.<init>(int, String, Map, List)`（v2.0.4） | XR 的厂商 HTTP 响应：状态码 + 响应体 + 响应头 + Set-Cookie（只在 xs1.c 里构造） |
+| `nn4.f()`（v2.0.5） | 脚本解密入口的返回值：完整脚本字节码（模块路 h=25 与任务路 h=15 的公共漏斗，见下） |
 | WebView `loadUrl` / `setWebViewClient` → `shouldInterceptRequest`（v1.7，v2.0 全量） | 页面加载的 URL + HTTP 方法（只记 URL，不读内容；v2.0 起全量记录，见下） |
 
 所有钩子体都包在 try/catch 里，出错也不会让支付宝崩溃；日志走 `XposedBridge.log`，标签 `[XRScriptCapture]`。
@@ -85,6 +86,12 @@ App 主界面（列表上方）有一排「定时抓取」开关 + 开始/结束
 - **去掉截断**：RPC 响应 200KB、入参 20KB、附加串 1KB、单条 256KB、每天 20MB、单 op 每天 200 条、xlight 每天 500 条、H5 每天 2000 条、H5 名称 300 字符、xlight 名称 200 字符的截断/上限全部去掉；查看器 512KB 显示截断也去掉，内容全文显示。
 - **界面看到所有内容**：rpc 点开直接看完整 JSON（op + 入参 + 响应）；xlight/h5/trigger 点开看详情，不再是「没有文件」的提示；所有 kind 都能进列表、能被标签筛出来。点名册与设置文件不再进列表（它们不是抓取内容）。
 - **H5 全量**：URL 标记过滤去掉，全量记录；同一 URL 60 秒节流保留。
+
+### v2.0.5（2026-12-03）：nn4.f() 主钩，抓完整脚本字节码
+
+- **缺口**：v2.0.4 的钩子只抓到 4 个完整共享模块，38 个任务脚本从未以完整模块被抓到。qj3/p01 只覆盖模块加载器那条路，任务脚本根本不走它；QuickJS.execute 钩子只抓执行时传入的那一份字节码，经常是碎片——午夜 00:54 的炼金块 `execute_286ab896.bin` 只有 3 个函数，`_eval_` 声明 8 个闭包、只给了 2 个函数体。
+- **哪一层（深挖报告 task-script-loading-report.md，XR 3.7.6 dex + x5 反汇编 + rh1/nn4 全链实证）**：脚本加载分两条路，最终都汇到 `nn4.f()`——模块路（qj3 → ti3 → p01 缓存 → x5 h=25 → pj3 查 nn4 → app/v2/task/list type="module" → nn4.f() 解密）；任务路（rh1 的 `{type:'Foundation'}` 查询 → 逐个 nn4 按 type 含 'script' 分发执行 h=15 → nn4.f() 解密 → QuickJS.execute）。x5 29 个分支全抠完，与脚本相关的只有 5 个（h=15 执行、h=23 evaluate 源码、h=25 拉模块、h=24 中断排空/关闭、h=26 为任务定义创建执行器）；没有 type='script' 的服务端拉取。`nn4.f()`（`public final byte[] f()`）解密 resultExample（AES-GCM，IV 取自 data-vivi），返回值就是完整脚本字节码。任务路不走 ti3、每次执行都调 nn4.f()，没有缓存问题。
+- **挂哪个点（只读不改）**：`nn4.f()` 的 after-hook，取返回值 byte[]；本体名字取 `r()`=name，取不到再试 `t()`=reqMethod。记录复用 `CaptureStore.capture`（与 qj3/p01 同格式：.bin + index kind="bin"，hook="nn4.f"）。**抓取全量不动**，不加白名单、不采样、不关 hook；hook 安装与 ob/ii3/xs1 同一路（类加载卡点 + 重试），不调 `LauncherApplicationAgent.getInstance()`，不会触发 v2.0.3 那种死锁。现有钩子全部保留作补充。
 
 ### v2.0.4（2026-12-02）：厂商 HTTP 也抓进来
 

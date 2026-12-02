@@ -76,6 +76,20 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  * run did a vendor login + 10 submits). The hook captures every vendor
  * request/response it sees (no whitelist, no sampling); see
  * CaptureStore.noteHttpRequest/captureHttpResponse.
+ *
+ * v2.0.5: a script-decrypt hook was added — nn4.f() (see hookNn4). The
+ * v2.0.4 hooks only ever captured 4 complete shared modules; the 38 task
+ * scripts were never captured as complete modules. qj3/p01 only cover the
+ * module-loader path, which task scripts never take; the QuickJS.execute
+ * hook only captures whatever bytecode fragment is passed at execution
+ * time (the midnight 00:54 alchemy chunk execute_286ab896.bin has 3
+ * functions while its _eval_ declares 8 closures). nn4.f() is the one
+ * common funnel of both paths: the module path (h=25) and the task path
+ * (h=15, rh1's {type:'Foundation'} query dispatching on nn4.type
+ * containing 'script') both end at nn4.f(), whose return value is the
+ * complete decrypted script bytecode (AES-GCM over resultExample). The
+ * task path never goes through ti3 and calls nn4.f() on every run, so
+ * there is no cache problem. See task-script-loading-report.md.
  */
 public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
@@ -109,6 +123,9 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
      * 构造，构造参数就是响应本身：(状态码, 响应体, 响应头 Map, Set-Cookie
      * List)。 */
     private static final String CLS_ES1 = "es1";
+    /** XR 脚本解密入口 nn4.f（v2.0.5，见 hookNn4）：模块路（h=25）与
+     * 任务路（h=15）唯一的公共漏斗，解密后的完整字节码就是返回值。 */
+    private static final String CLS_NN4 = "nn4";
     /** xs1.c 参数里 OkHttpClient 与续体的混淆类名（与 hookOb 解析 g64/jv3
      * 同一做法，从 XR 自己的 classloader 里按名解析）。 */
     private static final String CLS_C13 = "c13";
@@ -119,7 +136,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
 
     private static final String[] TARGETS = {
             CLS_P01, CLS_QJ3, CLS_RJ3, CLS_QJS, CLS_H25, CLS_F14, CLS_OB, CLS_II3,
-            CLS_XS1, CLS_ES1
+            CLS_XS1, CLS_ES1, CLS_NN4
     };
 
     private static final Set<String> hooked = new HashSet<>();
@@ -505,6 +522,8 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                 hookXs1(clazz);
             } else if (CLS_ES1.equals(name)) {
                 hookEs1(clazz);
+            } else if (CLS_NN4.equals(name)) {
+                hookNn4(clazz);
             } else if (isWebViewClass(name)) {
                 hookWebViewClass(clazz);
             } else if (NEBULA_WEBVIEW_CLIENT_CLASS.equals(name)) {
@@ -553,6 +572,76 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                     }
                 });
         log("hooked qj3.getModuleBytecode");
+    }
+
+    // ---- 脚本解密入口 hook（v2.0.5） ----
+    //
+    // 为什么需要它：v2.0.4 的钩子只能抓到 4 个完整共享模块，38 个任务
+    // 脚本从未以完整模块被抓到。qj3/p01 只覆盖模块加载器那条路，任务脚
+    // 本不走它；QuickJS.execute 钩子只抓执行时传入的那一份字节码，经常
+    // 是碎片——午夜 00:54 的炼金块 execute_286ab896.bin 只有 3 个函数，
+    // _eval_ 声明 8 个闭包、只给了 2 个函数体。完整文件一直没抓到。
+    //
+    // 哪一层（深挖报告 task-script-loading-report.md，XR 3.7.6 dex +
+    // x5 反汇编 + rh1/nn4 全链实证）：
+    //   模块路：qj3.getModuleBytecode → ti3(h=1) → 查 p01 缓存 → 未命中
+    //     调 x5(h=25) → pj3 查 nn4 → app/v2/task/list（type="module"）
+    //     → nn4.f() 解密。
+    //   任务路：rh1 的 {type:'Foundation'} 查询 → 逐个 nn4 按 type 字段
+    //     含 'script' 分发执行（h=15）→ nn4.f() 解密 → QuickJS.execute。
+    //   两条路最终都汇到 nn4.f()：resultExample 为空返回 null，否则取
+    //     p().m('data-vivi') 作 IV、密钥 g14.e、AES/GCM/NoPadding 解密，
+    //     返回完整脚本字节码。任务路不走 ti3、每次执行都调 nn4.f()，没
+    //     有缓存问题；模块路首次加载也一定走它。
+    //
+    // 挂哪个点（只读不改）：nn4.f() 的 after-hook。f() 无参数、返回
+    // byte[]，返回值就是解密后的完整字节码。本体名字取 r()=name，取不
+    // 到再试 t()=reqMethod，仍取不到用 "nn4"。记录复用 CaptureStore.capture
+    // （与 qj3/p01 同格式：.bin + index kind="bin"，hook="nn4.f"）。
+    //
+    // 安装时机：与 ob/ii3/xs1 同一路——类加载卡点 + hookAlreadyLoaded +
+    // scheduleRetry 后台重试。安装本身只是 findAndHookMethod（改方法入
+    // 口，不调业务代码、不取 LauncherApplicationAgent.getInstance()），
+    // 不会触发 v2.0.3 那种 CountDownLatch 死锁。解析不到方法时把类从
+    // hooked 集里摘掉、等重试循环再试（与 hookXs1/hookOb 同款）。
+    private static void hookNn4(final Class<?> clazz) {
+        try {
+            XposedHelpers.findAndHookMethod(clazz, "f",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                byte[] data = (byte[]) param.getResult();
+                                if (data == null) {
+                                    return;
+                                }
+                                String name = null;
+                                try {
+                                    name = (String) XposedHelpers.callMethod(
+                                            param.thisObject, "r");
+                                } catch (Throwable ignored) {
+                                }
+                                if (name == null || name.isEmpty()) {
+                                    try {
+                                        name = (String) XposedHelpers.callMethod(
+                                                param.thisObject, "t");
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                                if (name == null || name.isEmpty()) {
+                                    name = "nn4";
+                                }
+                                CaptureStore.capture("nn4.f", name, data);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+        } catch (Throwable t) {
+            log("hook nn4.f failed: " + t);
+            hooked.remove(CLS_NN4); // 允许重试循环稍后再试
+            return;
+        }
+        log("hooked nn4.f (script bytecode decrypt capture)");
     }
 
     // rj3.E(rj3, String): trigger that runs a script by name. No bytes here,
