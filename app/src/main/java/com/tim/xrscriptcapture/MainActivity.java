@@ -95,10 +95,28 @@ public class MainActivity extends Activity {
         String name;
         String file;
         String timeStr;
+        /** epoch 毫秒（index 里的 time 字段；目录扫描来的取文件 mtime）。显示时间从它按系统时区格式化。 */
+        long time;
         long size;
         String kind;
         /** 标签（index 里有就直接读，没有就按 CaptureStore.tagsFor 现场推断）。 */
         List<String> tags = new ArrayList<>();
+    }
+
+    /** 把 epoch 毫秒按设备当前系统时区格式化（自动跟随系统时区设置，不写死时区）。 */
+    static String formatLocalTime(long epochMs) {
+        java.text.SimpleDateFormat f = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",
+                java.util.Locale.getDefault());
+        f.setTimeZone(java.util.TimeZone.getDefault());
+        return f.format(new java.util.Date(epochMs));
+    }
+
+    /** 显示用时间：优先用 epoch 按系统时区格式化；没有 epoch 时退回 timeStr。 */
+    private static String displayTime(Entry e) {
+        if (e.time > 0) {
+            return formatLocalTime(e.time);
+        }
+        return e.timeStr;
     }
 
     @Override
@@ -341,7 +359,7 @@ public class MainActivity extends Activity {
     /** 只有 index 的记录（trigger/xlight/h5）的详情文本。 */
     private String detailTextFor(Entry e) {
         StringBuilder sb = new StringBuilder();
-        sb.append("时间：").append(e.timeStr).append("\n");
+        sb.append("时间：").append(displayTime(e)).append("\n");
         sb.append("来源：").append(e.hook).append("\n");
         sb.append("类型：").append(e.kind).append("\n");
         sb.append("标签：").append(joinTags(e.tags)).append("\n\n");
@@ -400,6 +418,9 @@ public class MainActivity extends Activity {
         Collections.sort(entries, new java.util.Comparator<Entry>() {
             @Override
             public int compare(Entry a, Entry b) {
+                if (a.time != b.time) {
+                    return Long.compare(b.time, a.time);
+                }
                 return b.timeStr.compareTo(a.timeStr);
             }
         });
@@ -440,7 +461,7 @@ public class MainActivity extends Activity {
         List<String> lines = new ArrayList<>();
         for (Entry e : shown) {
             String title = (e.file == null || e.file.isEmpty()) ? e.name : e.file;
-            String sub = e.hook + " · " + e.kind + " · " + formatSize(e.size) + " · " + e.timeStr;
+            String sub = e.hook + " · " + e.kind + " · " + formatSize(e.size) + " · " + displayTime(e);
             lines.add(title + "\n" + sub);
         }
         adapter.clear();
@@ -499,7 +520,7 @@ public class MainActivity extends Activity {
                 disCount++;
             }
             if (last.equals("—")) {
-                last = e.timeStr;
+                last = displayTime(e);
             }
         }
         long used = dirTotalBytes(CaptureStore.DIR);
@@ -627,6 +648,7 @@ public class MainActivity extends Activity {
                     e.name = o.optString("name");
                     e.file = o.optString("file");
                     e.timeStr = o.optString("timeStr");
+                    e.time = o.optLong("time");
                     e.size = o.optLong("size");
                     e.kind = o.optString("kind");
                     // v2.0：index 里有 tags 就直接读；老 index 没有时按同一规则现场推断。
@@ -687,6 +709,7 @@ public class MainActivity extends Activity {
                 e.kind = "file";
             }
             e.size = f.length();
+            e.time = f.lastModified();
             e.timeStr = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",
                     java.util.Locale.getDefault()).format(new java.util.Date(f.lastModified()));
             e.tags.addAll(Arrays.asList(CaptureStore.tagsFor(e.hook, e.name, e.kind)));

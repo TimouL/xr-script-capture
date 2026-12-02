@@ -73,7 +73,7 @@ public final class CaptureStore {
                 if (!DIR.exists() && !DIR.mkdirs() && !DIR.exists()) {
                     return; // not writable from this process (e.g. not Alipay)
                 }
-                String line = TS.format(new Date()) + " " + msg + "\n";
+                String line = formatTime(System.currentTimeMillis()) + " " + msg + "\n";
                 // Cap the file: rewrite with only the tail when it grows past the limit.
                 if (STATUS.exists() && STATUS.length() > 64 * 1024) {
                     String tail = readTail(STATUS, MAX_STATUS_LINES / 2);
@@ -126,8 +126,33 @@ public final class CaptureStore {
     private static final Map<String, Long> lastTrigger = new HashMap<>();
     private static boolean indexLoaded = false;
 
-    private static final SimpleDateFormat TS =
-            new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault());
+    /**
+     * 系统当前时区（自动跟随手机设置，不写死）：读 persist.sys.timezone，
+     * 失败则退回默认时区。写 index 的进程（支付宝内）默认时区可能是 UTC，
+     * 所以不能直接用 TimeZone.getDefault()。
+     */
+    static java.util.TimeZone systemTimeZone() {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            java.lang.reflect.Method get = sp.getMethod("get", String.class, String.class);
+            String id = (String) get.invoke(null, "persist.sys.timezone", "");
+            if (id != null && !id.isEmpty()) {
+                java.util.TimeZone tz = java.util.TimeZone.getTimeZone(id);
+                if (tz.getID().equals(id)) {
+                    return tz;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return java.util.TimeZone.getDefault();
+    }
+
+    /** 按系统当前时区格式化（自动跟随，不写死时区）。 */
+    static String formatTime(long epochMs) {
+        SimpleDateFormat f = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault());
+        f.setTimeZone(systemTimeZone());
+        return f.format(new java.util.Date(epochMs));
+    }
 
     /** Capture raw bytes (from p01.b / getModuleBytecode / execute). */
     public static void capture(String hook, String name, byte[] data) {
@@ -418,7 +443,8 @@ public final class CaptureStore {
      * v1.8：每进程一个文件——v1.7 是所有进程共用一个 rpc_census_<日期>.json、
      * 整文件覆盖写，后刷盘的进程会把先刷的盖掉（2026-11-30 的文件 62 个 op 里
      * 缺 refinedOperation、interaction.*，尽管三者都走过 ob.F）。看全量时把
-     * 同日期的各 pid 文件加总。日期是 UTC（与 index.jsonl 的 timeStr 一致）。
+     * 同日期的各 pid 文件加总。日期是 UTC（点名册文件名按 UTC 日期分组；
+     * index.jsonl 的 timeStr 自 v2.0.1 起按系统时区写，不再与这里一致）。
      */
     private static final int CENSUS_FLUSH_EVERY_CALLS = 100;
     private static final long CENSUS_FLUSH_EVERY_MS = 60_000L;
@@ -461,7 +487,7 @@ public final class CaptureStore {
             StringBuilder sb = new StringBuilder();
             sb.append("{\"date\":\"").append(censusDay).append("\"");
             sb.append(",\"pid\":").append(android.os.Process.myPid());
-            sb.append(",\"updated\":\"").append(TS.format(new Date(now))).append("\"");
+            sb.append(",\"updated\":\"").append(formatTime(now)).append("\"");
             sb.append(",\"ops\":{");
             boolean first = true;
             for (Map.Entry<String, Integer> e : rpcCensus.entrySet()) {
@@ -986,7 +1012,7 @@ public final class CaptureStore {
         String[] tags = tagsFor(hook, name, kind);
         StringBuilder line = new StringBuilder();
         line.append("{\"time\":").append(now);
-        line.append(",\"timeStr\":\"").append(TS.format(new Date(now))).append("\"");
+        line.append(",\"timeStr\":\"").append(formatTime(now)).append("\"");
         line.append(",\"hook\":\"").append(esc(hook)).append("\"");
         line.append(",\"name\":\"").append(esc(name == null ? "" : name)).append("\"");
         line.append(",\"size\":").append(size);
