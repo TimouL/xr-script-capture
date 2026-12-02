@@ -9,7 +9,6 @@ import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
-import java.util.Arrays;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -27,20 +26,26 @@ import java.util.concurrent.atomic.AtomicInteger;
  *
  * Files: <sanitized-name>_<md5-8>.<js|bin>
  * Index: index.jsonl, one JSON object per line:
- *   {time, timeStr, hook, name, size, md5, kind, file}
+ *   {time, timeStr, hook, name, size, md5, kind, file, tags}
  * kind: "js" (readable text), "bin" (suspected bytecode), "trigger" (rj3.E
  * event, no file), "rpc" (requestString 返回值抓取，见 captureRpc),
  * "xlight" (BaseTaskRpcCall.xlightPlugin 调用记录，见 captureXlight),
- * "h5" (WebView 页面 URL 记录，见 captureH5)。
+ * "h5" (WebView 页面 URL 记录，见 captureH5),
+ * "mtop" (Mtop 同步调用记录，见 captureMtop)。
+ * tags: 标签数组 [业务, 类型, 来源, (op/api 短名)]，见 tagsFor。
  *
- * RPC 抓取（v1.6）：hook XR 的共享 RPC 入口 ob.F，只记录白名单 op 的
- * op + 入参 + 原始响应。注意 RPC 记录不走 MD5 去重——同一次调用即使
- * 响应字节相同也是独立事件；量级改由白名单 + 单 op 每日上限 + 每日
- * 总字节上限控制（见 RPC_* 常量）。v1.9：农场50条不限量开关开着且落在
- * 定时窗口内时，三个上限全部放开（见 isFarmUncapped）。
+ * RPC 抓取（v1.6，v2.0 放开）：hook XR 的共享 RPC 入口 ob.F，记录
+ * op + 入参 + 原始响应。v2.0 起不再设白名单（全部 op 都抓）、不再截断
+ * （响应/入参/附加串存全文），量级只由容量上限控制（见 capacity*）。
  *
- * xlight / H5 记录（v1.7）：只写 index，不写文件——记录本身很小，
- * 全部信息都在 index 的 name 字段里（场景码/任务类型/结果、方法+URL）。
+ * xlight / H5 / trigger 记录（v1.7，v2.0 放开）：只写 index，不写文件——
+ * 记录本身很小，全部信息都在 index 的 name 字段里。v2.0 起去掉每日条数
+ * 上限，靠 60 秒节流与容量上限控制；H5 的 URL 标记过滤也去掉（全量记录）。
+ *
+ * Mtop 抓取（v2.0）：XR 的 handleTask 上报走 Mtop，完全不经过 ob.F，
+ * 点名册里 0 条 mtop。hook 点是支付宝 MtopService 的
+ * syncRequestFastJson(JSONObject)（mod 的 MtopCaller 已证实该入口可用），
+ * 只记 XR 的 4 个 Mtop API 家族（见 MTOP_API_PREFIXES）。
  */
 public final class CaptureStore {
 
@@ -133,14 +138,21 @@ public final class CaptureStore {
             try {
                 ensureDir();
                 String md5 = md5Hex(data);
-                if (!seenMd5.add(md5)) {
+                if (seenMd5.contains(md5)) {
                     return; // already captured
                 }
                 boolean text = looksLikeText(data);
                 String ext = text ? "js" : "bin";
                 String fileName = fileNameFor(name, md5, ext);
+                if (!hasCapacity(data.length + 512)) {
+                    onCapacityHit();
+                    return;
+                }
                 writeFile(new File(DIR, fileName), data);
-                appendIndex(hook, name, data.length, md5, text ? "js" : "bin", fileName);
+                dirBytes += data.length;
+                dirBytes += appendIndex(hook, name, data.length, md5, text ? "js" : "bin", fileName);
+                seenMd5.add(md5);
+                capacityWarned = false;
             } catch (Throwable t) {
                 HookEntry.log("capture failed (" + hook + "): " + t);
             }
@@ -176,58 +188,35 @@ public final class CaptureStore {
                     return;
                 }
                 lastTrigger.put(name, now);
-                appendIndex(hook, name, 0, "", "trigger", "");
+                if (!hasCapacity(name.length() + 512)) {
+                    onCapacityHit();
+                    return;
+                }
+                dirBytes += appendIndex(hook, name, 0, "", "trigger", "");
+                capacityWarned = false;
             } catch (Throwable ignored) {
             }
         }
     }
 
-    // ---- RPC 返回值抓取（v1.6） ----
+    // ---- RPC 返回值抓取（v1.6，v2.0 全量） ----
 
     /**
-     * 默认只抓这些 op 的返回值（代码内可扩展白名单；无 UI 配置页）。
-     * 覆盖本次目标：农场 refinedOperation 多阶段任务 + adtask 互动
-     * create/finish（丰收扩展与活动获得同属这一族）+ xlightPlugin facade
-     *（v1.8：响应里的 playingResult.playingBizId 是 xlight 任务 id 的唯一来源，
-     * 只看 ii3.call 入参看不到它）。facade 一轮约 50 次，农场 xlight 任务
-     * 按天去重，200 条/op/天够用。
+     * v2.0：不再设白名单，ob.F 的全部 op 都抓；不再截断，响应/入参/附加串
+     * 存全文；不再设单 op 每日条数、每日总量、单条上限。量级只由容量上限
+     * 控制（见 hasCapacity）。注意 RPC 记录不走 MD5 去重——同一次调用
+     * 即使响应字节相同也是独立事件。
      */
-    public static final Set<String> RPC_OP_WHITELIST = new HashSet<>(Arrays.asList(
-            "com.alipay.antorchard.refinedOperation",
-            "com.alipay.adtask.biz.mobilegw.service.interaction.create",
-            "com.alipay.adtask.biz.mobilegw.service.interaction.finish",
-            "com.alipay.adexchange.ad.facade.xlightPlugin"));
-    /** 单 op 每日最多记录条数（refinedOperation 一轮约 50 次调用，留足余量）。 */
-    public static final int MAX_RPC_PER_OP_PER_DAY = 200;
-    /** 每日 RPC 记录总字节上限（硬防护，超了当天不再写）。 */
-    public static final long MAX_RPC_DAY_BYTES = 20L * 1024 * 1024;
-    /** 单条记录字节上限（viewer 单文件上限 512KB，留余量）。 */
-    public static final int MAX_RPC_RECORD_BYTES = 256 * 1024;
-    private static final int MAX_RPC_RESPONSE_BYTES = 200 * 1024;
-    private static final int MAX_RPC_PARAMS_BYTES = 20 * 1024;
-    private static final int MAX_RPC_META_BYTES = 1024;
-
     private static final SimpleDateFormat RPC_DAY =
             new SimpleDateFormat("yyyy-MM-dd", Locale.US);
     private static final SimpleDateFormat RPC_TS =
             new SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US);
-    private static String rpcDay = "";
-    private static final Map<String, Integer> rpcDayCount = new HashMap<>();
-    private static long rpcDayBytes = 0;
     private static final AtomicInteger rpcSeq = new AtomicInteger(0);
-
-    /** hook 侧先判断，避免白名单外的调用走到字段读取之后。 */
-    public static boolean isRpcOpWhitelisted(String op) {
-        return op != null && RPC_OP_WHITELIST.contains(op);
-    }
 
     /**
      * 记录一条 RPC 调用：op + 入参 + 原始响应，写成一个 JSON 文本文件，
      * index 里 kind="rpc"、name=op。每条调用都是独立事件，不做 MD5 去重。
-     * 量级防护（都在 CaptureStore.class 锁内）：白名单 → 单 op 每日上限
-     * → 每日总字节上限；字段先按字节截断，整条再卡 256KB。
-     * v1.9：农场50条不限量生效时（isFarmUncapped），三个上限全部跳过，
-     * 响应存全文；入参/附加串的截断不变。
+     * v2.0：全文存，不截断；唯一门控是容量上限。
      */
     public static void captureRpc(String hook, String op, String params,
                                   String meta, String response) {
@@ -237,39 +226,18 @@ public final class CaptureStore {
         synchronized (CaptureStore.class) {
             try {
                 ensureDir();
-                String today = RPC_DAY.format(new Date());
-                if (!today.equals(rpcDay)) {
-                    rpcDay = today;
-                    rpcDayCount.clear();
-                    rpcDayBytes = 0;
-                }
-                if (!RPC_OP_WHITELIST.contains(op)) {
-                    return;
-                }
-                boolean uncapped = isFarmUncapped();
-                Integer n = rpcDayCount.get(op);
-                int count = n == null ? 0 : n.intValue();
-                if (!uncapped && count >= MAX_RPC_PER_OP_PER_DAY) {
-                    return;
-                }
-                String record = buildRpcRecord(op, params, meta, response, uncapped);
+                String record = buildRpcRecord(op, params, meta, response);
                 byte[] data = record.getBytes(StandardCharsets.UTF_8);
-                if (!uncapped && data.length > MAX_RPC_RECORD_BYTES) {
-                    // 字段已按字节截断，理论上到不了这里；万一超了直接截断
-                    // 整条（JSON 可能不完整，但文件仍可读、索引 size 真实）。
-                    byte[] cut = new byte[MAX_RPC_RECORD_BYTES];
-                    System.arraycopy(data, 0, cut, 0, MAX_RPC_RECORD_BYTES);
-                    data = cut;
-                }
-                if (!uncapped && rpcDayBytes + data.length > MAX_RPC_DAY_BYTES) {
+                if (!hasCapacity(data.length + 512)) {
+                    onCapacityHit();
                     return;
                 }
                 String md5 = md5Hex(data);
                 String fileName = rpcFileName(op);
                 writeFile(new File(DIR, fileName), data);
-                appendIndex(hook, op, data.length, md5, "rpc", fileName);
-                rpcDayCount.put(op, count + 1);
-                rpcDayBytes += data.length;
+                dirBytes += data.length;
+                dirBytes += appendIndex(hook, op, data.length, md5, "rpc", fileName);
+                capacityWarned = false;
             } catch (Throwable t) {
                 HookEntry.log("captureRpc failed (" + hook + "): " + t);
             }
@@ -277,36 +245,13 @@ public final class CaptureStore {
     }
 
     private static String buildRpcRecord(String op, String params,
-                                         String meta, String response, boolean uncapped) {
-        String p = truncateBytes(params, MAX_RPC_PARAMS_BYTES, "\n...[params truncated]");
-        String m = truncateBytes(meta, MAX_RPC_META_BYTES, "...[truncated]");
-        // 不限量时响应存全文，不截断：playingBizId 在 facade 响应最末尾，
-        // 200KB 截断会把它切掉。入参/附加串的截断不受不限量影响。
-        String r = uncapped
-                ? (response == null ? "" : response)
-                : truncateBytes(response, MAX_RPC_RESPONSE_BYTES, "\n...[response truncated]");
+                                         String meta, String response) {
         StringBuilder sb = new StringBuilder();
         sb.append("{\"op\":\"").append(jsonEsc(op)).append("\"");
-        sb.append(",\"params\":\"").append(jsonEsc(p)).append("\"");
-        sb.append(",\"meta\":\"").append(jsonEsc(m)).append("\"");
-        sb.append(",\"response\":\"").append(jsonEsc(r)).append("\"}");
+        sb.append(",\"params\":\"").append(jsonEsc(params == null ? "" : params)).append("\"");
+        sb.append(",\"meta\":\"").append(jsonEsc(meta == null ? "" : meta)).append("\"");
+        sb.append(",\"response\":\"").append(jsonEsc(response == null ? "" : response)).append("\"}");
         return sb.toString();
-    }
-
-    /** 按 UTF-8 字节截断，不切断多字节字符；超长时追加标记。 */
-    private static String truncateBytes(String s, int maxBytes, String marker) {
-        if (s == null) {
-            return "";
-        }
-        byte[] b = s.getBytes(StandardCharsets.UTF_8);
-        if (b.length <= maxBytes) {
-            return s;
-        }
-        int n = maxBytes;
-        while (n > 0 && (b[n] & 0xC0) == 0x80) {
-            n--; // 退到被切断字符的起始字节之前
-        }
-        return new String(b, 0, n, StandardCharsets.UTF_8) + marker;
     }
 
     private static String rpcFileName(String op) {
@@ -318,17 +263,83 @@ public final class CaptureStore {
                 + "_" + rpcSeq.incrementAndGet() + ".js";
     }
 
-    // ---- xlightPlugin 调用记录（v1.7） ----
+    // ---- Mtop 调用记录（v2.0） ----
 
-    /** xlightPlugin 每日最多记录条数（农场广告任务约 50 次/天，留足余量）。 */
-    public static final int MAX_XLIGHT_PER_DAY = 500;
-    private static String xlightDay = "";
-    private static int xlightDayCount = 0;
+    /**
+     * XR 的 Mtop API 家族（反汇编实证：AlipayThirdJumpTask.js 与
+     * AntOrchard.js 等 .dis.txt 里共 17 个 mtop.* 接口，分属这 4 个前缀）。
+     * 支付宝自身也大量调 Mtop，只记这 4 个前缀才能把 XR 的上报挑出来。
+     */
+    public static final String[] MTOP_API_PREFIXES = {
+            "mtop.tmall.farm.",
+            "mtop.aplatform.taobaolife.",
+            "mtop.alisports.",
+            "mtop.latour2."
+    };
+
+    /** hook 侧先判断：只记 XR 的 Mtop API 家族，支付宝自身的 Mtop 流量不记。 */
+    public static boolean isMtopApiWanted(String api) {
+        if (api == null || api.isEmpty()) {
+            return false;
+        }
+        for (String p : MTOP_API_PREFIXES) {
+            if (api.startsWith(p)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 记录一次 Mtop 同步调用：api 名 + 入参 dataText + 原始响应，全文存。
+     * 每条一个 JSON 文本文件，index 里 kind="mtop"、name=api 名。
+     * 量级只由容量上限控制。
+     */
+    public static void captureMtop(String hook, String api, String dataText,
+                                   String response) {
+        if (api == null || api.isEmpty() || !isWithinWindow()) {
+            return;
+        }
+        synchronized (CaptureStore.class) {
+            try {
+                ensureDir();
+                StringBuilder sb = new StringBuilder();
+                sb.append("{\"api\":\"").append(jsonEsc(api)).append("\"");
+                sb.append(",\"data\":\"").append(jsonEsc(dataText == null ? "" : dataText)).append("\"");
+                sb.append(",\"response\":\"").append(jsonEsc(response == null ? "" : response)).append("\"}");
+                byte[] data = sb.toString().getBytes(StandardCharsets.UTF_8);
+                if (!hasCapacity(data.length + 512)) {
+                    onCapacityHit();
+                    return;
+                }
+                String md5 = md5Hex(data);
+                String fileName = mtopFileName(api);
+                writeFile(new File(DIR, fileName), data);
+                dirBytes += data.length;
+                dirBytes += appendIndex(hook, api, data.length, md5, "mtop", fileName);
+                capacityWarned = false;
+            } catch (Throwable t) {
+                HookEntry.log("captureMtop failed (" + hook + "): " + t);
+            }
+        }
+    }
+
+    private static String mtopFileName(String api) {
+        String base = api.replaceAll("[^A-Za-z0-9._-]+", "_");
+        if (base.length() > 50) {
+            base = base.substring(0, 50);
+        }
+        return "mtop_" + base + "_" + RPC_TS.format(new Date())
+                + "_" + rpcSeq.incrementAndGet() + ".js";
+    }
+
+    // ---- xlightPlugin 调用记录（v1.7，v2.0 放开） ----
 
     /**
      * 记录一次 BaseTaskRpcCall.xlightPlugin 调用：场景码 + 任务类型 +
      * boolean 返回值。只写 index（kind="xlight"，file 为空），不写文件——
-     * 全部信息都在 name 里，时间戳由 index 自带。量级防护：每日上限。
+     * 全部信息都在 name 里，时间戳由 index 自带。
+     * v2.0：去掉每日 500 条上限，靠 60 秒节流（无）与容量上限控制。
      */
     public static void captureXlight(String sceneCode, String taskType, String result) {
         if (!isWithinWindow()) {
@@ -337,94 +348,59 @@ public final class CaptureStore {
         synchronized (CaptureStore.class) {
             try {
                 ensureDir();
-                String today = RPC_DAY.format(new Date());
-                if (!today.equals(xlightDay)) {
-                    xlightDay = today;
-                    xlightDayCount = 0;
-                }
-                if (xlightDayCount >= MAX_XLIGHT_PER_DAY) {
-                    return;
-                }
                 String name = "scene=" + safe(sceneCode) + " type=" + safe(taskType)
                         + " result=" + safe(result);
-                if (name.length() > 200) {
-                    name = name.substring(0, 200);
+                if (!hasCapacity(name.length() + 512)) {
+                    onCapacityHit();
+                    return;
                 }
-                appendIndex("xlightPlugin", name, 0, "", "xlight", "");
-                xlightDayCount++;
+                dirBytes += appendIndex("xlightPlugin", name, 0, "", "xlight", "");
+                capacityWarned = false;
             } catch (Throwable t) {
                 HookEntry.log("captureXlight failed: " + t);
             }
         }
     }
 
-    // ---- WebView URL 记录（v1.7） ----
+    // ---- WebView URL 记录（v1.7，v2.0 全量） ----
 
     /**
-     * 只记与农场/广告相关的 URL（含任一标记，不区分大小写；其余丢弃）。
-     * 标记取自已确认的农场广告任务页面形态：yuyan 多阶段任务页
-     * （multi-stage-task.html?spaceCodeFeeds=…）、农场与 adtask 相关地址。
+     * v2.0：URL 标记过滤去掉，全量记录；同一 URL 60 秒内只记一次的节流保留。
+     * 每日 2000 条上限去掉，靠节流与容量上限控制。
      */
-    public static final String[] H5_URL_MARKERS = {
-            "yuyan", "multi-stage-task", "spaceCodeFeeds",
-            "antorchard", "antfarm", "adtask"};
-    /** H5 记录每日最多条数。 */
-    public static final int MAX_H5_PER_DAY = 2000;
     /** 同一 URL 60 秒内只记一次（shouldInterceptRequest 会对每个子资源各触发一次）。 */
     private static final long H5_SAME_URL_MIN_INTERVAL_MS = 60_000L;
-    private static String h5Day = "";
-    private static int h5DayCount = 0;
     private static final Map<String, Long> lastH5 = new HashMap<>();
-
-    /** hook 侧先判断，避免无关 URL 走到记录逻辑。 */
-    public static boolean isH5UrlWanted(String url) {
-        if (url == null || url.isEmpty()) {
-            return false;
-        }
-        String lower = url.toLowerCase(Locale.US);
-        for (String m : H5_URL_MARKERS) {
-            if (lower.contains(m)) {
-                return true;
-            }
-        }
-        return false;
-    }
 
     /**
      * 记录一次 WebView 页面/资源加载：HTTP 方法 + URL。只记 URL，不读 body、
      * 不拦截、不改返回值。只写 index（kind="h5"，file 为空），name 为
-     * "<方法> <URL>"（过长截断）。量级防护：URL 过滤 → 同 URL 60 秒节流 →
-     * 每日上限。
+     * "<方法> <URL>"，全文不截断。量级防护：同 URL 60 秒节流 → 容量上限。
      */
     public static void captureH5(String method, String url) {
-        if (!isWithinWindow() || !isH5UrlWanted(url)) {
+        if (url == null || url.isEmpty() || !isWithinWindow()) {
             return;
         }
         synchronized (CaptureStore.class) {
             try {
                 ensureDir();
-                String today = RPC_DAY.format(new Date());
-                if (!today.equals(h5Day)) {
-                    h5Day = today;
-                    h5DayCount = 0;
-                    lastH5.clear();
-                }
-                if (h5DayCount >= MAX_H5_PER_DAY) {
-                    return;
-                }
                 long now = System.currentTimeMillis();
                 Long last = lastH5.get(url);
                 if (last != null && now - last < H5_SAME_URL_MIN_INTERVAL_MS) {
                     return;
                 }
                 lastH5.put(url, now);
+                if (lastH5.size() > 10000) {
+                    lastH5.clear(); // 节流表只防重复，不无限长
+                }
                 String name = (method == null || method.isEmpty() ? "?" : method)
                         + " " + url;
-                if (name.length() > 300) {
-                    name = name.substring(0, 300);
+                if (!hasCapacity(name.length() + 512)) {
+                    onCapacityHit();
+                    return;
                 }
-                appendIndex("H5", name, 0, "", "h5", "");
-                h5DayCount++;
+                dirBytes += appendIndex("H5", name, 0, "", "h5", "");
+                capacityWarned = false;
             } catch (Throwable t) {
                 HookEntry.log("captureH5 failed: " + t);
             }
@@ -545,16 +521,20 @@ public final class CaptureStore {
 
     /**
      * 定时抓取设置文件：UI（模块 App 进程）写，hook（支付宝进程）读。
-     * 格式：{"enabled":true,"start":"00:00","end":"02:00","farmUncapped":false}，
-     * 时间均为设备本地时间 HH:mm。v1.9 的 farmUncapped：农场50条不限量，
-     * 只在定时窗口内生效（见 isFarmUncapped）。
+     * 格式：{"enabled":true,"start":"00:00","end":"02:00",
+     * "capacityMb":500,"unlimited":false}，时间均为设备本地时间 HH:mm。
+     * v2.0：farmUncapped 字段删掉（农场50条开关去掉）；新增 capacityMb
+     * （抓取目录总容量上限，MB，默认 500）与 unlimited（不限制容量）。
      * hook 侧缓存设置，每 60 秒检查一次文件 mtime，变了才重读；设置变更最迟 60 秒后生效。
-     * 文件缺失、损坏或开关关闭时均为全天抓取（v1.6 行为）。
+     * 文件缺失、损坏或开关关闭时均为全天抓取（v1.6 行为）；老文件缺新字段时读作默认值。
      */
     public static final File SETTINGS_FILE = new File(DIR, "capture_settings.json");
     private static final long SETTINGS_RECHECK_MS = 60_000L;
     private static boolean settingsEnabled = false;
-    private static boolean settingsFarmUncapped = false;
+    /** 默认容量上限 500MB（v2.0）。 */
+    public static final int DEFAULT_CAPACITY_MB = 500;
+    private static int settingsCapacityMb = DEFAULT_CAPACITY_MB;
+    private static boolean settingsUnlimited = false;
     private static int settingsStartMin = 0;
     private static int settingsEndMin = 0;
     private static long settingsLastCheckMs = 0;
@@ -595,19 +575,149 @@ public final class CaptureStore {
         }
     }
 
+    // ---- 容量上限（v2.0） ----
+
     /**
-     * 农场50条不限量（v1.9）：三个条件同时成立才生效——
-     * farmUncapped 开着、定时抓取开着、当前时间落在定时窗口内。
-     * isWithinWindow() 在定时开关关闭时全天放行，所以必须显式再查
-     * settingsEnabled，否则不限量会在全天抓取下失控。调用方已持有
-     * CaptureStore.class 锁时可直接调（synchronized 可重入）。
-     * 只影响 captureRpc（白名单农场 op 的三个上限）；xlight/h5 上限、
-     * 点名册与 isWithinWindow() 对各记录路径的门控都不动。
+     * 抓取目录总容量上限（MB），整个目录，不是每天。超了就停写新内容，
+     * status.log 提示一句；清空后恢复。unlimited 勾上时忽略上限。
+     * dirBytes 是目录实际占用的累计值：进程启动时扫一次目录，之后每次
+     * 写文件/写 index 累加；容量将满时重扫一次校准（外部删文件会让累计值
+     * 偏大，重扫可纠正）。status.log（自限 64KB）与点名册文件（覆盖写，
+     * 几 KB）不计入累计值，但初次扫描时包含在内，误差可忽略。
      */
-    public static boolean isFarmUncapped() {
-        synchronized (CaptureStore.class) {
-            return settingsFarmUncapped && settingsEnabled && isWithinWindow();
+    private static long dirBytes = 0;
+    private static boolean capacityInit = false;
+    private static boolean capacityWarned = false;
+
+    /** 进程启动时扫一次目录，算出当前占用；失败时按 0 计（宁可多抓，不可停抓）。 */
+    private static void ensureCapacityInit() {
+        if (capacityInit) {
+            return;
         }
+        capacityInit = true;
+        try {
+            long total = 0;
+            File[] files = DIR.listFiles();
+            if (files != null) {
+                for (File f : files) {
+                    if (f.isFile()) {
+                        total += f.length();
+                    }
+                }
+            }
+            dirBytes = total;
+        } catch (Throwable ignored) {
+            dirBytes = 0;
+        }
+    }
+
+    /** 还能不能再写 needBytes 字节。unlimited 时永远能写。 */
+    private static boolean hasCapacity(long needBytes) {
+        if (settingsUnlimited) {
+            return true;
+        }
+        long capMb = settingsCapacityMb <= 0 ? DEFAULT_CAPACITY_MB : settingsCapacityMb;
+        long capBytes = capMb * 1024L * 1024L;
+        if (dirBytes + needBytes > capBytes) {
+            // 接近上限：重扫一次目录校准，外部删文件可能腾出了空间
+            capacityInit = false;
+            ensureCapacityInit();
+            return dirBytes + needBytes <= capBytes;
+        }
+        return true;
+    }
+
+    /** 容量满时在 status.log 提示一句（同一次满只提示一次，写成功后复位）。 */
+    private static void onCapacityHit() {
+        if (capacityWarned) {
+            return;
+        }
+        capacityWarned = true;
+        status("抓取容量已满（上限 " + (settingsUnlimited ? "不限制" : settingsCapacityMb + "MB")
+                + "，已用约 " + (dirBytes / 1024 / 1024) + "MB），已停止写入新内容；清空后恢复。");
+    }
+
+    // ---- 标签（v2.0） ----
+
+    /**
+     * 标签三层：[业务, 类型, 来源, (op/api 短名)]。
+     * 业务从脚本名/op/URL/api 里推断（子串匹配，先命中为准）：
+     * 农场/森林/庄园/海洋/芝麻/游戏中心/金豆/会员/运动/广告/跳转/其他。
+     * 类型就是 kind；来源就是 hook 名；RPC 与 Mtop 再加 op/api 短名
+     * （最后一个 . 之后的部分），方便直接筛某个接口。
+     * 老 index 没有 tags 字段时，App 读取时用同一函数现场推断。
+     */
+    public static String[] tagsFor(String hook, String name, String kind) {
+        String business = businessTag(name);
+        String type = kind == null || kind.isEmpty() ? "file" : kind;
+        String source = hook == null || hook.isEmpty() ? "—" : hook;
+        if ("rpc".equals(kind) || "mtop".equals(kind)) {
+            String shortName = shortOpName(name);
+            if (shortName != null && !shortName.isEmpty()) {
+                return new String[]{business, type, source, shortName};
+            }
+        }
+        return new String[]{business, type, source};
+    }
+
+    /** op/api 短名：最后一个 . 之后的部分；没有 . 时返回原串。 */
+    private static String shortOpName(String name) {
+        if (name == null || name.isEmpty()) {
+            return "";
+        }
+        int i = name.lastIndexOf('.');
+        if (i >= 0 && i + 1 < name.length()) {
+            return name.substring(i + 1);
+        }
+        return name;
+    }
+
+    /** 业务标签：子串匹配（不区分大小写），先命中为准；都命中不了返回 其他。 */
+    public static String businessTag(String text) {
+        if (text == null || text.isEmpty()) {
+            return "其他";
+        }
+        String t = text.toLowerCase(Locale.US);
+        if (t.contains("antorchard") || t.contains("orchard")
+                || t.contains("baba_farm") || t.contains("tmall.farm")
+                || t.contains("taobaolife") || t.contains("spacecodefeeds")
+                || t.contains("multi-stage-task") || t.contains("sflbqfdc")) {
+            return "农场";
+        }
+        if (t.contains("antfarm")) {
+            return "庄园";
+        }
+        if (t.contains("antforest") || t.contains("forest")) {
+            return "森林";
+        }
+        if (t.contains("antocean") || t.contains("ocean")) {
+            return "海洋";
+        }
+        if (t.contains("sesame") || t.contains("zhima") || t.contains("芝麻")
+                || t.contains("zmtree")) {
+            return "芝麻";
+        }
+        if (t.contains("gametask") || t.contains("gamecenter")
+                || t.contains("minigame")) {
+            return "游戏中心";
+        }
+        if (t.contains("goldenbean") || t.contains("金豆")) {
+            return "金豆";
+        }
+        if (t.contains("memtask") || t.contains("member") || t.contains("会员")) {
+            return "会员";
+        }
+        if (t.contains("alisports") || t.contains("sports") || t.contains("运动")
+                || t.contains("sesamedog")) {
+            return "运动";
+        }
+        if (t.contains("adtask") || t.contains("xlight") || t.contains("adexchange")) {
+            return "广告";
+        }
+        if (t.contains("callapp") || t.contains("thirdjump") || t.contains("jump")) {
+            return "跳转";
+        }
+        return "其他";
     }
 
     /** 调用方已持有 CaptureStore.class 锁。文件 mtime 未变时不解析。 */
@@ -618,7 +728,8 @@ public final class CaptureStore {
         }
         settingsFileMtime = mtime;
         settingsEnabled = false;
-        settingsFarmUncapped = false;
+        settingsCapacityMb = DEFAULT_CAPACITY_MB;
+        settingsUnlimited = false;
         settingsStartMin = 0;
         settingsEndMin = 0;
         if (mtime < 0) {
@@ -634,11 +745,15 @@ public final class CaptureStore {
                     settingsEnabled = json.substring(c + 1).trim().startsWith("true");
                 }
             }
-            int fi = json.indexOf("\"farmUncapped\"");
-            if (fi >= 0) {
-                int c = json.indexOf(':', fi + 14);
+            int cap = extractNumber(json, "capacityMb", DEFAULT_CAPACITY_MB);
+            if (cap > 0) {
+                settingsCapacityMb = cap;
+            }
+            int ui = json.indexOf("\"unlimited\"");
+            if (ui >= 0) {
+                int c = json.indexOf(':', ui + 11);
                 if (c >= 0) {
-                    settingsFarmUncapped = json.substring(c + 1).trim().startsWith("true");
+                    settingsUnlimited = json.substring(c + 1).trim().startsWith("true");
                 }
             }
             int sm = parseTimeMin(extractField(json, "start"));
@@ -655,17 +770,48 @@ public final class CaptureStore {
             }
         } catch (Throwable ignored) {
             settingsEnabled = false;
-            settingsFarmUncapped = false;
+            settingsCapacityMb = DEFAULT_CAPACITY_MB;
+            settingsUnlimited = false;
         }
         logSettingsLocked();
     }
 
+    /** 取 JSON 里的数字字段（不带引号）；取不到或非法返回默认值。 */
+    private static int extractNumber(String json, String key, int def) {
+        try {
+            String needle = "\"" + key + "\"";
+            int i = json.indexOf(needle);
+            if (i < 0) {
+                return def;
+            }
+            int c = json.indexOf(':', i + needle.length());
+            if (c < 0) {
+                return def;
+            }
+            int s = c + 1;
+            while (s < json.length() && (json.charAt(s) == ' ' || json.charAt(s) == '\t')) {
+                s++;
+            }
+            int e = s;
+            while (e < json.length() && Character.isDigit(json.charAt(e))) {
+                e++;
+            }
+            if (e == s) {
+                return def;
+            }
+            return Integer.parseInt(json.substring(s, e));
+        } catch (Throwable ignored) {
+            return def;
+        }
+    }
+
     /** 设置变化时在 status.log 留一行，方便在 App 诊断区看到当前窗口。 */
     private static void logSettingsLocked() {
+        String cap = settingsUnlimited ? "不限制" : settingsCapacityMb + "MB";
         String key = settingsEnabled
                 ? "on " + formatTimeMin(settingsStartMin) + "-" + formatTimeMin(settingsEndMin)
-                        + (settingsFarmUncapped ? " uncapped" : "")
-                : "off";
+                        + " cap:" + cap
+                : "off cap:" + cap;
         if (key.equals(settingsLoggedKey)) {
             return;
         }
@@ -673,20 +819,24 @@ public final class CaptureStore {
         status("定时抓取：" + (settingsEnabled
                 ? "只在 " + formatTimeMin(settingsStartMin) + "–"
                         + formatTimeMin(settingsEndMin) + "（本地时间）内记录"
-                        + (settingsFarmUncapped ? "；农场50条不限量开" : "")
-                : "已关闭，全天抓取"));
+                : "已关闭，全天抓取")
+                + "；容量上限 " + cap);
     }
 
     /** UI 侧保存设置：立即写文件；hook 侧最迟 60 秒后读到新值。 */
     public static void saveSettings(boolean enabled, String start, String end,
-                                    boolean farmUncapped) {
+                                    int capacityMb, boolean unlimited) {
         synchronized (CaptureStore.class) {
             try {
                 ensureDir();
+                if (capacityMb <= 0) {
+                    capacityMb = DEFAULT_CAPACITY_MB;
+                }
                 String json = "{\"enabled\":" + enabled
                         + ",\"start\":\"" + jsonEsc(start == null ? "00:00" : start) + "\""
                         + ",\"end\":\"" + jsonEsc(end == null ? "00:00" : end) + "\""
-                        + ",\"farmUncapped\":" + farmUncapped + "}";
+                        + ",\"capacityMb\":" + capacityMb
+                        + ",\"unlimited\":" + unlimited + "}";
                 writeFile(SETTINGS_FILE, json.getBytes(StandardCharsets.UTF_8));
                 settingsLastCheckMs = 0; // 本进程下次判定立即重读
             } catch (Throwable ignored) {
@@ -694,11 +844,12 @@ public final class CaptureStore {
         }
     }
 
-    /** UI 侧读取当前设置：{enabled, start, end, farmUncapped}；
-     * 文件缺失时为 {false, "00:00", "00:00", "false"}；老文件没有
-     * farmUncapped 字段时读作 false。 */
+    /** UI 侧读取当前设置：{enabled, start, end, capacityMb, unlimited}；
+     * 文件缺失时为 {false, "00:00", "00:00", "500", "false"}；老文件没有
+     * 新字段时读作默认值。 */
     public static String[] readSettings() {
-        String[] def = {"false", "00:00", "00:00", "false"};
+        String[] def = {"false", "00:00", "00:00",
+                String.valueOf(DEFAULT_CAPACITY_MB), "false"};
         if (!SETTINGS_FILE.exists()) {
             return def;
         }
@@ -711,11 +862,15 @@ public final class CaptureStore {
                     def[0] = json.substring(c + 1).trim().startsWith("true") ? "true" : "false";
                 }
             }
-            int fi = json.indexOf("\"farmUncapped\"");
-            if (fi >= 0) {
-                int c = json.indexOf(':', fi + 14);
+            int cap = extractNumber(json, "capacityMb", DEFAULT_CAPACITY_MB);
+            if (cap > 0) {
+                def[3] = String.valueOf(cap);
+            }
+            int ui = json.indexOf("\"unlimited\"");
+            if (ui >= 0) {
+                int c = json.indexOf(':', ui + 11);
                 if (c >= 0) {
-                    def[3] = json.substring(c + 1).trim().startsWith("true") ? "true" : "false";
+                    def[4] = json.substring(c + 1).trim().startsWith("true") ? "true" : "false";
                 }
             }
             String s = extractField(json, "start");
@@ -785,6 +940,7 @@ public final class CaptureStore {
         if (!DIR.exists()) {
             DIR.mkdirs();
         }
+        ensureCapacityInit();
     }
 
     /** Rebuild the dedup set from previous runs' index so a restart does not
@@ -823,21 +979,34 @@ public final class CaptureStore {
         }
     }
 
-    private static void appendIndex(String hook, String name, int size,
-                                    String md5, String kind, String file) throws Exception {
+    /** 写一条 index 行（含 tags），返回该行的字节数（供容量累计）。 */
+    private static int appendIndex(String hook, String name, int size,
+                                   String md5, String kind, String file) throws Exception {
         long now = System.currentTimeMillis();
-        String line = "{\"time\":" + now
-                + ",\"timeStr\":\"" + TS.format(new Date(now)) + "\""
-                + ",\"hook\":\"" + esc(hook) + "\""
-                + ",\"name\":\"" + esc(name == null ? "" : name) + "\""
-                + ",\"size\":" + size
-                + ",\"md5\":\"" + md5 + "\""
-                + ",\"kind\":\"" + kind + "\""
-                + ",\"file\":\"" + esc(file) + "\"}\n";
+        String[] tags = tagsFor(hook, name, kind);
+        StringBuilder line = new StringBuilder();
+        line.append("{\"time\":").append(now);
+        line.append(",\"timeStr\":\"").append(TS.format(new Date(now))).append("\"");
+        line.append(",\"hook\":\"").append(esc(hook)).append("\"");
+        line.append(",\"name\":\"").append(esc(name == null ? "" : name)).append("\"");
+        line.append(",\"size\":").append(size);
+        line.append(",\"md5\":\"").append(md5).append("\"");
+        line.append(",\"kind\":\"").append(kind).append("\"");
+        line.append(",\"file\":\"").append(esc(file)).append("\"");
+        line.append(",\"tags\":[");
+        for (int i = 0; i < tags.length; i++) {
+            if (i > 0) {
+                line.append(',');
+            }
+            line.append("\"").append(esc(tags[i])).append("\"");
+        }
+        line.append("]}\n");
+        byte[] bytes = line.toString().getBytes(StandardCharsets.UTF_8);
         try (OutputStreamWriter w = new OutputStreamWriter(
                 new FileOutputStream(INDEX, true), StandardCharsets.UTF_8)) {
-            w.write(line);
+            w.write(line.toString());
         }
+        return bytes.length;
     }
 
     private static String fileNameFor(String name, String md5, String ext) {

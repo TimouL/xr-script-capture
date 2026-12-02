@@ -10,10 +10,12 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.nio.charset.StandardCharsets;
 
-/** Shows one captured file in full, monospace, scrollable. */
+/** Shows one captured file in full, monospace, scrollable.
+ * v2.0: also shows a text passed in the "text" Intent extra (for index-only
+ * records — trigger/xlight/h5 — that have no file), and no longer truncates
+ * the display at 512 KB: captured content is shown in full. */
 public class ScriptViewActivity extends Activity {
 
-private static final int MAX_SHOW = 512 * 1024;
 private static final int HEX_SHOW = 4096;
 
 @Override
@@ -25,9 +27,15 @@ TextView titleView = findViewById(R.id.title);
 TextView bodyView = findViewById(R.id.body);
 bodyView.setTypeface(Typeface.MONOSPACE);
 
-String path = getIntent().getStringExtra("path");
 String title = getIntent().getStringExtra("title");
 titleView.setText(title == null? "": title);
+// v2.0：没有文件的 index 记录直接传文本进来显示。
+String text = getIntent().getStringExtra("text");
+if (text != null) {
+bodyView.setText(text);
+return;
+}
+String path = getIntent().getStringExtra("path");
 if (path == null) {
 bodyView.setText("无文件");
 return;
@@ -45,13 +53,7 @@ bodyView.setText("\n"
 + Math.min(data.length, HEX_SHOW) + " 字节的 hex：\n\n"
 + hexDump(data, HEX_SHOW));
 } else {
-String text = new String(data, StandardCharsets.UTF_8);
-if (text.length() > MAX_SHOW) {
-text = text.substring(0, MAX_SHOW)
-+ "\n\n……（过长，仅显示前 512 KB，共 "
-+ data.length + " 字节）";
-}
-bodyView.setText(text);
+bodyView.setText(new String(data, StandardCharsets.UTF_8));
 }
 } catch (Exception e) {
 bodyView.setText("读取失败：" + e);

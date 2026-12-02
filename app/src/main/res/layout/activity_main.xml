@@ -50,52 +50,19 @@
             android:visibility="gone" />
     </LinearLayout>
 
-    <LinearLayout
+    <!-- 动态快捷筛选（v2.0）：chips 由当前已抓内容的标签生成，横向可滚动 -->
+    <HorizontalScrollView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
-        android:orientation="horizontal">
+        android:scrollbars="none">
 
-        <Button
-            android:id="@+id/filter_all"
-            android:layout_width="0dp"
+        <LinearLayout
+            android:id="@+id/chip_row"
+            android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="全部"
-            android:textSize="12sp" />
-
-        <Button
-            android:id="@+id/filter_js"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text=".js"
-            android:textSize="12sp" />
-
-        <Button
-            android:id="@+id/filter_bin"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text=".bin"
-            android:textSize="12sp" />
-
-        <Button
-            android:id="@+id/filter_dis"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text=".dis.txt"
-            android:textSize="12sp" />
-
-        <Button
-            android:id="@+id/filter_trigger"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="触发"
-            android:textSize="12sp" />
-    </LinearLayout>
+            android:orientation="horizontal" />
+    </HorizontalScrollView>
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -127,6 +94,7 @@
             android:textSize="13sp" />
     </LinearLayout>
 
+    <!-- 抓取容量上限（v2.0）：整个目录的总上限，MB；不限制勾上时忽略上限 -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -134,19 +102,40 @@
         android:orientation="horizontal"
         android:gravity="center_vertical">
 
-        <Switch
-            android:id="@+id/farm_uncapped_switch"
+        <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="农场50条不限量" />
+            android:text="容量上限" />
+
+        <EditText
+            android:id="@+id/capacity_input"
+            android:layout_width="80dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:inputType="number"
+            android:text="500"
+            android:textSize="14sp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="4dp"
+            android:text="MB" />
+
+        <Switch
+            android:id="@+id/unlimited_switch"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="12dp"
+            android:text="不限制" />
     </LinearLayout>
 
     <TextView
-        android:id="@+id/farm_hint"
+        android:id="@+id/capacity_hint"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="2dp"
-        android:text="需先开启定时抓取，不限量只在定时窗口内生效。"
+        android:text="已用 — / 上限 500MB"
         android:textSize="12sp" />
 
     <TextView

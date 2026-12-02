@@ -17,9 +17,10 @@ XR 的类运行在 `LspModuleClassLoader` 下，模块自身看不到它们，�
 | `QuickJSContext.compile / compileModule / evaluate / evaluateModule` | 源码字符串（若有） |
 | `QuickJSContext.execute(byte[])` | 待执行的字节 |
 | `h25.F(long)` / `f14.H(String)` | 解码辅助函数返回的字符串 |
-| `ob.F(ob, g64, jv3, long, int)`（v1.6） | requestString 家族的返回值：op + 入参 + 原始响应 JSON（只抓白名单 op，见下） |
+| `ob.F(ob, g64, jv3, long, int)`（v1.6，v2.0 全量） | requestString 家族的返回值：op + 入参 + 原始响应 JSON（v2.0 起全部 op 都抓，见下） |
 | `ii3.call(Object[])`（v1.7，v1.8 修正 id 为 8） | `BaseTaskRpcCall.xlightPlugin` 的入参（场景码/任务类型）与 boolean 返回值（只记 id=8 的调用） |
-| WebView `loadUrl` / `setWebViewClient` → `shouldInterceptRequest`（v1.7） | 页面加载的 URL + HTTP 方法（只记 URL，不读内容；只记农场/广告相关 URL，见下） |
+| `MtopService.syncRequestFastJson(JSONObject)`（v2.0） | XR 的 Mtop 调用：api 名 + 入参 + 原始响应（只记 XR 的 4 个 Mtop API 家族，见下） |
+| WebView `loadUrl` / `setWebViewClient` → `shouldInterceptRequest`（v1.7，v2.0 全量） | 页面加载的 URL + HTTP 方法（只记 URL，不读内容；v2.0 起全量记录，见下） |
 
 所有钩子体都包在 try/catch 里，出错也不会让支付宝崩溃；日志走 `XposedBridge.log`，标签 `[XRScriptCapture]`。
 
@@ -29,17 +30,17 @@ XR 的类运行在 `LspModuleClassLoader` 下，模块自身看不到它们，�
 
 - 文件名：`<脚本名>_<md5前8位>.js`（可读文本）或 `.bin`（疑似字节码）
 - 同一 MD5 只存一次（内存 + `index.jsonl` 去重，重启后仍有效）
-- `index.jsonl`：每行一条 JSON（time / hook / name / size / md5 / kind / file），kind 为 `js` / `bin` / `trigger` / `rpc` / `xlight` / `h5`
+- `index.jsonl`：每行一条 JSON（time / hook / name / size / md5 / kind / file / tags），kind 为 `js` / `bin` / `trigger` / `rpc` / `xlight` / `h5` / `mtop`；tags 为标签数组 `[业务, 类型, 来源, (op/api 短名)]`
 
 ### xlightPlugin 调用记录（v1.7）
 
-脚本执行农场广告任务时只调一次 Native 方法：`BaseTaskRpcCall.xlightPlugin(a, displayName, '{"iepTaskSceneCode": "<场景码>","iepTaskType": "<任务类型>"}')`，返回 boolean。hook 点是 XR 的 JS 函数分发器 `ii3.call(Object[])`（字段 `a` 是函数 id，`xlightPlugin = 8`；v1.7 误写成 7，case 7 实际是 programInvoke，v1.8 修正，见 `xlight-hook-diagnosis.md`），after 里只读入参和返回值。只写 index，不写文件：kind 为 `xlight`，name 为 `scene=<场景码> type=<任务类型> result=<true/false>`（超 200 字符截断）。每日上限 500 条（实际约 50 次/天）。
+脚本执行农场广告任务时只调一次 Native 方法：`BaseTaskRpcCall.xlightPlugin(a, displayName, '{"iepTaskSceneCode": "<场景码>","iepTaskType": "<任务类型>"}')`，返回 boolean。hook 点是 XR 的 JS 函数分发器 `ii3.call(Object[])`（字段 `a` 是函数 id，`xlightPlugin = 8`；v1.7 误写成 7，case 7 实际是 programInvoke，v1.8 修正，见 `xlight-hook-diagnosis.md`），after 里只读入参和返回值。只写 index，不写文件：kind 为 `xlight`，name 为 `scene=<场景码> type=<任务类型> result=<true/false>`。v2.0 起去掉每日 500 条上限与 200 字符截断，靠节流与容量上限控制。
 
 ### WebView URL 记录（v1.7）
 
-移植自 Sesame-m-mod 的 `H5CaptureHook`（0.1835）：hook 系统 WebView + 支付宝 Nebula 的 `APWebView` / `APWebViewClient`（Nebula 不继承系统 WebView；UC WebView 不覆盖）。`loadUrl`（页面导航兜底）与 `shouldInterceptRequest`（两个重载都按名挂）只记 URL + HTTP 方法，不读 body、不拦截、不改返回值。只写 index，不写文件：kind 为 `h5`，name 为 `<方法> <URL>`（超 300 字符截断）。
+移植自 Sesame-m-mod 的 `H5CaptureHook`（0.1835）：hook 系统 WebView + 支付宝 Nebula 的 `APWebView` / `APWebViewClient`（Nebula 不继承系统 WebView；UC WebView 不覆盖）。`loadUrl`（页面导航兜底）与 `shouldInterceptRequest`（两个重载都按名挂）只记 URL + HTTP 方法，不读 body、不拦截、不改返回值。只写 index，不写文件：kind 为 `h5`，name 为 `<方法> <URL>`，全文不截断。
 
-过滤（不含标记的 URL 直接丢弃）：`yuyan`、`multi-stage-task`、`spaceCodeFeeds`、`antorchard`、`antfarm`、`adtask`（不区分大小写）。同一 URL 60 秒内只记一次，每日上限 2000 条。
+v2.0 起全量记录（之前的农场/广告 URL 标记过滤已去掉）。同一 URL 60 秒内只记一次，每日 2000 条上限已去掉，靠节流与容量上限控制。
 
 ### ob.F op 点名册（v1.7，防翻车诊断）
 
@@ -47,11 +48,11 @@ XR 的类运行在 `LspModuleClassLoader` 下，模块自身看不到它们，�
 
 ### 定时抓取（v1.7）
 
-App 主界面（列表上方）有一排「定时抓取」开关 + 开始/结束时间按钮（点开时间选择器，24 小时制）。开关默认关：全天抓取（v1.6 行为）；开时只在窗口内记录。设置存成抓取目录下的 `capture_settings.json`（`{"enabled":true,"start":"00:00","end":"02:00"}`），UI 写、hook 读；hook 侧缓存设置，每 60 秒检查文件 mtime，变了才重读，变更最迟 60 秒后生效。
+App 主界面（列表上方）有一排「定时抓取」开关 + 开始/结束时间按钮（点开时间选择器，24 小时制）。开关默认关：全天抓取（v1.6 行为）；开时只在窗口内记录。设置存成抓取目录下的 `capture_settings.json`（`{"enabled":true,"start":"00:00","end":"02:00","capacityMb":500,"unlimited":false}`），UI 写、hook 读；hook 侧缓存设置，每 60 秒检查文件 mtime，变了才重读，变更最迟 60 秒后生效。
 
 窗口语义（设备本地时间）：开始 <= 结束时为 `[开始, 结束)`；开始 > 结束时为跨夜窗口（如 23:00–02:00）；开始 == 结束时窗口为空。窗口关住所有记录路径（脚本、rpc、xlight、h5、点名册都走同一个 `isWithinWindow()` 判定）。设置变化时在 `status.log` 留一行，App 诊断区可见。文件缺失/损坏或时间写坏时一律回到全天抓取，不静默停抓。「清空」不会删设置文件。
 
-### 农场50条不限量（v1.9）
+### 农场50条不限量（v1.9，v2.0 已去掉）
 
 起因：v1.8 的上限把 2026-12-01 11:18 的农场轮次截断了——interaction.finish 实际走了 568 次只记了 200 条，facade 实际 205 次只记了 95 条，SFLBQFDC 那 50 条的 facade 响应（带 spaceCode）全丢了。App 主界面「定时抓取」下方多了一个「农场50条不限量」开关，设置存进同一个 `capture_settings.json`（`"farmUncapped":true`，默认 false；老文件没有这个字段时读作 false）。
 
@@ -67,23 +68,36 @@ App 主界面（列表上方）有一排「定时抓取」开关 + 开始/结束
 
 用法：先开定时抓取、把窗口设到盖住下一轮农场，再开「农场50条不限量」；抓完一轮就关掉。预期量级：一轮全量约 30–50MB（主要是 facade 的大响应，每条约 218–340KB）。
 
-### RPC 返回值抓取（v1.6）
+**v2.0 已去掉这个开关**（量级改由容量上限统一控制，见下），`farmUncapped` 字段与 `isFarmUncapped()` 逻辑已删除；ob.F、ii3 这些 hook 本身不动，农场照常抓。
 
-`ob.F` 是 XR 的共享 RPC 执行入口（requestString 家族与 Mtop 路径最终都走它），返回值就是原始响应 JSON。只抓白名单里的 op（写死在 `CaptureStore.RPC_OP_WHITELIST`，可扩展，无 UI 配置页）：
+### v2.0（2026-12-02）：完整抓取
+
+目标：XR 干什么就完整抓什么，不丢、不截，抓回来能当 mod 的完整参考样本。
+
+- **Mtop hook**：XR 的 handleTask 上报（`mtop.tmall.farm.orchard.task.notifyAlipayTaskFinish`、`mtop.aplatform.taobaolife.get`）走 Mtop，完全不经过 ob.F（点名册里 mtop 是 0 条）。新 hook 点是支付宝 `MtopService.syncRequestFastJson(JSONObject)`（与 Sesame-m-mod 的 MtopCaller 同一个方法；JS 侧 `Mtop.requestData` 是同步调用，返回值立刻取 `.success`）。只记 XR 的 4 个 Mtop API 家族（`mtop.tmall.farm.*`、`mtop.aplatform.taobaolife.*`、`mtop.alisports.*`、`mtop.latour2.*`，反汇编实证的 17 个 mtop.* 接口分属其中），支付宝自身的 Mtop 流量不记。kind 为 `mtop`，name 为 api 名，文件里存完整请求与响应（全文，不截断）。MtopService 在支付宝初始化后才可解析，解析不到时由重试循环定期重试。
+- **RPC 全量**：ob.F 的白名单（4 个 op）删掉，全部 op 都抓；响应/入参/附加串存全文，单 op 每日 200 条、每日 20MB、单条 256KB 的上限全部去掉。量级只由容量上限控制。op 点名册（`rpc_census_<日期>_<pid>.json`）保留。
+- **标签**：`index.jsonl` 每条加 `tags` 字段（JSON 数组）。三层：业务（农场/森林/庄园/海洋/芝麻/游戏中心/金豆/会员/运动/广告/跳转/其他，从脚本名、op 前缀、URL、api 推断，见 `CaptureStore.businessTag`）、类型（就是 kind）、来源（hook 名）；RPC 与 Mtop 再加 op/api 短名。老 index 没有 tags 的，App 读取时按同一规则现场推断。
+- **动态快捷筛选**：写死的 5 个过滤按钮（全部/.js/.bin/.dis.txt/触发）删掉，改成根据当前已抓内容动态生成 chips（横向可滚动的一行）：有哪种标签就出现哪个，旁边带数量；点 chip 切换选中，支持多选组合（AND，如「农场 + RPC」）；没有的标签不出现。
+- **容量设置**：设置区加「抓取容量上限（MB）」输入框（默认 500）+「不限制抓取容量」开关，勾上忽略上限。容量是整个目录的总上限（不是每天的），按目录实际占用算；超了就停写新内容，诊断里提示一句，清空后恢复。设置文件格式改为 `{"enabled":bool,"start":"HH:mm","end":"HH:mm","capacityMb":数字,"unlimited":bool}`，老文件缺新字段时读作默认值。
+- **顶部统计修准**：之前「脚本」数把 h25.F/f14.H 解出的字符串碎片也算进去了，index 有记录但文件已删的还在计数，「最近」只算脚本。v2.0 按磁盘实际文件和有效 index 交叉校验，分项显示：脚本 X · 字节码 Y · 解码串 D · RPC Z · Mtop M · 触发 W · H5 V · xlight L · 反汇编 D2 · 总计 N 条 · 占用 M MB · 最近 HH:mm；筛选时再显示「当前筛选：N 条」。
+- **去掉截断**：RPC 响应 200KB、入参 20KB、附加串 1KB、单条 256KB、每天 20MB、单 op 每天 200 条、xlight 每天 500 条、H5 每天 2000 条、H5 名称 300 字符、xlight 名称 200 字符的截断/上限全部去掉；查看器 512KB 显示截断也去掉，内容全文显示。
+- **界面看到所有内容**：rpc 点开直接看完整 JSON（op + 入参 + 响应）；xlight/h5/trigger 点开看详情，不再是「没有文件」的提示；所有 kind 都能进列表、能被标签筛出来。点名册与设置文件不再进列表（它们不是抓取内容）。
+- **H5 全量**：URL 标记过滤去掉，全量记录；同一 URL 60 秒节流保留。
+
+### RPC 返回值抓取（v1.6，v2.0 全量）
+
+`ob.F` 是 XR 的共享 RPC 执行入口（requestString 家族最终都走它），返回值就是原始响应 JSON。v2.0 起**不再设白名单**，全部 op 都抓：
 
 - `com.alipay.antorchard.refinedOperation`（农场多阶段任务）
 - `com.alipay.adtask.biz.mobilegw.service.interaction.create` / `.finish`（广告互动）
 - `com.alipay.adexchange.ad.facade.xlightPlugin`（v1.8：xlight 广告 facade，响应里的 `playingResult.playingBizId` 是 xlight 任务 id 的唯一来源）
+- 以及 XR 调用的其他全部 op（`finishTask`、`receiveTaskAward`、`doFarmTask`、`queryCallAppSchema`、`orchardListTask`、`orchardIndex`、`promoprod.play.trigger` 等——点名册实证 XR 一天调 291 个不同 op）
 
-每条记录一个 JSON 文本文件：`rpc_<op>_<时间戳>_<序号>.js`，内容为 `{"op","params","meta","response"}`（params 是脚本侧入参外包一层 `[{...}]` 的线上传输体；meta 是请求对象里的附加串；response 是原始响应 JSON）。index 里 kind 为 `rpc`、name 为 op，App 列表「全部」里可见，点开即全文。
+每条记录一个 JSON 文本文件：`rpc_<op>_<时间戳>_<序号>.js`，内容为 `{"op","params","meta","response"}`（params 是脚本侧入参外包一层 `[{...}]` 的线上传输体；meta 是请求对象里的附加串；response 是原始响应 JSON），**全文存，不截断**。index 里 kind 为 `rpc`、name 为 op，App 列表里可见，点开即全文。
 
-量级防护（requestString 每轮可达成百上千次，全量抓会打爆存储）：
+量级控制（v2.0）：白名单、单 op 每日 200 条、每日 RPC 总量 20MB、单条 256KB、响应 200KB、入参 20KB、附加串 1KB 的截断/上限全部去掉，只由容量上限控制。
 
-- 白名单外一律不记；单 op 每日最多 200 条；每日 RPC 总量上限 20MB
-- 单条记录上限 256KB（响应 200KB、入参 20KB、附加串 1KB，超了截断并标注）
 - 同一次调用即使响应相同也算独立事件（不做 MD5 去重）
-
-v1.9「农场50条不限量」开着且落在定时窗口内时，上面三条对白名单农场 op 全部放开（响应存全文；入参/附加串截断不变），见「农场50条不限量（v1.9）」。
 
 注意：只能抓到模块启用后 XR 实际执行过的脚本；之前跑过的不会回溯。XR 每次启动会重新下载脚本，覆盖面一两天内会慢慢补全。
 
@@ -94,9 +108,10 @@ v1.9「农场50条不限量」开着且落在定时窗口内时，上面三条�
 3. 在 XR 里跑一轮任务（或等它自己定时跑）。
 4. 打开「XR脚本抓取」App：点「刷新」看列表，点一条查看全文。
    - 首次打开需要授予「所有文件访问权限」（Android 13 读该目录必需），按提示去设置里开。
-   - 顶部有一排后缀筛选：全部 / .js / .bin / .dis.txt / 触发。
+   - 顶部是动态生成的标签 chips（业务 / 类型 / 来源 / 接口），点 chip 筛选，支持多选组合；顶部统计分项显示各类数量、占用与最近时间。
    - 点一个 `.bin` 会弹出选择：**解码查看**（本机直接反汇编成可读代码，存成同名
      `.dis.txt`，下次点开直接看）或查看原始 hex。`.dis.txt` 是文本，点开直接看全文。
+   - rpc/mtop 点开即完整 JSON；xlight/h5/trigger 点开看详情。
 5. 不需要时点「清空」删除全部抓取。
 
 ## 反汇编（字节码 → 可读代码）

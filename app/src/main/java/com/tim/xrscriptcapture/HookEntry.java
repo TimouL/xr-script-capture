@@ -48,12 +48,24 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  *
  * v1.6: seventh target "ob" — XR's shared RPC executor
  * ob.F(ob, g64, jv3, long, int): String. requestString / requestStringAll
- * (and Mtop paths) all funnel through it; the jv3 request object carries
+ * all funnel through it; the jv3 request object carries
  * op (field a), the [{params}] wire body (field b) and an extra string
  * (field c); the return value is the raw response JSON. Only whitelisted
  * ops are recorded (CaptureStore.RPC_OP_WHITELIST), with per-op daily
  * caps, so the hook itself stays cheap: field a is read first and
  * non-whitelisted calls return before touching anything else.
+ * （v1.6–v1.9 的行为；v2.0 已去掉白名单与上限，见下。）
+ * （注：v1.6 注释原先写 "Mtop paths also funnel through it"，实证是错的——
+ * 点名册里 mtop 是 0 条，Mtop 不走 ob.F；v2.0 起 Mtop 由独立 hook 抓。）
+ *
+ * v2.0: the whitelist is gone (ob.F now captures every op; volume is
+ * controlled by the directory capacity setting instead), and a new Mtop
+ * hook was added — XR's handleTask reporting (notifyAlipayTaskFinish,
+ * taobaolife.get) goes through Mtop, never through ob.F (the census
+ * shows 0 mtop ops). The Mtop entry is MtopService.syncRequestFastJson
+ * (same method the Sesame-m-mod MtopCaller uses), filtered to XR's four
+ * Mtop API families; see tryHookMtop. H5 URL marker filtering is gone
+ * too (all URLs recorded, 60 s per-URL throttle kept).
  */
 public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
@@ -72,6 +84,14 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
      * xlightPlugin = 8（v1.7 误写成 7；case 7 是 programInvoke，见
      * xlight-hook-diagnosis.md，v1.8 修正）。 */
     private static final String CLS_II3 = "ii3";
+    /** 支付宝 Mtop 服务（v2.0，见 tryHookMtop）：XR 的 handleTask 上报走
+     * Mtop，完全不经过 ob.F。入口是 MtopService.syncRequestFastJson，
+     * 与 mod 的 MtopCaller 同一个方法。 */
+    private static final String CLS_MTOP_SERVICE =
+            "com.alipay.android.phone.mobilesdk.mtop.MtopService";
+    private static final String CLS_FASTJSON_OBJECT = "com.alibaba.fastjson.JSONObject";
+    private static final String CLS_LAA =
+            "com.alipay.mobile.framework.LauncherApplicationAgent";
 
     private static final String[] TARGETS = {
             CLS_P01, CLS_QJ3, CLS_RJ3, CLS_QJS, CLS_H25, CLS_F14, CLS_OB, CLS_II3
@@ -90,6 +110,8 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
     /** Proves the choke-point hooks actually execute (first 3 fires logged). */
     private static final java.util.concurrent.atomic.AtomicInteger loadClassFires =
             new java.util.concurrent.atomic.AtomicInteger(0);
+    /** Mtop hook 是否已装上（v2.0）；装不上时由 scheduleRetry 定期重试。 */
+    private static volatile boolean mtopHooked = false;
 
     /** Re-entry guard: our own loader-discovery calls must not re-trigger us. */
     private static final ThreadLocal<Boolean> inDiscovery = new ThreadLocal<Boolean>();
@@ -109,6 +131,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         hostAttached = true;
         installChokePointHooks();
         hookAlreadyLoaded(lpparam.classLoader);
+        tryHookMtop(lpparam.classLoader);
         scheduleRetry(lpparam.classLoader);
     }
 
@@ -402,6 +425,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                     for (long d : delays) {
                         Thread.sleep(d);
                         hookAlreadyLoaded(cl);
+                        tryHookMtop(cl);
                     }
                     StringBuilder missing = new StringBuilder();
                     for (String name : TARGETS) {
@@ -416,6 +440,10 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                         log("still not loaded after retries: " + missing);
                     } else {
                         log("all target classes hooked");
+                    }
+                    if (!mtopHooked) {
+                        log("Mtop hook still not installed after retries "
+                                + "(MtopService not resolvable in this process)");
                     }
                 } catch (Throwable ignored) {
                 }
@@ -645,9 +673,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                                 // 点名册（v1.7）：白名单判断之外，先记 op 名——字段映射
                                 // 万一错了，这里能立刻看到 refinedOperation 到底走没走 ob.F。
                                 CaptureStore.noteRpcOp(op);
-                                if (!CaptureStore.isRpcOpWhitelisted(op)) {
-                                    return;
-                                }
+                                // v2.0：不再设白名单，全部 op 都抓（量级由容量上限控制）。
                                 String params = (String) fieldB.get(req);
                                 String meta = (String) fieldC.get(req);
                                 String resp = (String) param.getResult();
@@ -719,6 +745,106 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             java.lang.reflect.Field f = clazz.getDeclaredField(name);
             f.setAccessible(true);
             return f;
+        }
+    }
+
+    // ---- Mtop hook（v2.0） ----
+    //
+    // 为什么需要它：XR 的 handleTask 上报（mtop.tmall.farm.orchard.task.
+    // notifyAlipayTaskFinish、mtop.aplatform.taobaolife.get）走 Mtop，
+    // 完全不经过 ob.F——点名册里 mtop 是 0 条。JS 侧 Mtop.requestData 是
+    // 同步调用（返回值立刻取 .success，见 AlipayThirdJumpTask.js 反汇编），
+    // 所以 XR 的包装必然调某个 Mtop 同步入口。mod 的 MtopCaller 已证实
+    // MtopService.syncRequestFastJson(JSONObject) 在 Xposed 模块里可用，
+    // 且返回 Pair（first/second）；这里 hook 同一个方法。
+    //
+    // 精度：MtopService 是支付宝全站共用的入口，支付宝自身也大量调它。
+    // 只记 XR 的 4 个 Mtop API 家族（CaptureStore.MTOP_API_PREFIXES，
+    // 反汇编实证的 17 个 mtop.* 接口分属其中），其余一律放过——hook 体
+    // 先读 apiName 再判断，不碰参数与返回值。
+    // 只读不改：after-hook，只读入参 JSONObject 与返回值，绝不改任何东西。
+    // 时机：MtopService 在支付宝初始化后才可解析；解析不到时不报错，
+    // 由 scheduleRetry 定期重试（handleLoadPackage 与每次重试都会调这里）。
+    private static synchronized void tryHookMtop(final ClassLoader loader) {
+        if (mtopHooked || loader == null || !isHostProcess()) {
+            return;
+        }
+        try {
+            Class<?> laaClass = Class.forName(CLS_LAA, false, loader);
+            Object app = laaClass.getMethod("getInstance").invoke(null);
+            if (app == null) {
+                return;
+            }
+            Object ctx = app.getClass().getMethod("getMicroApplicationContext").invoke(app);
+            if (ctx == null) {
+                return;
+            }
+            Object svc = ctx.getClass().getMethod("findServiceByInterface", String.class)
+                    .invoke(ctx, CLS_MTOP_SERVICE);
+            if (svc == null) {
+                return;
+            }
+            final Class<?> jsonCls = Class.forName(CLS_FASTJSON_OBJECT, false, loader);
+            final java.lang.reflect.Method getString =
+                    jsonCls.getMethod("getString", String.class);
+            XposedHelpers.findAndHookMethod(svc.getClass(), "syncRequestFastJson", jsonCls,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                Object map = param.args[0];
+                                if (map == null) {
+                                    return;
+                                }
+                                String api = (String) getString.invoke(map, "apiName");
+                                if (api == null || !CaptureStore.isMtopApiWanted(api)) {
+                                    return;
+                                }
+                                String dataText = (String) getString.invoke(map, "dataText");
+                                String resp = mtopResultToString(param.getResult());
+                                CaptureStore.captureMtop("Mtop.syncRequestFastJson",
+                                        api, dataText, resp);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            mtopHooked = true;
+            log("hooked MtopService.syncRequestFastJson");
+        } catch (Throwable t) {
+            log("hook Mtop failed (will retry): " + t);
+        }
+    }
+
+    /** syncRequestFastJson 的返回值是 Pair（first/second）或字符串；取不到时转字符串。 */
+    private static String mtopResultToString(Object ret) {
+        if (ret == null) {
+            return "";
+        }
+        try {
+            Object second = getPairField(ret, "second");
+            if (second != null) {
+                return String.valueOf(second);
+            }
+            Object first = getPairField(ret, "first");
+            if (first != null) {
+                return String.valueOf(first);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            return String.valueOf(ret);
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static Object getPairField(Object obj, String name) throws Exception {
+        try {
+            return obj.getClass().getField(name).get(obj);
+        } catch (NoSuchFieldException e) {
+            java.lang.reflect.Field f = obj.getClass().getDeclaredField(name);
+            f.setAccessible(true);
+            return f.get(obj);
         }
     }
 
