@@ -31,7 +31,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * event, no file), "rpc" (requestString 返回值抓取，见 captureRpc),
  * "xlight" (BaseTaskRpcCall.xlightPlugin 调用记录，见 captureXlight),
  * "h5" (WebView 页面 URL 记录，见 captureH5),
- * "mtop" (Mtop 同步调用记录，见 captureMtop)。
+ * "mtop" (Mtop 同步调用记录，见 captureMtop),
+ * "http" (XR 厂商 HTTP 调用记录，见 captureHttp，v2.0.4)。
  * tags: 标签数组 [业务, 类型, 来源, (op/api 短名)]，见 tagsFor。
  *
  * RPC 抓取（v1.6，v2.0 放开）：hook XR 的共享 RPC 入口 ob.F，记录
@@ -578,6 +579,231 @@ public final class CaptureStore {
                 + "_" + rpcSeq.incrementAndGet() + ".js";
     }
 
+    // ---- 厂商 HTTP 调用记录（v2.0.4） ----
+    //
+    // 缺口：抓取工具原来只记 XR 脚本 + Alipay RPC + Mtop，不记发给第三方
+    // 厂商的 HTTP 请求。2026-12-02 的新账号抓取 index（1613 条）里
+    // gamesapi2/aslk2018 是 0 条，尽管 XR 森林 12:25 那轮确实调了厂商
+    // 登录 + 10 次上报——只有 XR 的代码（配方），没有它实际发出去的包。
+    //
+    // 实证的调用链（XR 3.7.6 dex 反汇编 + GameTask.js 反汇编）：
+    //   JS：Http.get/post/postForm/exchange(url, data, header)
+    //     → Lri3.call（id 6=postForm, 7=post, 8=get, 9=exchange）
+    //     → Lhj3 任务 → Lrj3.O（任务执行器）
+    //     → Lxs1.c(url, 方法, 请求体, 查询参数, 请求头, OkHttpClient, 续体)
+    //     → Leq1.D（OkHttp 执行，Lc13 = 混淆后的 OkHttpClient，
+    //       Ldm3 = RealCall，Ltq3 = Request）
+    //     → 响应包成 Les1(状态码, 响应体, 响应头, Set-Cookie)，只在 Lxs1.c
+    //       里构造。Lxs1.c 参数顺序（Lhj3.s 调用点 + Ls6.i 建 Request
+    //       的字段映射，双重实证）：arg0=URL，arg1=方法（GET/POST），
+    //       arg2=请求体，arg3=查询参数 Map，arg4=请求头 Map。
+    //
+    // 记录方式：请求与响应分两次 hook 到——Lxs1.c 的 before-hook 取请求，
+    // Les1.<init> 的 before-hook 取响应，用一条待定请求配对（XR 的 JS
+    // 引擎是单线程，厂商调用是顺序的，一次最多一条在途）。新请求到来时
+    // 上一条还没等到响应（失败/异常），先按 status=-1（无响应）记一条，
+    // 再存新请求；响应到来时没有待定请求（极少数），只记响应。两种情况
+    // 都不丢记录。全文存（与 RPC/Mtop 一致，不做脱敏、不截断）；量级只
+    // 由容量上限控制。写盘走后台队列（v2.0.2 的写盘器），调用线程只做
+    // 内存里的事。
+
+    /** 待定厂商请求（Lxs1.c 已到、Les1 还没到）；同一时间最多一条。 */
+    private static String pendingHttpUrl;
+    private static String pendingHttpMethod;
+    private static String pendingHttpBody;
+    private static String pendingHttpQuery;
+    private static String pendingHttpHeaders;
+
+    /** Lxs1.c before-hook 调用：记下请求（URL/方法/请求体/查询参数/请求头）。 */
+    public static void noteHttpRequest(String url, String method, String body,
+                                       java.util.Map<?, ?> query,
+                                       java.util.Map<?, ?> headers) {
+        if (url == null || url.isEmpty() || !isWithinWindow()) {
+            return;
+        }
+        Object[] flushed = null;
+        synchronized (CaptureStore.class) {
+            try {
+                if (pendingHttpUrl != null) {
+                    // 上一条请求没等到响应：先按“无响应”记一条，不丢记录
+                    flushed = buildHttpRecordLocked(pendingHttpUrl, pendingHttpMethod,
+                            pendingHttpBody, pendingHttpQuery, pendingHttpHeaders,
+                            -1, "", "", "");
+                }
+                pendingHttpUrl = url;
+                pendingHttpMethod = method == null ? "" : method;
+                pendingHttpBody = body == null ? "" : body;
+                pendingHttpQuery = mapToJson(query);
+                pendingHttpHeaders = mapToJson(headers);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (flushed != null) {
+            enqueueWrite((File) flushed[0], (byte[]) flushed[1], (byte[]) flushed[2]);
+        }
+    }
+
+    /** Les1.<init> before-hook 调用：取响应（状态码/响应体/响应头/Set-Cookie），
+     * 与待定请求配对后记一条完整记录。 */
+    public static void captureHttpResponse(int status, String respBody,
+                                           java.util.Map<?, ?> respHeaders,
+                                           java.util.List<?> setCookie) {
+        if (!isWithinWindow()) {
+            return;
+        }
+        Object[] record = null;
+        synchronized (CaptureStore.class) {
+            try {
+                String url = pendingHttpUrl;
+                String method = pendingHttpMethod;
+                String body = pendingHttpBody;
+                String query = pendingHttpQuery;
+                String headers = pendingHttpHeaders;
+                pendingHttpUrl = null;
+                pendingHttpMethod = null;
+                pendingHttpBody = null;
+                pendingHttpQuery = null;
+                pendingHttpHeaders = null;
+                record = buildHttpRecordLocked(
+                        url == null ? "" : url,
+                        method == null ? "" : method,
+                        body == null ? "" : body,
+                        query == null ? "{}" : query,
+                        headers == null ? "{}" : headers,
+                        status, respBody == null ? "" : respBody,
+                        mapToJson(respHeaders), listToJson(setCookie));
+            } catch (Throwable ignored) {
+            }
+        }
+        if (record != null) {
+            enqueueWrite((File) record[0], (byte[]) record[1], (byte[]) record[2]);
+        }
+    }
+
+    /** 调用方已持有 CaptureStore.class 锁；只拼记录/算 md5/拼 index 行，
+     * 返回 {文件, 内容字节, index 行字节}（容量满时返回 null），写盘由
+     * 调用方在锁外丢进后台队列。status=-1 表示请求发出后没等到响应
+     * （失败/异常/进程被杀前被下一条请求顶掉）。 */
+    private static Object[] buildHttpRecordLocked(String url, String method, String body,
+                                                  String queryJson, String headersJson,
+                                                  int status, String respBody,
+                                                  String respHeadersJson,
+                                                  String setCookieJson) {
+        try {
+            StringBuilder sb = new StringBuilder();
+            sb.append("{\"url\":\"").append(jsonEsc(url)).append("\"");
+            sb.append(",\"method\":\"").append(jsonEsc(method)).append("\"");
+            sb.append(",\"requestBody\":\"").append(jsonEsc(body)).append("\"");
+            sb.append(",\"query\":").append(queryJson);
+            sb.append(",\"requestHeaders\":").append(headersJson);
+            sb.append(",\"status\":").append(status);
+            sb.append(",\"responseBody\":\"").append(jsonEsc(respBody)).append("\"");
+            sb.append(",\"responseHeaders\":").append(respHeadersJson);
+            sb.append(",\"setCookie\":").append(setCookieJson);
+            sb.append("}");
+            byte[] data = sb.toString().getBytes(StandardCharsets.UTF_8);
+            if (!hasCapacity(data.length + 512)) {
+                onCapacityHit();
+                return null;
+            }
+            String md5 = md5Hex(data);
+            String fileName = httpFileName(url);
+            String name = (method == null || method.isEmpty() ? "?" : method)
+                    + " " + url;
+            byte[] indexBytes = buildIndexLineBytes("xs1.c", name, data.length,
+                    md5, "http", fileName);
+            File file = new File(DIR, fileName);
+            dirBytes += data.length + indexBytes.length;
+            capacityWarned = false;
+            return new Object[]{file, data, indexBytes};
+        } catch (Throwable t) {
+            HookEntry.log("captureHttp failed: " + t);
+            return null;
+        }
+    }
+
+    private static String httpFileName(String url) {
+        String host = url;
+        int scheme = host.indexOf("://");
+        if (scheme >= 0) {
+            host = host.substring(scheme + 3);
+        }
+        int slash = host.indexOf('/');
+        if (slash >= 0) {
+            host = host.substring(0, slash);
+        }
+        host = host.replaceAll("[^A-Za-z0-9._-]+", "_");
+        if (host.length() > 40) {
+            host = host.substring(0, 40);
+        }
+        if (host.isEmpty()) {
+            host = "http";
+        }
+        return "http_" + host + "_" + RPC_TS.format(new Date())
+                + "_" + rpcSeq.incrementAndGet() + ".js";
+    }
+
+    /** Map → 紧凑 JSON 对象串（键/字符串值做 JSON 转义；嵌套 Map/List 递归）。 */
+    private static String mapToJson(java.util.Map<?, ?> map) {
+        if (map == null) {
+            return "{}";
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append('{');
+        boolean first = true;
+        try {
+            for (java.util.Map.Entry<?, ?> e : map.entrySet()) {
+                if (!first) {
+                    sb.append(',');
+                }
+                first = false;
+                sb.append('"').append(jsonEsc(String.valueOf(e.getKey()))).append("\":");
+                sb.append(valueToJson(e.getValue()));
+            }
+        } catch (Throwable ignored) {
+        }
+        sb.append('}');
+        return sb.toString();
+    }
+
+    /** List → 紧凑 JSON 数组串。 */
+    private static String listToJson(java.util.List<?> list) {
+        if (list == null) {
+            return "[]";
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append('[');
+        boolean first = true;
+        try {
+            for (Object v : list) {
+                if (!first) {
+                    sb.append(',');
+                }
+                first = false;
+                sb.append(valueToJson(v));
+            }
+        } catch (Throwable ignored) {
+        }
+        sb.append(']');
+        return sb.toString();
+    }
+
+    private static String valueToJson(Object v) {
+        if (v == null) {
+            return "\"\"";
+        }
+        if (v instanceof java.util.Map) {
+            return mapToJson((java.util.Map<?, ?>) v);
+        }
+        if (v instanceof java.util.List) {
+            return listToJson((java.util.List<?>) v);
+        }
+        if (v instanceof Number || v instanceof Boolean) {
+            return String.valueOf(v);
+        }
+        return "\"" + jsonEsc(String.valueOf(v)) + "\"";
+    }
+
     // ---- xlightPlugin 调用记录（v1.7，v2.0 放开） ----
 
     /**
@@ -954,7 +1180,10 @@ public final class CaptureStore {
             return "芝麻";
         }
         if (t.contains("gametask") || t.contains("gamecenter")
-                || t.contains("minigame")) {
+                || t.contains("minigame") || t.contains("gamesapi2")
+                || t.contains("aslk2018") || t.contains("soulgame")
+                || t.contains("rayiantway") || t.contains("lumosfun")
+                || t.contains("youyantech")) {
             return "游戏中心";
         }
         if (t.contains("goldenbean") || t.contains("金豆")) {

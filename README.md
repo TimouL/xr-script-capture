@@ -20,6 +20,8 @@ XR 的类运行在 `LspModuleClassLoader` 下，模块自身看不到它们，�
 | `ob.F(ob, g64, jv3, long, int)`（v1.6，v2.0 全量） | requestString 家族的返回值：op + 入参 + 原始响应 JSON（v2.0 起全部 op 都抓，见下） |
 | `ii3.call(Object[])`（v1.7，v1.8 修正 id 为 8） | `BaseTaskRpcCall.xlightPlugin` 的入参（场景码/任务类型）与 boolean 返回值（只记 id=8 的调用） |
 | `MtopService.syncRequestFastJson(JSONObject)`（v2.0） | XR 的 Mtop 调用：api 名 + 入参 + 原始响应（只记 XR 的 4 个 Mtop API 家族，见下） |
+| `xs1.c(String, String, String, Map, Map, c13, dm0)`（v2.0.4） | XR 的厂商 HTTP 请求：URL + 方法 + 请求体 + 查询参数 + 请求头（OkHttp，见下） |
+| `es1.<init>(int, String, Map, List)`（v2.0.4） | XR 的厂商 HTTP 响应：状态码 + 响应体 + 响应头 + Set-Cookie（只在 xs1.c 里构造） |
 | WebView `loadUrl` / `setWebViewClient` → `shouldInterceptRequest`（v1.7，v2.0 全量） | 页面加载的 URL + HTTP 方法（只记 URL，不读内容；v2.0 起全量记录，见下） |
 
 所有钩子体都包在 try/catch 里，出错也不会让支付宝崩溃；日志走 `XposedBridge.log`，标签 `[XRScriptCapture]`。
@@ -83,6 +85,12 @@ App 主界面（列表上方）有一排「定时抓取」开关 + 开始/结束
 - **去掉截断**：RPC 响应 200KB、入参 20KB、附加串 1KB、单条 256KB、每天 20MB、单 op 每天 200 条、xlight 每天 500 条、H5 每天 2000 条、H5 名称 300 字符、xlight 名称 200 字符的截断/上限全部去掉；查看器 512KB 显示截断也去掉，内容全文显示。
 - **界面看到所有内容**：rpc 点开直接看完整 JSON（op + 入参 + 响应）；xlight/h5/trigger 点开看详情，不再是「没有文件」的提示；所有 kind 都能进列表、能被标签筛出来。点名册与设置文件不再进列表（它们不是抓取内容）。
 - **H5 全量**：URL 标记过滤去掉，全量记录；同一 URL 60 秒节流保留。
+
+### v2.0.4（2026-12-02）：厂商 HTTP 也抓进来
+
+- **缺口**：原来只记 XR 脚本 + Alipay RPC + Mtop，不记发给第三方厂商的 HTTP 请求。2026-12-02 新账号抓取 index（1613 条）里 gamesapi2/aslk2018 是 0 条，尽管 XR 森林 12:25 那轮确实调了厂商登录 + 10 次上报——只有 XR 的代码（配方），没有它实际发出去的包。
+- **哪一层（XR 3.7.6 dex + GameTask.js 反汇编，双重实证）**：JS 的 `Http.get/post/postForm/exchange` → `Lri3.call`（id 6=postForm、7=post、8=get、9=exchange）→ `Lhj3` 任务 → `Lrj3.O` → `Lxs1.c`（XR 的 HTTP funnel，OkHttp）。`Lc13` 是混淆后的 OkHttpClient（Builder 字段与 OkHttpClient 一一对应），`Ldm3` 是 RealCall（含 Sec-WebSocket-* 字串），`Ltq3` 是 Request。OkHttp 不以 okhttp3 包名出现在 dex 里（类名全被 R8 混淆成单字母），但结构与字串是 OkHttp 无疑。不是 HttpURLConnection（dex 里 0 命中），不是 Ktor（0 命中），也不是 JS 引擎内建网络栈（Http 全局由 XR 的 Java 代码经 QuickJS wrapper 注入）。
+- **挂哪两个点（只读不改）**：① `xs1.c` 的 before-hook 取请求，参数顺序（`Lhj3.s` 调用点 + `Ls6.i` 建 Request 的字段映射，双重实证）：arg0=URL、arg1=方法（GET/POST）、arg2=请求体、arg3=查询参数 Map、arg4=请求头 Map。② `es1.<init>` 的 before-hook 取响应（状态码、响应体、响应头 Map、Set-Cookie List）；`es1` 只在 `xs1.c` 里构造。`xs1.c` 是 suspend 函数，after-hook 里经常只能拿到 COROUTINE_SUSPENDED 拿不到响应，所以响应必须在 `es1` 构造点取。请求与响应用一条待定请求配对（XR 的 JS 引擎单线程，厂商调用是顺序的）；新请求到来时上一条还没等到响应，先按 status=-1（无响应）记一条，不丢记录。记录全文存（与 RPC/Mtop 一致，不做脱敏、不截断），index 里 kind 为 `http`、name 为 `<方法> <URL>`，文件 `http_<host>_<时间>_<序号>.js`。**抓取全量不动**，不加白名单、不采样、不关 hook；hook 安装与 ob/ii3 同一路（类加载卡点 + 重试），不调 `LauncherApplicationAgent.getInstance()`，不会触发 v2.0.3 那种死锁。
 
 ### v2.0.3（2026-12-02）：Mtop hook 改后台装，修死锁白屏
 

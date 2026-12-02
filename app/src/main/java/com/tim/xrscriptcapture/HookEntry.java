@@ -66,6 +66,16 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  * (same method the Sesame-m-mod MtopCaller uses), filtered to XR's four
  * Mtop API families; see tryHookMtop. H5 URL marker filtering is gone
  * too (all URLs recorded, 60 s per-URL throttle kept).
+ *
+ * v2.0.4: a vendor HTTP hook was added — XR's JS Http.get/post/postForm/
+ * exchange calls go through xs1.c (OkHttp, obfuscated) and the response
+ * is wrapped in es1 (constructed only in xs1.c); see hookXs1/hookEs1.
+ * The capture tool previously recorded scripts + RPC + Mtop but NOT the
+ * raw HTTP requests to third-party vendors (gamesapi2/aslk2018 was 0
+ * entries in the 1613-entry fresh-account index even though XR's forest
+ * run did a vendor login + 10 submits). The hook captures every vendor
+ * request/response it sees (no whitelist, no sampling); see
+ * CaptureStore.noteHttpRequest/captureHttpResponse.
  */
 public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
@@ -89,12 +99,27 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
      * 与 mod 的 MtopCaller 同一个方法。 */
     private static final String CLS_MTOP_SERVICE =
             "com.alipay.android.phone.mobilesdk.mtop.MtopService";
+    /** XR 厂商 HTTP 执行入口 xs1.c（v2.0.4，见 hookXs1）：JS 的
+     * Http.get/post/postForm/exchange 最终都调它（OkHttp，Lc13 是混淆后
+     * 的 OkHttpClient，Ldm3 是 RealCall）。参数顺序（反汇编实证）：
+     * arg0=URL，arg1=方法（GET/POST），arg2=请求体，arg3=查询参数 Map，
+     * arg4=请求头 Map，arg5=OkHttpClient，arg6=续体。 */
+    private static final String CLS_XS1 = "xs1";
+    /** XR 厂商 HTTP 响应包装 es1（v2.0.4，见 hookEs1）：只在 xs1.c 里
+     * 构造，构造参数就是响应本身：(状态码, 响应体, 响应头 Map, Set-Cookie
+     * List)。 */
+    private static final String CLS_ES1 = "es1";
+    /** xs1.c 参数里 OkHttpClient 与续体的混淆类名（与 hookOb 解析 g64/jv3
+     * 同一做法，从 XR 自己的 classloader 里按名解析）。 */
+    private static final String CLS_C13 = "c13";
+    private static final String CLS_DM0 = "dm0";
     private static final String CLS_FASTJSON_OBJECT = "com.alibaba.fastjson.JSONObject";
     private static final String CLS_LAA =
             "com.alipay.mobile.framework.LauncherApplicationAgent";
 
     private static final String[] TARGETS = {
-            CLS_P01, CLS_QJ3, CLS_RJ3, CLS_QJS, CLS_H25, CLS_F14, CLS_OB, CLS_II3
+            CLS_P01, CLS_QJ3, CLS_RJ3, CLS_QJS, CLS_H25, CLS_F14, CLS_OB, CLS_II3,
+            CLS_XS1, CLS_ES1
     };
 
     private static final Set<String> hooked = new HashSet<>();
@@ -476,6 +501,10 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                 hookOb(clazz);
             } else if (CLS_II3.equals(name)) {
                 hookIi3(clazz);
+            } else if (CLS_XS1.equals(name)) {
+                hookXs1(clazz);
+            } else if (CLS_ES1.equals(name)) {
+                hookEs1(clazz);
             } else if (isWebViewClass(name)) {
                 hookWebViewClass(clazz);
             } else if (NEBULA_WEBVIEW_CLIENT_CLASS.equals(name)) {
@@ -736,6 +765,108 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         } catch (Throwable t) {
             log("hook ii3.call failed: " + t);
             hooked.remove(CLS_II3);
+        }
+    }
+
+    // ---- 厂商 HTTP hook（v2.0.4） ----
+    //
+    // 为什么需要它：抓取工具原来只记 XR 脚本 + Alipay RPC + Mtop，不记
+    // 发给第三方厂商的 HTTP 请求。2026-12-02 新账号抓取 index（1613 条）
+    // 里 gamesapi2/aslk2018 是 0 条，尽管 XR 森林 12:25 那轮确实调了
+    // 厂商登录 + 10 次上报——只有 XR 的代码（配方），没有它实际发出去的包。
+    //
+    // 哪一层（XR 3.7.6 dex + GameTask.js 反汇编，双重实证）：
+    //   JS 的 Http.get/post/postForm/exchange → Lri3.call（id 6/7/8/9）
+    //   → Lhj3 任务 → Lrj3.O → Lxs1.c（XR 的 HTTP  funnel，OkHttp）。
+    //   Lc13 = 混淆后的 OkHttpClient（Builder 字段：ProxySelector、
+    //   SocketFactory、SSLSocketFactory、X509TrustManager、超时、
+    //   拦截器列表，与 OkHttpClient 一一对应）；Ldm3 = RealCall
+    //   （含 Sec-WebSocket-* 字串）；Ltq3 = Request。OkHttp 不在 dex 里
+    //   以 okhttp3 包名出现（类名全被 R8 混淆成单字母），但结构与字串
+    //   是 OkHttp 无疑。不是 HttpURLConnection（dex 里 0 命中），不是
+    //   Ktor（0 命中），也不是 JS 引擎内建网络栈（Http 全局由 XR 的
+    //   Java 代码经 QuickJS wrapper 注入，方法体是 Lri3 → Lhj3 → Lxs1.c）。
+    //
+    // 挂哪两个点（只读不改）：
+    //   ① xs1.c(String, String, String, Map, Map, c13, dm0) 的 before-hook：
+    //      参数顺序（Lhj3.s 调用点 + Ls6.i 建 Request 的字段映射，双重
+    //      实证）：arg0=URL，arg1=方法（GET/POST），arg2=请求体，arg3=查询
+    //      参数 Map，arg4=请求头 Map。只读参数，不改返回值。
+    //   ② es1.<init>(int, String, Map, List) 的 before-hook：es1 只在
+    //      xs1.c 里构造，构造参数就是响应本身（状态码、响应体、响应头
+    //      Map、Set-Cookie List）。xs1.c 是 suspend 函数，after-hook 里
+    //      经常只能拿到 COROUTINE_SUSPENDED 拿不到响应，所以响应必须在
+    //      es1 构造点取。请求与响应用 CaptureStore 的待定槽配对（XR 的
+    //      JS 引擎单线程，厂商调用是顺序的）。
+    //
+    // 安装时机：与 ob/ii3 同一路——类加载卡点（loadClass/findClass/
+    // loadClassBinaryName/forName/defineClass）+ hookAlreadyLoaded +
+    // scheduleRetry 后台重试。安装本身只是 findAndHookMethod（改方法入
+    // 口，不调业务代码、不取 LauncherApplicationAgent.getInstance()），
+    // 不会触发 v2.0.3 那种 CountDownLatch 死锁；Mtop 的后台线程安装
+    // 方式不变（tryHookMtop 仍只在 scheduleRetry 里调）。
+    private static void hookXs1(final Class<?> clazz) {
+        ClassLoader loader = clazz.getClassLoader();
+        final Class<?> c13Class;
+        final Class<?> dm0Class;
+        try {
+            c13Class = Class.forName(CLS_C13, false, loader);
+            dm0Class = Class.forName(CLS_DM0, false, loader);
+        } catch (Throwable t) {
+            log("hook xs1.c failed: cannot resolve c13/dm0: " + t);
+            hooked.remove(CLS_XS1); // 允许重试循环稍后再试
+            return;
+        }
+        try {
+            XposedHelpers.findAndHookMethod(clazz, "c", String.class, String.class,
+                    String.class, java.util.Map.class, java.util.Map.class,
+                    c13Class, dm0Class, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                String url = (String) param.args[0];
+                                String method = (String) param.args[1];
+                                String body = (String) param.args[2];
+                                java.util.Map<?, ?> query =
+                                        (java.util.Map<?, ?>) param.args[3];
+                                java.util.Map<?, ?> headers =
+                                        (java.util.Map<?, ?>) param.args[4];
+                                CaptureStore.noteHttpRequest(url, method, body,
+                                        query, headers);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            log("hooked xs1.c (vendor HTTP request capture)");
+        } catch (Throwable t) {
+            log("hook xs1.c failed: " + t);
+            hooked.remove(CLS_XS1);
+        }
+    }
+
+    private static void hookEs1(final Class<?> clazz) {
+        try {
+            XposedHelpers.findAndHookConstructor(clazz, int.class, String.class,
+                    java.util.Map.class, java.util.List.class, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                int status = (Integer) param.args[0];
+                                String body = (String) param.args[1];
+                                java.util.Map<?, ?> headers =
+                                        (java.util.Map<?, ?>) param.args[2];
+                                java.util.List<?> setCookie =
+                                        (java.util.List<?>) param.args[3];
+                                CaptureStore.captureHttpResponse(status, body,
+                                        headers, setCookie);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            log("hooked es1.<init> (vendor HTTP response capture)");
+        } catch (Throwable t) {
+            log("hook es1.<init> failed: " + t);
+            hooked.remove(CLS_ES1);
         }
     }
 

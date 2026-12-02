@@ -492,6 +492,7 @@ public class MainActivity extends Activity {
         int decodedCount = 0;
         int rpcCount = 0;
         int mtopCount = 0;
+        int httpCount = 0;
         int triggerCount = 0;
         int h5Count = 0;
         int xlightCount = 0;
@@ -510,6 +511,8 @@ public class MainActivity extends Activity {
                 rpcCount++;
             } else if ("mtop".equals(e.kind)) {
                 mtopCount++;
+            } else if ("http".equals(e.kind)) {
+                httpCount++;
             } else if ("trigger".equals(e.kind)) {
                 triggerCount++;
             } else if ("h5".equals(e.kind)) {
@@ -527,7 +530,7 @@ public class MainActivity extends Activity {
         StringBuilder sb = new StringBuilder();
         sb.append("脚本 ").append(scriptCount).append(" · 字节码 ").append(binCount)
                 .append(" · 解码串 ").append(decodedCount).append(" · RPC ").append(rpcCount)
-                .append(" · Mtop ").append(mtopCount);
+                .append(" · Mtop ").append(mtopCount).append(" · HTTP ").append(httpCount);
         sb.append("\n触发 ").append(triggerCount).append(" · H5 ").append(h5Count)
                 .append(" · xlight ").append(xlightCount).append(" · 反汇编 ").append(disCount)
                 .append(" · 总计 ").append(entries.size()).append(" 条");
