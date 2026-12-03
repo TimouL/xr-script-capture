@@ -2,26 +2,19 @@ package com.tim.xrscriptcapture;
 
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.app.TimePickerDialog;
+import android.app.Dialog;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.Settings;
-import android.view.KeyEvent;
 import android.view.View;
-import android.view.inputmethod.EditorInfo;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
-import android.widget.CheckBox;
-import android.widget.CompoundButton;
-import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ListView;
-import android.widget.Switch;
 import android.widget.TextView;
-import android.widget.TimePicker;
 import android.widget.Toast;
 
 import org.json.JSONArray;
@@ -63,10 +56,14 @@ import java.util.Set;
  * section (7 checkboxes + presets + per-category counts, hooks.json)
  * selects which hook categories install (restart Alipay to apply, with a
  * one-tap restart button); diagnostics are collapsed to a one-line
- * normal/abnormal summary, tap to expand. */
+ * normal/abnormal summary, tap to expand.
+ * v2.0.7 全面重构：主界面只留顶栏（标题 + 重启支付宝 + 设置）、状态卡
+ * （总计/占用/最近/状态四格，点一下展开完整诊断）、筛选栏（一行摘要，
+ * 点开底部面板）、列表、底栏（刷新/清空/翻页）。筛选（四组维度）和设置
+ * （Hook 勾选/预设/定时/容量）分别收到底部面板和单独的设置页里，主界面
+ * 不再堆所有东西。 */
 public class MainActivity extends Activity {
 
-    private TextView statusView;
     private TextView hintView;
     private TextView diagView;
     private ListView listView;
@@ -75,28 +72,27 @@ public class MainActivity extends Activity {
     private final List<Entry> shown = new ArrayList<>();
     private ArrayAdapter<String> adapter;
 
-    /** 多行分组筛选（v2.0.6）：按维度分行的 chips 容器，行内 OR、行间 AND。 */
-    private LinearLayout chipGroups;
+    /** 状态卡（v2.0.7）：总计/占用/最近/状态四格；点一下展开完整诊断。 */
+    private TextView statTotal;
+    private TextView statUsed;
+    private TextView statLast;
+    private TextView statState;
+    private TextView diagHint;
+    /** 诊断折叠：默认收起，点状态卡展开/收起完整诊断。 */
+    private boolean diagExpanded;
+    /** 当前诊断文本对应的摘要（reload 里算出）。 */
+    private String diagSummary;
+
+    /** 筛选栏（v2.0.7）：一行摘要，点开底部面板；面板里的选择先暂存，
+     * 点“应用筛选”才生效。 */
+    private TextView filterSummary;
     /** 各维度已选中的标签（空 = 该维度不过滤）；行内 OR、行间 AND。 */
     private final Set<String> selBusiness = new HashSet<>();
     private final Set<String> selType = new HashSet<>();
     private final Set<String> selSource = new HashSet<>();
     private final Set<String> selApi = new HashSet<>();
-    /** 当前各标签的条数（reload 时算出，供 chips 与点击重建用）。 */
+    /** 当前各标签的条数（reload 时算出，供筛选面板与点击重建用）。 */
     private Map<String, Integer> currentTagCounts = new HashMap<>();
-    /** 当前各 Hook 类别的已抓条数（reload 时算出，供勾选框标签用），顺序同 HOOK_KEYS。 */
-    private final int[] hookCounts = new int[CaptureStore.HOOK_KEYS.length];
-
-    /** Hook 开关（v2.0.6）：7 类勾选框 + 预设按钮；改动写 hooks.json，重启支付宝生效。 */
-    private TextView hookTitle;
-    private CheckBox[] hookBoxes = new CheckBox[CaptureStore.HOOK_KEYS.length];
-    private boolean[] hookEnabled = new boolean[CaptureStore.HOOK_KEYS.length];
-    /** refreshHookUi 里 setChecked 会触发监听，用它防递归保存。 */
-    private boolean hookUiUpdating;
-
-    /** 诊断折叠（v2.0.6）：默认只显示一行摘要，点一下展开完整诊断。 */
-    private TextView diagTitle;
-    private boolean diagExpanded;
 
     /** 分页（v2.0.6）：每页 100 条；上一页/下一页 + “第 X / Y 页”。 */
     private static final int PAGE_SIZE = 100;
@@ -104,22 +100,6 @@ public class MainActivity extends Activity {
     private TextView pageInfo;
     private Button prevPageBtn;
     private Button nextPageBtn;
-
-    /** 定时抓取设置（v1.7）：开关 + 开始/结束时间，写 capture_settings.json，hook 侧读。 */
-    private Switch schedSwitch;
-    private Button schedStartBtn;
-    private Button schedEndBtn;
-    private boolean schedEnabled;
-    private int schedStartMin;
-    private int schedEndMin;
-    /** 容量设置（v2.0）：上限 MB（默认 500）+ 不限制复选。 */
-    private EditText capacityInput;
-    private Switch unlimitedSwitch;
-    private TextView capacityHint;
-    private int capacityMb;
-    private boolean unlimited;
-    /** refreshSchedUi 里 setChecked 会触发监听，用它防递归保存。 */
-    private boolean schedUiUpdating;
 
     static final class Entry {
         String hook;
@@ -155,7 +135,6 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
-        statusView = findViewById(R.id.status);
         hintView = findViewById(R.id.hint);
         diagView = findViewById(R.id.diag);
         diagView.setMovementMethod(new android.text.method.ScrollingMovementMethod());
@@ -163,146 +142,43 @@ public class MainActivity extends Activity {
         Button refreshBtn = findViewById(R.id.btn_refresh);
         Button clearBtn = findViewById(R.id.btn_clear);
         Button permBtn = findViewById(R.id.btn_perm);
-        chipGroups = findViewById(R.id.chip_groups);
 
-        // 定时抓取（v1.7）：开关默认关（全天抓取）；开时只在窗口内记录。
-        schedSwitch = findViewById(R.id.sched_switch);
-        schedStartBtn = findViewById(R.id.sched_start);
-        schedEndBtn = findViewById(R.id.sched_end);
-        loadSchedSettings();
-        schedSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-            @Override
-            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                if (schedUiUpdating) {
-                    return;
-                }
-                schedEnabled = isChecked;
-                saveSchedSettings();
-                refreshSchedUi();
-            }
-        });
-        schedStartBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                showSchedTimePicker(true);
-            }
-        });
-        schedEndBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                showSchedTimePicker(false);
-            }
-        });
-        // 容量设置（v2.0）：上限 MB 输入框 + 不限制开关；不限制开时输入框置灰（值保留）。
-        capacityInput = findViewById(R.id.capacity_input);
-        unlimitedSwitch = findViewById(R.id.unlimited_switch);
-        capacityHint = findViewById(R.id.capacity_hint);
-        unlimitedSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-            @Override
-            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                if (schedUiUpdating) {
-                    return;
-                }
-                unlimited = isChecked;
-                writeSchedSettings();
-                refreshSchedUi();
-                Toast.makeText(MainActivity.this, unlimited
-                        ? "已保存：抓取容量不限制"
-                        : "已保存：抓取容量上限 " + capacityMb + "MB", Toast.LENGTH_SHORT).show();
-            }
-        });
-        capacityInput.setOnFocusChangeListener(new View.OnFocusChangeListener() {
-            @Override
-            public void onFocusChange(View v, boolean hasFocus) {
-                if (!hasFocus) {
-                    saveCapacityInput();
-                }
-            }
-        });
-        capacityInput.setOnEditorActionListener(new TextView.OnEditorActionListener() {
-            @Override
-            public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
-                if (actionId == EditorInfo.IME_ACTION_DONE
-                        || actionId == EditorInfo.IME_ACTION_GO) {
-                    saveCapacityInput();
-                    return true;
-                }
-                return false;
-            }
-        });
-        refreshSchedUi();
-
-        // Hook 开关（v2.0.6）：7 类勾选框 + 预设；改动写 hooks.json，重启支付宝生效。
-        hookTitle = findViewById(R.id.hook_title);
-        LinearLayout hookChecks = findViewById(R.id.hook_checks);
-        hookEnabled = CaptureStore.readHookSettings();
-        for (int i = 0; i < CaptureStore.HOOK_KEYS.length; i++) {
-            final int idx = i;
-            CheckBox cb = new CheckBox(this);
-            cb.setText(CaptureStore.HOOK_LABELS[i]);
-            cb.setTextSize(13);
-            cb.setChecked(hookEnabled[i]);
-            cb.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-                @Override
-                public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                    if (hookUiUpdating) {
-                        return;
-                    }
-                    hookEnabled[idx] = isChecked;
-                    saveHookSettings();
-                    refreshHookUi();
-                }
-            });
-            hookBoxes[i] = cb;
-            hookChecks.addView(cb);
-        }
-        findViewById(R.id.preset_all).setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                applyHookPreset(new boolean[]{true, true, true, true, true, true, true}, "全量");
-            }
-        });
-        findViewById(R.id.preset_script).setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                applyHookPreset(new boolean[]{false, false, true, false, false, false, false},
-                        "只抓脚本");
-            }
-        });
-        findViewById(R.id.preset_net).setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                applyHookPreset(new boolean[]{true, true, false, true, false, false, false},
-                        "只抓网络");
-            }
-        });
-        findViewById(R.id.preset_ad).setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                applyHookPreset(new boolean[]{false, false, false, false, true, false, false},
-                        "只抓广告");
-            }
-        });
-        refreshHookUi();
-
-        // 重启支付宝（v2.0.6）：Hook 勾选改完后点一下立即生效，不用手动去停。
-        Button restartBtn = findViewById(R.id.btn_restart_alipay);
-        restartBtn.setOnClickListener(new View.OnClickListener() {
+        // 顶栏（v2.0.7）：重启支付宝 + 设置页入口。
+        findViewById(R.id.btn_restart_alipay).setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 restartAlipay();
             }
         });
+        findViewById(R.id.btn_settings).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, SettingsActivity.class));
+            }
+        });
 
-        // 诊断折叠（v2.0.6）：默认只显示一行摘要，点标题展开/收起完整诊断。
-        diagTitle = findViewById(R.id.diag_title);
+        // 状态卡（v2.0.7）：点一下展开/收起完整诊断。
+        statTotal = findViewById(R.id.stat_total);
+        statUsed = findViewById(R.id.stat_used);
+        statLast = findViewById(R.id.stat_last);
+        statState = findViewById(R.id.stat_state);
+        diagHint = findViewById(R.id.diag_hint);
         diagView.setVisibility(View.GONE);
-        diagTitle.setOnClickListener(new View.OnClickListener() {
+        findViewById(R.id.status_card).setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 diagExpanded = !diagExpanded;
                 diagView.setVisibility(diagExpanded ? View.VISIBLE : View.GONE);
-                updateDiagTitle();
+                updateDiagHint();
+            }
+        });
+
+        // 筛选栏（v2.0.7）：点开底部面板。
+        filterSummary = findViewById(R.id.filter_summary);
+        findViewById(R.id.filter_bar).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openFilterSheet();
             }
         });
 
@@ -554,7 +430,7 @@ public class MainActivity extends Activity {
                 return b.timeStr.compareTo(a.timeStr);
             }
         });
-        // 各标签的条数（chips 用）
+        // 各标签的条数（筛选面板用）
         currentTagCounts = new HashMap<>();
         for (Entry e : entries) {
             for (String tag : e.tags) {
@@ -562,9 +438,9 @@ public class MainActivity extends Activity {
                 currentTagCounts.put(tag, (n == null ? 0 : n.intValue()) + 1);
             }
         }
-        rebuildChips(currentTagCounts);
         currentPage = 0; // 刷新回第 1 页
         applyFilterAndRender();
+        updateFilterBar();
 
         // Diagnostics: what the module itself reported from inside Alipay.
         String diag = CaptureStore.readStatus(25);
@@ -580,7 +456,7 @@ public class MainActivity extends Activity {
             }
         }
         diagView.setText(diag);
-        // 诊断摘要（v2.0.6）：只看一行就知道正常与否，详情点标题展开。
+        // 诊断摘要（v2.0.6）：只看一行就知道正常与否，详情点状态卡展开。
         if (!dir.exists()) {
             diagSummary = "不正常（抓取目录不存在）";
         } else if (noStatus) {
@@ -590,10 +466,11 @@ public class MainActivity extends Activity {
         } else {
             diagSummary = "不正常（未见已装 hook）";
         }
-        updateDiagTitle();
+        updateStatusState();
+        updateDiagHint();
     }
 
-    /** 按已选标签过滤并渲染当前页，同时刷新顶部统计与分页栏。
+    /** 按已选标签过滤并渲染当前页，同时刷新状态卡与分页栏。
      * 分页（v2.0.6）：只渲染当前页的 100 条；页数按过滤后的条数算。 */
     private void applyFilterAndRender() {
         shown.clear();
@@ -664,76 +541,41 @@ public class MainActivity extends Activity {
         return false;
     }
 
-    /** 顶部统计（v2.0 修准）：按磁盘实际文件和有效 index 交叉校验；
-     * 「脚本」只算 p01.b/qj3/QuickJS.execute 来的 js/bin，
-     * h25.F/f14.H 的解码串单独算一类；「最近」是全部记录里最新的时间。 */
+    /** 状态卡（v2.0.7）：总计 / 占用 / 最近三格；状态格在 reload 末尾
+     * 由 updateStatusState 单独填（诊断摘要算在 applyFilterAndRender 之后）。 */
     private void updateStats() {
-        int scriptCount = 0;
-        int binCount = 0;
-        int decodedCount = 0;
-        int rpcCount = 0;
-        int mtopCount = 0;
-        int httpCount = 0;
-        int triggerCount = 0;
-        int h5Count = 0;
-        int xlightCount = 0;
-        int disCount = 0;
         String last = "—";
         for (Entry e : entries) {
-            if ("js".equals(e.kind)) {
-                if ("h25.F".equals(e.hook) || "f14.H".equals(e.hook)) {
-                    decodedCount++;
-                } else {
-                    scriptCount++;
-                }
-            } else if ("bin".equals(e.kind)) {
-                binCount++;
-            } else if ("rpc".equals(e.kind)) {
-                rpcCount++;
-            } else if ("mtop".equals(e.kind)) {
-                mtopCount++;
-            } else if ("http".equals(e.kind)) {
-                httpCount++;
-            } else if ("trigger".equals(e.kind)) {
-                triggerCount++;
-            } else if ("h5".equals(e.kind)) {
-                h5Count++;
-            } else if ("xlight".equals(e.kind)) {
-                xlightCount++;
-            } else if ("dis".equals(e.kind)) {
-                disCount++;
-            }
             if (last.equals("—")) {
                 last = displayTime(e);
             }
         }
         long used = dirTotalBytes(CaptureStore.DIR);
-        StringBuilder sb = new StringBuilder();
-        sb.append("脚本 ").append(scriptCount).append(" · 字节码 ").append(binCount)
-                .append(" · 解码串 ").append(decodedCount).append(" · RPC ").append(rpcCount)
-                .append(" · Mtop ").append(mtopCount).append(" · HTTP ").append(httpCount);
-        sb.append("\n触发 ").append(triggerCount).append(" · H5 ").append(h5Count)
-                .append(" · xlight ").append(xlightCount).append(" · 反汇编 ").append(disCount)
-                .append(" · 总计 ").append(entries.size()).append(" 条");
-        sb.append("\n占用 ").append(formatSize(used)).append(" · 最近：").append(last);
-        if (hasFilterSelection()) {
-            sb.append("\n当前筛选：").append(shown.size()).append(" 条");
+        statTotal.setText(entries.size() + " 条");
+        statUsed.setText(formatSize(used));
+        statLast.setText(last);
+    }
+
+    /** 状态格：正常为绿字，不正常为红字；摘要由 reload 末尾算出。 */
+    private void updateStatusState() {
+        if (statState == null) {
+            return;
         }
-        statusView.setText(sb.toString());
-        // Hook 类别条数（v2.0.6）：按 kind 归类，刷新勾选框标签。
-        for (int i = 0; i < hookCounts.length; i++) {
-            hookCounts[i] = 0;
+        String state = diagSummary == null ? "—" : diagSummary;
+        statState.setText(state);
+        if ("正常".equals(state)) {
+            statState.setTextColor(0xFF1A9E54);
+        } else {
+            statState.setTextColor(0xFFB00020);
         }
-        for (Entry e : entries) {
-            int idx = hookIndexForKind(e.kind);
-            if (idx >= 0) {
-                hookCounts[idx]++;
-            }
+    }
+
+    /** 状态卡下的提示行：展开/收起诊断。 */
+    private void updateDiagHint() {
+        if (diagHint == null) {
+            return;
         }
-        refreshHookUi();
-        String capText = unlimited ? "不限制" : capacityMb + "MB";
-        capacityHint.setText("已用 " + formatSize(used) + " / 上限 " + capText
-                + (unlimited ? "" : "（超了会停写，清空后恢复）"));
+        diagHint.setText(diagExpanded ? "点一下收起诊断" : "点一下展开诊断");
     }
 
     /** 目录实际占用（每次现扫，hook 进程新抓的文件也能算进来）。 */
@@ -759,11 +601,133 @@ public class MainActivity extends Activity {
     private static final String[] TYPE_ORDER = {
             "js", "bin", "dis", "rpc", "mtop", "trigger", "xlight", "h5"};
 
-    /** 分组筛选 chips（v2.0.6）：按维度分四行（业务 / 类型 / 来源 / 接口），
-     * 每行前面标维度名；只有当前已抓内容里有的标签才出现，带数量；
-     * 点 chip 切换选中（行内 OR、行间 AND，见 matchesFilter）；切筛选回第 1 页。 */
-    private void rebuildChips(Map<String, Integer> tagCounts) {
-        chipGroups.removeAllViews();
+    /** 筛选栏摘要：没选显示“未筛选”，否则按业务/类型/来源/接口顺序列出已选标签。 */
+    private void updateFilterBar() {
+        if (filterSummary == null) {
+            return;
+        }
+        if (!hasFilterSelection()) {
+            filterSummary.setText("未筛选");
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        appendSelected(sb, selBusiness);
+        appendSelected(sb, selType);
+        appendSelected(sb, selSource);
+        appendSelected(sb, selApi);
+        filterSummary.setText(sb.toString());
+    }
+
+    private void appendSelected(StringBuilder sb, Set<String> selected) {
+        for (String tag : selected) {
+            if (sb.length() > 0) {
+                sb.append(" · ");
+            }
+            sb.append(tag);
+        }
+    }
+
+    /** 是否有任何维度的筛选选中。 */
+    private boolean hasFilterSelection() {
+        return !selBusiness.isEmpty() || !selType.isEmpty()
+                || !selSource.isEmpty() || !selApi.isEmpty();
+    }
+
+    /** 筛选底部面板（v2.0.7）：四组维度（业务 / 类型 / 来源 / 接口），每组
+     * 一行横向可滚的 chips；行内 OR、行间 AND。面板里的选择先暂存，点
+     * “应用筛选”才生效并回第 1 页；直接关掉则丢弃暂存的选择。 */
+    private void openFilterSheet() {
+        final Set<String> tmpBusiness = new HashSet<>(selBusiness);
+        final Set<String> tmpType = new HashSet<>(selType);
+        final Set<String> tmpSource = new HashSet<>(selSource);
+        final Set<String> tmpApi = new HashSet<>(selApi);
+        final Dialog dialog = new Dialog(this);
+        dialog.setTitle("筛选");
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        final LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        float density = getResources().getDisplayMetrics().density;
+        int pad = (int) (12 * density + 0.5f);
+        body.setPadding(pad, pad, pad, pad);
+        scroll.addView(body);
+        dialog.setContentView(scroll);
+        buildFilterSheetContent(body, tmpBusiness, tmpType, tmpSource, tmpApi, dialog);
+        dialog.show();
+    }
+
+    /** 构建/重建筛选面板内容（chip 点一下就重建一次，只为刷新选中样式）。 */
+    private void buildFilterSheetContent(final LinearLayout body,
+                                         final Set<String> tmpBusiness,
+                                         final Set<String> tmpType,
+                                         final Set<String> tmpSource,
+                                         final Set<String> tmpApi,
+                                         final Dialog dialog) {
+        body.removeAllViews();
+        List<List<String>> groups = computeTagGroups();
+        final Runnable rebuild = new Runnable() {
+            @Override
+            public void run() {
+                buildFilterSheetContent(body, tmpBusiness, tmpType, tmpSource, tmpApi, dialog);
+            }
+        };
+        addChipRow(body, "业务", groups.get(0), currentTagCounts, tmpBusiness, rebuild);
+        addChipRow(body, "类型", groups.get(1), currentTagCounts, tmpType, rebuild);
+        addChipRow(body, "来源", groups.get(2), currentTagCounts, tmpSource, rebuild);
+        addChipRow(body, "接口", groups.get(3), currentTagCounts, tmpApi, rebuild);
+        float density = getResources().getDisplayMetrics().density;
+        int margin = (int) (4 * density + 0.5f);
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        Button clearBtn = new Button(this);
+        clearBtn.setText("清除");
+        LinearLayout.LayoutParams clearLp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        clearLp.setMargins(0, margin, margin, 0);
+        clearBtn.setLayoutParams(clearLp);
+        clearBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                tmpBusiness.clear();
+                tmpType.clear();
+                tmpSource.clear();
+                tmpApi.clear();
+                buildFilterSheetContent(body, tmpBusiness, tmpType, tmpSource, tmpApi, dialog);
+            }
+        });
+        btnRow.addView(clearBtn);
+        Button applyBtn = new Button(this);
+        applyBtn.setText("应用筛选");
+        LinearLayout.LayoutParams applyLp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 2f);
+        applyLp.setMargins(margin, margin, 0, 0);
+        applyBtn.setLayoutParams(applyLp);
+        applyBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                selBusiness.clear();
+                selBusiness.addAll(tmpBusiness);
+                selType.clear();
+                selType.addAll(tmpType);
+                selSource.clear();
+                selSource.addAll(tmpSource);
+                selApi.clear();
+                selApi.addAll(tmpApi);
+                currentPage = 0; // 切筛选回第 1 页
+                applyFilterAndRender();
+                updateFilterBar();
+                dialog.dismiss();
+            }
+        });
+        btnRow.addView(applyBtn);
+        body.addView(btnRow);
+    }
+
+    /** 按维度把当前已抓内容的标签分组：业务（固定顺序）、类型（固定顺序）、
+     * 来源（hook 名）、接口（其余 op/api 短名，按字母排）。 */
+    private List<List<String>> computeTagGroups() {
         Set<String> sources = new HashSet<>();
         for (Entry e : entries) {
             if (e.hook != null && !e.hook.isEmpty()) {
@@ -772,19 +736,19 @@ public class MainActivity extends Activity {
         }
         List<String> business = new ArrayList<>();
         for (String b : BUSINESS_ORDER) {
-            if (tagCounts.containsKey(b)) {
+            if (currentTagCounts.containsKey(b)) {
                 business.add(b);
             }
         }
         List<String> types = new ArrayList<>();
         for (String t : TYPE_ORDER) {
-            if (tagCounts.containsKey(t)) {
+            if (currentTagCounts.containsKey(t)) {
                 types.add(t);
             }
         }
         List<String> sourceTags = new ArrayList<>();
         List<String> apiTags = new ArrayList<>();
-        for (String tag : tagCounts.keySet()) {
+        for (String tag : currentTagCounts.keySet()) {
             if (business.contains(tag) || types.contains(tag)) {
                 continue;
             }
@@ -796,35 +760,35 @@ public class MainActivity extends Activity {
         }
         Collections.sort(sourceTags);
         Collections.sort(apiTags);
-        addChipRow("业务", business, tagCounts, selBusiness);
-        addChipRow("类型", types, tagCounts, selType);
-        addChipRow("来源", sourceTags, tagCounts, selSource);
-        addChipRow("接口", apiTags, tagCounts, selApi);
+        List<List<String>> groups = new ArrayList<>();
+        groups.add(business);
+        groups.add(types);
+        groups.add(sourceTags);
+        groups.add(apiTags);
+        return groups;
     }
 
-    /** 一行筛选 chips：维度名标签 + 横向可滚动的 chips；空维度不显示。 */
-    private void addChipRow(String label, List<String> tags,
-                            Map<String, Integer> tagCounts, final Set<String> selected) {
+    /** 一组筛选 chips：维度名标签 + 横向可滚动的 chips；空维度不显示。
+     * 点 chip 只切换暂存的选中集，然后由 onToggle 重建面板内容刷新样式。 */
+    private void addChipRow(LinearLayout parent, String label, List<String> tags,
+                            Map<String, Integer> tagCounts, final Set<String> selected,
+                            final Runnable onToggle) {
         if (tags.isEmpty()) {
             return;
         }
         float density = getResources().getDisplayMetrics().density;
         int pad = (int) (8 * density + 0.5f);
         int margin = (int) (4 * density + 0.5f);
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setLayoutParams(new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT));
         TextView name = new TextView(this);
         name.setText(label);
         name.setTextSize(12);
-        name.setPadding(0, pad, pad, pad);
-        row.addView(name);
+        name.setPadding(0, pad, 0, pad / 2);
+        parent.addView(name);
         android.widget.HorizontalScrollView scroll = new android.widget.HorizontalScrollView(this);
         scroll.setHorizontalScrollBarEnabled(false);
         scroll.setLayoutParams(new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
         LinearLayout chips = new LinearLayout(this);
         chips.setOrientation(LinearLayout.HORIZONTAL);
         chips.setLayoutParams(new LinearLayout.LayoutParams(
@@ -850,48 +814,13 @@ public class MainActivity extends Activity {
                     } else {
                         selected.add(tag);
                     }
-                    currentPage = 0; // 切筛选回第 1 页
-                    applyFilterAndRender();
-                    rebuildChips(currentTagCounts);
+                    onToggle.run();
                 }
             });
             chips.addView(chip);
         }
         scroll.addView(chips);
-        row.addView(scroll);
-        chipGroups.addView(row);
-    }
-
-    /** 是否有任何维度的筛选选中。 */
-    private boolean hasFilterSelection() {
-        return !selBusiness.isEmpty() || !selType.isEmpty()
-                || !selSource.isEmpty() || !selApi.isEmpty();
-    }
-
-    /** kind → Hook 类别下标（勾选框条数用）；脚本类 kind（js/bin/dis）都算“脚本”。 */
-    private int hookIndexForKind(String kind) {
-        if ("rpc".equals(kind)) {
-            return 0;
-        }
-        if ("mtop".equals(kind)) {
-            return 1;
-        }
-        if ("js".equals(kind) || "bin".equals(kind) || "dis".equals(kind)) {
-            return 2;
-        }
-        if ("http".equals(kind)) {
-            return 3;
-        }
-        if ("xlight".equals(kind)) {
-            return 4;
-        }
-        if ("h5".equals(kind)) {
-            return 5;
-        }
-        if ("trigger".equals(kind)) {
-            return 6;
-        }
-        return -1;
+        parent.addView(scroll);
     }
 
     private void updateChipStyle(Button chip, boolean selected) {
@@ -902,46 +831,6 @@ public class MainActivity extends Activity {
             chip.setBackgroundColor(0xFFE0E0E0);
             chip.setTextColor(0xFF000000);
         }
-    }
-
-    /** Hook 开关 UI（v2.0.6）：勾选框状态 + “类别（条数）”标签 + 标题里的启用数。 */
-    private void refreshHookUi() {
-        hookUiUpdating = true;
-        try {
-            int on = 0;
-            for (int i = 0; i < hookBoxes.length; i++) {
-                if (hookBoxes[i] == null) {
-                    continue;
-                }
-                hookBoxes[i].setChecked(hookEnabled[i]);
-                hookBoxes[i].setText(CaptureStore.HOOK_LABELS[i]
-                        + "（" + hookCounts[i] + "）");
-                if (hookEnabled[i]) {
-                    on++;
-                }
-            }
-            if (hookTitle != null) {
-                hookTitle.setText("抓取类型（" + on + "/7 已启用，改动需重启支付宝才生效）：");
-            }
-        } finally {
-            hookUiUpdating = false;
-        }
-    }
-
-    /** 勾选改动立即写 hooks.json；提示重启后生效。 */
-    private void saveHookSettings() {
-        CaptureStore.saveHookSettings(hookEnabled);
-        Toast.makeText(this, "已保存：改动需重启支付宝后生效（点右上角“重启支付宝”）",
-                Toast.LENGTH_SHORT).show();
-    }
-
-    /** 一键预设（v2.0.6）：一次设好 7 类勾选并保存。 */
-    private void applyHookPreset(boolean[] preset, String name) {
-        hookEnabled = preset.clone();
-        CaptureStore.saveHookSettings(hookEnabled);
-        refreshHookUi();
-        Toast.makeText(this, "已应用预设“" + name + "”，重启支付宝后生效",
-                Toast.LENGTH_SHORT).show();
     }
 
     /** 重启支付宝（v2.0.6）：root 下 force-stop 再拉起主号支付宝，让新勾选生效。
@@ -985,19 +874,6 @@ public class MainActivity extends Activity {
             }
         }
     }
-
-    /** 诊断摘要（v2.0.6）：正常 = status.log 里至少有一行已装 hook 的证明；
-     * 否则按原因给不正常。标题行点一下展开/收起完整诊断。 */
-    private void updateDiagTitle() {
-        if (diagTitle == null) {
-            return;
-        }
-        String state = diagSummary == null ? "—" : diagSummary;
-        diagTitle.setText("诊断：" + state + (diagExpanded ? "（点一下收起）" : "（点一下展开）"));
-    }
-
-    /** 当前诊断文本对应的摘要（reload 里算出）。 */
-    private String diagSummary;
 
     private void loadFromIndex() {
         File index = new File(CaptureStore.DIR, "index.jsonl");
@@ -1103,95 +979,6 @@ public class MainActivity extends Activity {
             f.delete();
         }
         Toast.makeText(this, "已清空", Toast.LENGTH_SHORT).show();
-    }
-
-    /** 定时抓取设置（v1.7）与容量设置（v2.0）：从 capture_settings.json 读当前值。 */
-    private void loadSchedSettings() {
-        String[] s = CaptureStore.readSettings();
-        schedEnabled = "true".equals(s[0]);
-        int sm = CaptureStore.parseTimeMin(s[1]);
-        int em = CaptureStore.parseTimeMin(s[2]);
-        schedStartMin = sm >= 0 ? sm : 0;
-        schedEndMin = em >= 0 ? em : 0;
-        int cap = -1;
-        try {
-            cap = Integer.parseInt(s[3]);
-        } catch (Exception ignored) {
-        }
-        capacityMb = cap > 0 ? cap : CaptureStore.DEFAULT_CAPACITY_MB;
-        unlimited = s.length > 4 && "true".equals(s[4]);
-    }
-
-    private void refreshSchedUi() {
-        schedUiUpdating = true;
-        try {
-            schedSwitch.setChecked(schedEnabled);
-            schedStartBtn.setText("开始 " + CaptureStore.formatTimeMin(schedStartMin));
-            schedEndBtn.setText("结束 " + CaptureStore.formatTimeMin(schedEndMin));
-            schedStartBtn.setEnabled(schedEnabled);
-            schedEndBtn.setEnabled(schedEnabled);
-            capacityInput.setText(String.valueOf(capacityMb));
-            unlimitedSwitch.setChecked(unlimited);
-            capacityInput.setEnabled(!unlimited);
-        } finally {
-            schedUiUpdating = false;
-        }
-    }
-
-    /** 改动立即写文件；支付宝进程里的 hook 最迟 60 秒后读到新值。 */
-    private void writeSchedSettings() {
-        CaptureStore.saveSettings(schedEnabled,
-                CaptureStore.formatTimeMin(schedStartMin),
-                CaptureStore.formatTimeMin(schedEndMin), capacityMb, unlimited);
-    }
-
-    /** 改动立即写文件并提示窗口；支付宝进程里的 hook 最迟 60 秒后读到新值。 */
-    private void saveSchedSettings() {
-        writeSchedSettings();
-        Toast.makeText(this, schedEnabled
-                ? "已保存：只在 " + CaptureStore.formatTimeMin(schedStartMin)
-                        + "–" + CaptureStore.formatTimeMin(schedEndMin) + " 抓取（1 分钟内生效）"
-                : "已保存：全天抓取", Toast.LENGTH_SHORT).show();
-    }
-
-    /** 容量输入框失焦/按完成时保存：非法输入恢复默认值。 */
-    private void saveCapacityInput() {
-        String s = capacityInput.getText().toString().trim();
-        int v;
-        try {
-            v = Integer.parseInt(s);
-        } catch (NumberFormatException e) {
-            v = -1;
-        }
-        if (v <= 0) {
-            v = CaptureStore.DEFAULT_CAPACITY_MB;
-            Toast.makeText(this, "容量输入无效，已恢复默认 " + v + "MB",
-                    Toast.LENGTH_SHORT).show();
-        }
-        if (v != capacityMb) {
-            capacityMb = v;
-            writeSchedSettings();
-            Toast.makeText(this, "已保存：抓取容量上限 " + capacityMb + "MB",
-                    Toast.LENGTH_SHORT).show();
-        }
-        refreshSchedUi();
-    }
-
-    private void showSchedTimePicker(final boolean isStart) {
-        int cur = isStart ? schedStartMin : schedEndMin;
-        new TimePickerDialog(this, new TimePickerDialog.OnTimeSetListener() {
-            @Override
-            public void onTimeSet(TimePicker view, int hourOfDay, int minute) {
-                int v = hourOfDay * 60 + minute;
-                if (isStart) {
-                    schedStartMin = v;
-                } else {
-                    schedEndMin = v;
-                }
-                saveSchedSettings();
-                refreshSchedUi();
-            }
-        }, cur / 60, cur % 60, true).show();
     }
 
     private static String formatSize(long bytes) {

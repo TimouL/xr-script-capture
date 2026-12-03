@@ -1,16 +1,42 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- v2.0.7 全面重构：主界面只留顶栏、状态卡、筛选栏、列表、底栏；
+     筛选收到点开的底部面板里，设置（Hook/预设/定时/容量）收到单独的设置页。 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
     android:padding="12dp">
 
-    <TextView
-        android:id="@+id/status"
+    <!-- 顶栏：标题 + 重启支付宝 + 设置 -->
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="—"
-        android:textSize="15sp" />
+        android:orientation="horizontal"
+        android:gravity="center_vertical">
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="XR脚本抓取"
+            android:textSize="19sp"
+            android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/btn_restart_alipay"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:text="↻"
+            android:textSize="18sp" />
+
+        <Button
+            android:id="@+id/btn_settings"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:layout_marginStart="8dp"
+            android:text="⚙"
+            android:textSize="18sp" />
+    </LinearLayout>
 
     <TextView
         android:id="@+id/hint"
@@ -21,201 +47,178 @@
         android:textColor="#B00020"
         android:visibility="gone" />
 
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:orientation="horizontal">
-
-        <Button
-            android:id="@+id/btn_refresh"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="刷新" />
-
-        <Button
-            android:id="@+id/btn_clear"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="清空" />
-
-        <Button
-            android:id="@+id/btn_restart_alipay"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="重启支付宝"
-            android:textSize="12sp" />
-
-        <Button
-            android:id="@+id/btn_perm"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="去授权"
-            android:visibility="gone" />
-    </LinearLayout>
-
-    <!-- 多行分组筛选（v2.0.6）：按维度分行（业务/类型/来源/接口），行内 OR、行间 AND -->
-    <LinearLayout
-        android:id="@+id/chip_groups"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:orientation="vertical" />
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:orientation="horizontal"
-        android:gravity="center_vertical">
-
-        <Switch
-            android:id="@+id/sched_switch"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="定时抓取" />
-
-        <Button
-            android:id="@+id/sched_start"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="开始 00:00"
-            android:textSize="13sp" />
-
-        <Button
-            android:id="@+id/sched_end"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="结束 00:00"
-            android:textSize="13sp" />
-    </LinearLayout>
-
-    <!-- 抓取容量上限（v2.0）：整个目录的总上限，MB；不限制勾上时忽略上限 -->
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:orientation="horizontal"
-        android:gravity="center_vertical">
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="容量上限" />
-
-        <EditText
-            android:id="@+id/capacity_input"
-            android:layout_width="80dp"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="6dp"
-            android:inputType="number"
-            android:text="500"
-            android:textSize="14sp" />
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
-            android:text="MB" />
-
-        <Switch
-            android:id="@+id/unlimited_switch"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="12dp"
-            android:text="不限制" />
-    </LinearLayout>
-
-    <TextView
-        android:id="@+id/capacity_hint"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="2dp"
-        android:text="已用 — / 上限 500MB"
-        android:textSize="12sp" />
-
-    <!-- Hook 开关（v2.0.6）：7 类勾选 + 预设；改动写 hooks.json，重启支付宝生效 -->
-    <TextView
-        android:id="@+id/hook_title"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:text="抓取类型（7/7 已启用，改动需重启支付宝才生效）："
-        android:textSize="13sp" />
-
-    <LinearLayout
-        android:id="@+id/preset_row"
+    <Button
+        android:id="@+id/btn_perm"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="4dp"
-        android:orientation="horizontal">
+        android:text="去授权"
+        android:visibility="gone" />
 
-        <Button
-            android:id="@+id/preset_all"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="全量"
-            android:textSize="12sp" />
-
-        <Button
-            android:id="@+id/preset_script"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="只抓脚本"
-            android:textSize="12sp" />
-
-        <Button
-            android:id="@+id/preset_net"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="只抓网络"
-            android:textSize="12sp" />
-
-        <Button
-            android:id="@+id/preset_ad"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="只抓广告"
-            android:textSize="12sp" />
-    </LinearLayout>
-
+    <!-- 状态卡：总计/占用/最近/状态四格；点一下展开完整诊断 -->
     <LinearLayout
-        android:id="@+id/hook_checks"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="vertical" />
-
-    <TextView
-        android:id="@+id/diag_title"
+        android:id="@+id/status_card"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
-        android:text="诊断：—（点一下展开）"
-        android:textSize="13sp"
+        android:orientation="vertical"
+        android:padding="10dp"
         android:clickable="true"
-        android:focusable="true" />
+        android:focusable="true"
+        android:background="@android:drawable/dialog_holo_light_frame">
 
-    <TextView
-        android:id="@+id/diag"
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="总计"
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/stat_total"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="—"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="占用"
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/stat_used"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="—"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:orientation="horizontal">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="最近"
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/stat_last"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="—"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="状态"
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/stat_state"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="—"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/diag_hint"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="点一下展开诊断"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/diag"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:maxHeight="180dp"
+            android:scrollbars="vertical"
+            android:textSize="12sp"
+            android:typeface="monospace"
+            android:visibility="gone" />
+    </LinearLayout>
+
+    <!-- 筛选栏：一行摘要，点开底部面板 -->
+    <LinearLayout
+        android:id="@+id/filter_bar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="2dp"
-        android:maxHeight="180dp"
-        android:scrollbars="vertical"
-        android:text="暂无诊断信息：模块还没有写过状态。装好模块、重启支付宝、跑一轮任务后再点刷新。"
-        android:textSize="12sp"
-        android:typeface="monospace"
-        android:visibility="gone" />
+        android:layout_marginTop="8dp"
+        android:orientation="horizontal"
+        android:padding="10dp"
+        android:clickable="true"
+        android:focusable="true"
+        android:background="@android:drawable/dialog_holo_light_frame"
+        android:gravity="center_vertical">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="筛选"
+            android:textSize="14sp" />
+
+        <TextView
+            android:id="@+id/filter_summary"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:layout_marginStart="8dp"
+            android:gravity="end"
+            android:text="未筛选"
+            android:textSize="13sp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text=" ›"
+            android:textSize="14sp" />
+    </LinearLayout>
 
     <ListView
         android:id="@+id/list"
@@ -224,13 +227,29 @@
         android:layout_marginTop="8dp"
         android:layout_weight="1" />
 
-    <!-- 分页（v2.0.6）：每页 100 条 -->
+    <!-- 底栏：刷新 / 清空 / 翻页 -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="4dp"
         android:orientation="horizontal"
         android:gravity="center_vertical">
+
+        <Button
+            android:id="@+id/btn_refresh"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="刷新"
+            android:textSize="13sp" />
+
+        <Button
+            android:id="@+id/btn_clear"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="清空"
+            android:textSize="13sp" />
 
         <Button
             android:id="@+id/btn_prev_page"

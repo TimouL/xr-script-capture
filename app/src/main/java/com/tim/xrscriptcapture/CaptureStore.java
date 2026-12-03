@@ -1439,6 +1439,117 @@ public final class CaptureStore {
         }
     }
 
+    /** 各 Hook 类别已抓条数 int[7]，顺序同 HOOK_KEYS；供设置页勾选框标签用。
+     * 口径与 MainActivity 的列表一致：index 有记录但文件已不存在的不算；
+     * 目录里没进 index 的文件按后缀归类（.dis.txt→dis，.js→js，.bin→bin）。 */
+    public static int[] countHookCategories() {
+        int[] counts = new int[HOOK_KEYS.length];
+        Set<String> indexed = new HashSet<>();
+        File index = new File(DIR, "index.jsonl");
+        if (index.exists()) {
+            try (BufferedReader r = new BufferedReader(
+                    new InputStreamReader(new FileInputStream(index), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = r.readLine()) != null) {
+                    line = line.trim();
+                    if (line.isEmpty()) {
+                        continue;
+                    }
+                    String file = extractStringField(line, "file");
+                    if (file != null && !file.isEmpty()) {
+                        indexed.add(file);
+                        if (!new File(DIR, file).exists()) {
+                            continue; // 文件已删：不算
+                        }
+                    }
+                    int idx = hookIndexForKind(extractStringField(line, "kind"));
+                    if (idx >= 0) {
+                        counts[idx]++;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        File[] files = DIR.listFiles();
+        if (files != null) {
+            for (File f : files) {
+                String n = f.getName();
+                if (!f.isFile() || indexed.contains(n) || n.equals("index.jsonl")
+                        || n.equals("status.log") || n.equals("capture_settings.json")
+                        || n.equals("hooks.json") || n.startsWith("rpc_census_")) {
+                    continue;
+                }
+                String kind;
+                if (n.endsWith(".dis.txt")) {
+                    kind = "dis";
+                } else if (n.endsWith(".js")) {
+                    kind = "js";
+                } else if (n.endsWith(".bin")) {
+                    kind = "bin";
+                } else {
+                    continue;
+                }
+                int idx = hookIndexForKind(kind);
+                if (idx >= 0) {
+                    counts[idx]++;
+                }
+            }
+        }
+        return counts;
+    }
+
+    /** kind → Hook 类别下标；脚本类 kind（js/bin/dis）都算“脚本”。 */
+    private static int hookIndexForKind(String kind) {
+        if ("rpc".equals(kind)) {
+            return 0;
+        }
+        if ("mtop".equals(kind)) {
+            return 1;
+        }
+        if ("js".equals(kind) || "bin".equals(kind) || "dis".equals(kind)) {
+            return 2;
+        }
+        if ("http".equals(kind)) {
+            return 3;
+        }
+        if ("xlight".equals(kind)) {
+            return 4;
+        }
+        if ("h5".equals(kind)) {
+            return 5;
+        }
+        if ("trigger".equals(kind)) {
+            return 6;
+        }
+        return -1;
+    }
+
+    /** 取一行 JSON 里的字符串字段；取不到返回 null。 */
+    private static String extractStringField(String json, String key) {
+        try {
+            String needle = "\"" + key + "\"";
+            int i = json.indexOf(needle);
+            if (i < 0) {
+                return null;
+            }
+            int c = json.indexOf(':', i + needle.length());
+            if (c < 0) {
+                return null;
+            }
+            int q1 = json.indexOf('"', c + 1);
+            if (q1 < 0) {
+                return null;
+            }
+            int q2 = json.indexOf('"', q1 + 1);
+            if (q2 < 0) {
+                return null;
+            }
+            return json.substring(q1 + 1, q2);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     /** 文件 mtime 未变时不解析；文件缺失/损坏时回到全 true。 */
     private static void loadHooksLocked() {
         long mtime = HOOKS_FILE.exists() ? HOOKS_FILE.lastModified() : -1;
