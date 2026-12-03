@@ -90,6 +90,14 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  * complete decrypted script bytecode (AES-GCM over resultExample). The
  * task path never goes through ti3 and calls nn4.f() on every run, so
  * there is no cache problem. See task-script-loading-report.md.
+ *
+ * v2.0.6: hook categories can be toggled (hooks.json in the capture dir,
+ * written by the app's UI, read here at install time). maybeHookClass
+ * skips installing a class whose category is disabled, tryHookMtop
+ * skips Mtop when disabled, and the retry summary no longer lists
+ * disabled categories as "still not loaded". Default is all enabled
+ * (full capture unchanged); a change takes effect on the next Alipay
+ * restart, since hooks install at class-load time.
  */
 public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
@@ -154,6 +162,8 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             new java.util.concurrent.atomic.AtomicInteger(0);
     /** Mtop hook 是否已装上（v2.0）；装不上时由 scheduleRetry 定期重试。 */
     private static volatile boolean mtopHooked = false;
+    /** Mtop 类别被关掉时的提示只记一次（v2.0.6）。 */
+    private static volatile boolean mtopDisabledLogged = false;
 
     /** Re-entry guard: our own loader-discovery calls must not re-trigger us. */
     private static final ThreadLocal<Boolean> inDiscovery = new ThreadLocal<Boolean>();
@@ -475,6 +485,11 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                     StringBuilder missing = new StringBuilder();
                     for (String name : TARGETS) {
                         if (!hooked.contains(name)) {
+                            // v2.0.6：用户在 hooks.json 里关掉的类别不算“缺失”。
+                            String cat = categoryForClass(name);
+                            if (cat != null && !CaptureStore.isHookEnabled(cat)) {
+                                continue;
+                            }
                             if (missing.length() > 0) {
                                 missing.append(',');
                             }
@@ -496,12 +511,46 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         }, "XRScriptCapture-retry").start();
     }
 
+    /** 目标类属于哪个 Hook 类别（v2.0.6，hooks.json 开关用）；未分类返回 null。
+     * 脚本 = p01/qj3/QuickJS/h25/f14/nn4（字节码与源码的全部抓取点）；
+     * 触发 = rj3.E；RPC = ob.F；xlight = ii3.call；厂商 HTTP = xs1/es1；
+     * H5 = 三种 WebView + Nebula client。 */
+    private static String categoryForClass(String name) {
+        if (CLS_P01.equals(name) || CLS_QJ3.equals(name) || CLS_QJS.equals(name)
+                || CLS_H25.equals(name) || CLS_F14.equals(name) || CLS_NN4.equals(name)) {
+            return CaptureStore.HOOK_SCRIPT;
+        }
+        if (CLS_RJ3.equals(name)) {
+            return CaptureStore.HOOK_TRIGGER;
+        }
+        if (CLS_OB.equals(name)) {
+            return CaptureStore.HOOK_RPC;
+        }
+        if (CLS_II3.equals(name)) {
+            return CaptureStore.HOOK_XLIGHT;
+        }
+        if (CLS_XS1.equals(name) || CLS_ES1.equals(name)) {
+            return CaptureStore.HOOK_HTTP;
+        }
+        if (isWebViewClass(name) || NEBULA_WEBVIEW_CLIENT_CLASS.equals(name)) {
+            return CaptureStore.HOOK_H5;
+        }
+        return null;
+    }
+
     private static synchronized void maybeHookClass(Class<?> clazz) {
         String name = clazz.getName();
         if (!hooked.add(name)) {
             return; // already installed (or attempted) for this class
         }
         try {
+            // v2.0.6：Hook 开关（hooks.json）。关掉的类别不装；改动只在下次
+            // 重启支付宝后生效（已装上的 hook 不会被中途拆掉）。
+            String cat = categoryForClass(name);
+            if (cat != null && !CaptureStore.isHookEnabled(cat)) {
+                log("hook skipped (disabled in hooks.json): " + name + " [" + cat + "]");
+                return;
+            }
             if (CLS_P01.equals(name)) {
                 hookP01(clazz);
             } else if (CLS_QJ3.equals(name)) {
@@ -993,6 +1042,14 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
     // park，所以解析全程走带 10 秒超时的 worker 线程，超时就放弃这次尝试。
     private static synchronized void tryHookMtop(final ClassLoader loader) {
         if (mtopHooked || loader == null || !isHostProcess()) {
+            return;
+        }
+        // v2.0.6：Mtop 类别在 hooks.json 里关掉时不装（只记一次，避免重试循环刷屏）。
+        if (!CaptureStore.isHookEnabled(CaptureStore.HOOK_MTOP)) {
+            if (!mtopDisabledLogged) {
+                mtopDisabledLogged = true;
+                log("Mtop hook disabled in hooks.json, skipping");
+            }
             return;
         }
         final Object[] svcBox = new Object[1];

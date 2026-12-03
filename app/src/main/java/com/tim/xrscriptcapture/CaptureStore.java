@@ -1371,6 +1371,123 @@ public final class CaptureStore {
         return def;
     }
 
+    // ---- Hook 开关（v2.0.6） ----
+    //
+    // 抓取类型勾选：UI（模块 App 进程）写 hooks.json，hook（支付宝进程）读。
+    // 格式：{"rpc":true,"mtop":true,"script":true,"http":true,
+    //        "xlight":true,"h5":true,"trigger":true}。
+    // 缺省（文件不存在、字段缺失、文件损坏）一律按 true（全量抓取仍是默认；
+    // 用户 2026-12-02 定的“不加白名单、不采样、不关 hook”是默认行为，勾选
+    // 只是让用户在明确想要窄化时能关掉几类）。出错时一律放行，绝不因设置
+    // 问题静默停抓。HookEntry 在装 hook 时读（类加载卡点 / scheduleRetry），
+    // 所以改动只在下次重启支付宝后生效——已装上的 hook 不会被中途拆掉。
+    public static final String HOOK_RPC = "rpc";
+    public static final String HOOK_MTOP = "mtop";
+    public static final String HOOK_SCRIPT = "script";
+    public static final String HOOK_HTTP = "http";
+    public static final String HOOK_XLIGHT = "xlight";
+    public static final String HOOK_H5 = "h5";
+    public static final String HOOK_TRIGGER = "trigger";
+    public static final String[] HOOK_KEYS = {
+            HOOK_RPC, HOOK_MTOP, HOOK_SCRIPT, HOOK_HTTP, HOOK_XLIGHT, HOOK_H5, HOOK_TRIGGER};
+    /** 勾选框上的中文名，与 HOOK_KEYS 一一对应。 */
+    public static final String[] HOOK_LABELS = {
+            "RPC", "Mtop", "脚本", "厂商 HTTP", "xlight", "H5", "触发"};
+    public static final File HOOKS_FILE = new File(DIR, "hooks.json");
+    private static long hooksFileMtime = -2; // -2 = 从未读过
+    private static boolean[] hooksEnabled = {true, true, true, true, true, true, true};
+
+    /** 某类 hook 是否启用：文件缺失/损坏/键缺失时一律 true（全量默认）。 */
+    public static boolean isHookEnabled(String key) {
+        synchronized (CaptureStore.class) {
+            loadHooksLocked();
+            for (int i = 0; i < HOOK_KEYS.length; i++) {
+                if (HOOK_KEYS[i].equals(key)) {
+                    return hooksEnabled[i];
+                }
+            }
+            return true; // 未知键：放行
+        }
+    }
+
+    /** UI 侧读取当前勾选：boolean[7]，顺序与 HOOK_KEYS 一致；文件缺失时全 true。 */
+    public static boolean[] readHookSettings() {
+        synchronized (CaptureStore.class) {
+            loadHooksLocked();
+            return hooksEnabled.clone();
+        }
+    }
+
+    /** UI 侧保存勾选：立即写 hooks.json；本进程下次判定立即重读。 */
+    public static void saveHookSettings(boolean[] enabled) {
+        synchronized (CaptureStore.class) {
+            try {
+                ensureDir();
+                StringBuilder sb = new StringBuilder("{");
+                for (int i = 0; i < HOOK_KEYS.length; i++) {
+                    if (i > 0) {
+                        sb.append(',');
+                    }
+                    boolean v = enabled != null && i < enabled.length && enabled[i];
+                    sb.append('"').append(HOOK_KEYS[i]).append("\":").append(v);
+                }
+                sb.append('}');
+                writeFile(HOOKS_FILE, sb.toString().getBytes(StandardCharsets.UTF_8));
+                hooksFileMtime = -2; // 强制下次重读
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** 文件 mtime 未变时不解析；文件缺失/损坏时回到全 true。 */
+    private static void loadHooksLocked() {
+        long mtime = HOOKS_FILE.exists() ? HOOKS_FILE.lastModified() : -1;
+        if (mtime == hooksFileMtime) {
+            return;
+        }
+        hooksFileMtime = mtime;
+        boolean[] def = {true, true, true, true, true, true, true};
+        if (mtime < 0) {
+            hooksEnabled = def;
+            return;
+        }
+        try {
+            String json = new String(readAllBytes(HOOKS_FILE), StandardCharsets.UTF_8);
+            boolean[] v = new boolean[HOOK_KEYS.length];
+            for (int i = 0; i < HOOK_KEYS.length; i++) {
+                v[i] = extractBool(json, HOOK_KEYS[i], true);
+            }
+            hooksEnabled = v;
+        } catch (Throwable ignored) {
+            hooksEnabled = def;
+        }
+    }
+
+    /** 取 JSON 里的布尔字段；取不到或非法返回默认值。 */
+    private static boolean extractBool(String json, String key, boolean def) {
+        try {
+            String needle = "\"" + key + "\"";
+            int i = json.indexOf(needle);
+            if (i < 0) {
+                return def;
+            }
+            int c = json.indexOf(':', i + needle.length());
+            if (c < 0) {
+                return def;
+            }
+            String rest = json.substring(c + 1).trim();
+            if (rest.startsWith("true")) {
+                return true;
+            }
+            if (rest.startsWith("false")) {
+                return false;
+            }
+            return def;
+        } catch (Throwable ignored) {
+            return def;
+        }
+    }
+
     /** "HH:mm" → 自午夜起的分钟数；非法返回 -1。 */
     public static int parseTimeMin(String s) {
         if (s == null) {
