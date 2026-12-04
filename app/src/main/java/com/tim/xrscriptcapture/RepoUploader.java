@@ -9,6 +9,8 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.Proxy;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
@@ -30,7 +32,9 @@ import java.util.Set;
  * 共享），而是写成 JSON 文件放在抓取目录 {@link CaptureStore#DIR}，与 hooks.json
  * 同目录、两边都能读写。文件 {@code upload_settings.json}，内容
  * {@code {"enabled":false,"repo":"TimouL/xr-reverse-research","token":"...",
- * "lastStatus":"..."}}。开关默认关，仓库名默认 {@link #DEFAULT_REPO}，token 默认空。
+ * "lastStatus":"...","proxyEnabled":false,"proxyAddress":"127.0.0.1:7890"}}。
+ * 开关默认关，仓库名默认 {@link #DEFAULT_REPO}，token 默认空；代理开关默认关，
+ * 代理地址默认 {@link #DEFAULT_PROXY_ADDRESS}（手机 Clash 代理）。
  * token 在该文件里，与 hooks.json 的可见性一致（抓取目录对有存储权限的应用可见）；
  * token 绝不记日志、不写进任何抓取文件、不拼进任何 URL。
  * 注意：这一点与 spec §6.5 正文“token 存在工具的私有配置里”有出入——按任务要求，
@@ -52,6 +56,9 @@ public final class RepoUploader {
     /** 默认仓库（spec §6.5；可由设置页改成别的 owner/repo，绝不写死在上传路径里）。 */
     public static final String DEFAULT_REPO = "TimouL/xr-reverse-research";
 
+    /** 默认代理地址（v2.0.10）：手机 Clash 代理监听地址。 */
+    public static final String DEFAULT_PROXY_ADDRESS = "127.0.0.1:7890";
+
     /** 配置文件：抓取目录下，与 hooks.json 同目录（见类注释：跨进程共享）。 */
     private static final File SETTINGS_FILE = new File(CaptureStore.DIR, "upload_settings.json");
     /** 本地“已上传”记录：每行一个完整 MD5，上传成功后追加。 */
@@ -70,6 +77,9 @@ public final class RepoUploader {
     private static String cachedRepo = DEFAULT_REPO;
     private static String cachedToken = "";
     private static String cachedLastStatus = "尚未上传";
+    /** 代理设置缓存（v2.0.10）：开关默认关，地址默认 DEFAULT_PROXY_ADDRESS。 */
+    private static boolean cachedProxyEnabled = false;
+    private static String cachedProxyAddress = DEFAULT_PROXY_ADDRESS;
 
     // ---- 已知 hash 集（仓库 tree 同步来的 8 位短 hash，小写） ----
     private static final Set<String> knownHashes = new HashSet<>();
@@ -184,6 +194,38 @@ public final class RepoUploader {
         synchronized (LOCK) {
             loadSettingsLocked();
             cachedToken = token == null ? "" : token.trim();
+            saveSettingsLocked();
+        }
+    }
+
+    /** 代理开关（v2.0.10）：开时 GitHub 上传、tree 同步、测试连接都走代理。 */
+    public static boolean isProxyEnabled() {
+        synchronized (LOCK) {
+            loadSettingsLocked();
+            return cachedProxyEnabled;
+        }
+    }
+
+    public static void setProxyEnabled(boolean enabled) {
+        synchronized (LOCK) {
+            loadSettingsLocked();
+            cachedProxyEnabled = enabled;
+            saveSettingsLocked();
+        }
+    }
+
+    /** 代理地址（v2.0.10），如 "127.0.0.1:7890"；用户可填带 http:// 前缀的形式。 */
+    public static String getProxyAddress() {
+        synchronized (LOCK) {
+            loadSettingsLocked();
+            return cachedProxyAddress;
+        }
+    }
+
+    public static void setProxyAddress(String address) {
+        synchronized (LOCK) {
+            loadSettingsLocked();
+            cachedProxyAddress = address == null ? "" : address.trim();
             saveSettingsLocked();
         }
     }
@@ -440,6 +482,8 @@ public final class RepoUploader {
             cachedRepo = DEFAULT_REPO;
             cachedToken = "";
             cachedLastStatus = "尚未上传";
+            cachedProxyEnabled = false;
+            cachedProxyAddress = DEFAULT_PROXY_ADDRESS;
             return;
         }
         try {
@@ -448,6 +492,8 @@ public final class RepoUploader {
             String repo = extractString(json, "repo");
             String token = extractString(json, "token");
             String last = extractString(json, "lastStatus");
+            Boolean proxyEnabled = extractBoolean(json, "proxyEnabled");
+            String proxyAddress = extractString(json, "proxyAddress");
             if (enabled != null) {
                 cachedEnabled = enabled;
             }
@@ -459,6 +505,12 @@ public final class RepoUploader {
             }
             if (last != null) {
                 cachedLastStatus = last;
+            }
+            if (proxyEnabled != null) {
+                cachedProxyEnabled = proxyEnabled;
+            }
+            if (proxyAddress != null) {
+                cachedProxyAddress = proxyAddress;
             }
         } catch (Throwable ignored) {
             // 文件损坏：保持当前缓存值（首次读则为默认值），绝不因设置问题停抓。
@@ -472,6 +524,8 @@ public final class RepoUploader {
                     + ",\"repo\":" + jsonQuote(cachedRepo == null ? "" : cachedRepo)
                     + ",\"token\":" + jsonQuote(cachedToken == null ? "" : cachedToken)
                     + ",\"lastStatus\":" + jsonQuote(cachedLastStatus == null ? "" : cachedLastStatus)
+                    + ",\"proxyEnabled\":" + cachedProxyEnabled
+                    + ",\"proxyAddress\":" + jsonQuote(cachedProxyAddress == null ? "" : cachedProxyAddress)
                     + "}";
             writeAllBytes(SETTINGS_FILE, json.getBytes(StandardCharsets.UTF_8));
             settingsMtime = SETTINGS_FILE.lastModified();
@@ -531,8 +585,76 @@ public final class RepoUploader {
 
     // ================= HTTP / 文件 / JSON 小工具 =================
 
+    /**
+     * 解析代理地址（v2.0.10）：接受 "127.0.0.1:7890"，也接受带 scheme 的
+     * "http://127.0.0.1:7890"（去掉 scheme 再拆 host:port，末尾路径也去掉）。
+     * 非法（拆不出 host/port、端口不是数字、端口越界）返回 null，调用方按直连处理。
+     */
+    private static InetSocketAddress parseProxyAddress(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String s = raw.trim();
+        if (s.isEmpty()) {
+            return null;
+        }
+        int scheme = s.indexOf("://");
+        if (scheme >= 0) {
+            s = s.substring(scheme + 3);
+        }
+        int slash = s.indexOf('/');
+        if (slash >= 0) {
+            s = s.substring(0, slash);
+        }
+        int colon = s.lastIndexOf(':');
+        if (colon <= 0 || colon == s.length() - 1) {
+            return null;
+        }
+        String host = s.substring(0, colon).trim();
+        String portStr = s.substring(colon + 1).trim();
+        if (host.isEmpty() || portStr.isEmpty()) {
+            return null;
+        }
+        int port;
+        try {
+            port = Integer.parseInt(portStr);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+        if (port < 1 || port > 65535) {
+            return null;
+        }
+        // createUnresolved：域名解析留到真正建连时做，解析本身不阻塞、不抛异常。
+        return InetSocketAddress.createUnresolved(host, port);
+    }
+
+    /**
+     * 当前代理（v2.0.10）：开关开且地址合法时返回 HTTP 代理，否则返回 null（直连）。
+     * 地址非法时记一条日志并按直连处理，绝不抛异常、不丢上传。
+     */
+    private static Proxy resolveProxy() {
+        if (!isProxyEnabled()) {
+            return null;
+        }
+        InetSocketAddress addr = parseProxyAddress(getProxyAddress());
+        if (addr == null) {
+            logWarn("代理地址无效，按直连处理");
+            return null;
+        }
+        return new Proxy(Proxy.Type.HTTP, addr);
+    }
+
+    /** 建 HTTP 连接：代理开着走代理，否则直连。 */
+    private static HttpURLConnection openHttp(String url) throws Exception {
+        Proxy proxy = resolveProxy();
+        if (proxy != null) {
+            return (HttpURLConnection) new URL(url).openConnection(proxy);
+        }
+        return (HttpURLConnection) new URL(url).openConnection();
+    }
+
     private static HttpURLConnection openGet(String url, String token) throws Exception {
-        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        HttpURLConnection conn = openHttp(url);
         conn.setRequestMethod("GET");
         conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
         conn.setReadTimeout(READ_TIMEOUT_MS);
@@ -546,7 +668,7 @@ public final class RepoUploader {
 
     private static HttpURLConnection openConnection(String url, String method,
                                                     String token, byte[] body) throws Exception {
-        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        HttpURLConnection conn = openHttp(url);
         conn.setRequestMethod(method);
         conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
         conn.setReadTimeout(READ_TIMEOUT_MS);

@@ -249,6 +249,51 @@
             android:orientation="horizontal"
             android:gravity="center_vertical">
 
+            <Switch
+                android:id="@+id/proxy_switch"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="走代理访问 GitHub" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="代理" />
+
+            <EditText
+                android:id="@+id/proxy_address"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1"
+                android:hint="127.0.0.1:7890（可带 http:// 前缀）"
+                android:inputType="text"
+                android:text="127.0.0.1:7890"
+                android:textSize="14sp" />
+        </LinearLayout>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:text="代理开时上传与测试连接都走该地址；地址无效时按直连处理"
+            android:textSize="12sp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
             <Button
                 android:id="@+id/upload_test"
                 android:layout_width="wrap_content"

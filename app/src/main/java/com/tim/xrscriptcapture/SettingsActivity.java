@@ -94,6 +94,9 @@ public class SettingsActivity extends Activity {
     private TextView uploadTestResult;
     private TextView uploadLast;
     private boolean uploadUiUpdating;
+    /** 代理设置（v2.0.10）：开关 + 地址，写 upload_settings.json；测试连接自动走代理。 */
+    private Switch proxySwitch;
+    private EditText proxyAddressInput;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -210,6 +213,8 @@ public class SettingsActivity extends Activity {
         uploadTestBtn = findViewById(R.id.upload_test);
         uploadTestResult = findViewById(R.id.upload_test_result);
         uploadLast = findViewById(R.id.upload_last);
+        proxySwitch = findViewById(R.id.proxy_switch);
+        proxyAddressInput = findViewById(R.id.proxy_address);
         uploadUiUpdating = true;
         try {
             uploadSwitch.setChecked(RepoUploader.isUploadEnabled());
@@ -220,6 +225,13 @@ public class SettingsActivity extends Activity {
             if (token != null) {
                 uploadTokenInput.setText(token);
             }
+            // 代理设置（v2.0.10）：开关默认关；地址默认 127.0.0.1:7890；
+            // 开关关时地址框置灰不可点、原值保留。
+            proxySwitch.setChecked(RepoUploader.isProxyEnabled());
+            String proxyAddr = RepoUploader.getProxyAddress();
+            proxyAddressInput.setText(proxyAddr == null || proxyAddr.trim().isEmpty()
+                    ? RepoUploader.DEFAULT_PROXY_ADDRESS : proxyAddr.trim());
+            proxyAddressInput.setEnabled(RepoUploader.isProxyEnabled());
         } finally {
             uploadUiUpdating = false;
         }
@@ -235,6 +247,19 @@ public class SettingsActivity extends Activity {
                         : "已关闭自动上传", Toast.LENGTH_SHORT).show();
             }
         });
+        proxySwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                if (uploadUiUpdating) {
+                    return;
+                }
+                RepoUploader.setProxyEnabled(isChecked);
+                proxyAddressInput.setEnabled(isChecked);
+                Toast.makeText(SettingsActivity.this, isChecked
+                        ? "已开启代理：GitHub 上传与测试走代理地址"
+                        : "已关闭代理：GitHub 上传与测试直连", Toast.LENGTH_SHORT).show();
+            }
+        });
         View.OnFocusChangeListener uploadSaveOnBlur = new View.OnFocusChangeListener() {
             @Override
             public void onFocusChange(View v, boolean hasFocus) {
@@ -245,6 +270,7 @@ public class SettingsActivity extends Activity {
         };
         uploadRepoInput.setOnFocusChangeListener(uploadSaveOnBlur);
         uploadTokenInput.setOnFocusChangeListener(uploadSaveOnBlur);
+        proxyAddressInput.setOnFocusChangeListener(uploadSaveOnBlur);
         TextView.OnEditorActionListener uploadSaveOnDone =
                 new TextView.OnEditorActionListener() {
                     @Override
@@ -259,6 +285,7 @@ public class SettingsActivity extends Activity {
                 };
         uploadRepoInput.setOnEditorActionListener(uploadSaveOnDone);
         uploadTokenInput.setOnEditorActionListener(uploadSaveOnDone);
+        proxyAddressInput.setOnEditorActionListener(uploadSaveOnDone);
         uploadTestBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -620,16 +647,20 @@ public class SettingsActivity extends Activity {
 
     // ---------- 自动上传配置（§6.5） ----------
 
-    /** 仓库名/Token 失焦或按完成时保存；Token 只进 RepoUploader 的私有配置，
+    /** 仓库名/Token/代理地址失焦或按完成时保存；Token 只进 RepoUploader 的私有配置，
      * 不记日志、不在界面上明文显示（输入框本身是密码式掩码）。 */
     private void saveUploadInputs() {
         String repo = uploadRepoInput.getText().toString().trim();
         RepoUploader.setRepo(repo);
         RepoUploader.setToken(uploadTokenInput.getText().toString());
+        RepoUploader.setProxyAddress(proxyAddressInput.getText().toString());
     }
 
     /** “测试连接”：后台线程调 RepoUploader.testConnection，只显示结果。 */
     private void testUploadConnection() {
+        // 先把屏幕上的仓库名/Token/代理地址存下来，测试按当前屏幕值走
+        //（代理开关改动已实时保存；地址只在失焦/按完成时保存，点测试前先存一次）。
+        saveUploadInputs();
         final String repo = uploadRepoInput.getText().toString().trim();
         final String token = uploadTokenInput.getText().toString();
         if (repo.isEmpty() || repo.indexOf('/') < 0 || token.isEmpty()) {
