@@ -2,12 +2,14 @@ package com.tim.xrscriptcapture;
 
 import android.app.Activity;
 import android.app.TimePickerDialog;
+import android.graphics.Typeface;
 import android.os.Bundle;
+import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
-import android.widget.CheckBox;
 import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -16,18 +18,54 @@ import android.widget.TextView;
 import android.widget.TimePicker;
 import android.widget.Toast;
 
-/** 设置页（v2.0.7）：从主界面移出来的全部设置——抓取类型（7 类 Hook
- * 勾选 + 预设 + 各类别已抓条数）、定时抓取、容量上限。主界面只留顶栏、
- * 状态卡、筛选栏、列表、底栏。改动立即写文件；Hook 勾选改动需重启
- * 支付宝后生效（主界面右上角 ↻ 按钮一点就重启）。 */
+import com.google.android.material.card.MaterialCardView;
+import com.google.android.material.switchmaterial.SwitchMaterial;
+
+/** 设置页（v2.0.8）：Hook 配置成分层配置页——大类卡片（MaterialCardView，
+ * 圆角 12dp）下面展开 19 个 hook 点，每点一行 SwitchMaterial 开关 +
+ * hook 名（等宽字体）+ 分级徽章 + 用途说明；顶部 3 个预设（全部开启 /
+ * 只抓脚本 / 全部关闭）+ 汇总行“已开启 X / 19 个 hook 点”。卡片与行由
+ * CaptureStore.HOOK_POINT_* 表驱动；开关改动实时保存到 hooks.json
+ *（点级读写），重启支付宝后生效。其余设置：定时抓取、容量上限、
+ * 自动上传（§6.5：开关 + 仓库名 + Token + 测试连接 + 上次上传状态）。
+ * P1-4：类别条数（countHookPoints）在后台线程算，index.jsonl 的 mtime
+ * 未变时用缓存；P0-3：目录占用只在 onResume 时算一次。 */
 public class SettingsActivity extends Activity {
 
-    /** Hook 开关：7 类勾选框 + 预设按钮；改动写 hooks.json，重启支付宝生效。 */
-    private TextView hookTitle;
-    private CheckBox[] hookBoxes = new CheckBox[CaptureStore.HOOK_KEYS.length];
-    private boolean[] hookEnabled = new boolean[CaptureStore.HOOK_KEYS.length];
-    /** 当前各 Hook 类别的已抓条数（onResume 时重算，供勾选框标签用）。 */
-    private int[] hookCounts = new int[CaptureStore.HOOK_KEYS.length];
+    /** 大类 key → 中文名；HOOK_POINT_CATEGORIES 里的大类共 8 个。 */
+    private static final String[] CATEGORY_KEYS = {
+            "script", "rpc", "mtop", "xlight", "http", "h5", "trigger", "mini"};
+    private static final String[] CATEGORY_NAMES = {
+            "脚本", "RPC", "Mtop", "xlight", "厂商 HTTP", "H5", "触发", "小程序"};
+    /** 只抓脚本预设开的点（nn4.f + qj3.getModuleBytecode），按 key 找下标。 */
+    private static final String[] SCRIPT_ONLY_KEYS = {"nn4", "qj3"};
+    /** 自动上传仓库名默认值（§6.5；用户可改，不写死在上传逻辑里）。 */
+    private static final String DEFAULT_UPLOAD_REPO = "TimouL/xr-reverse-research";
+
+    private static final int TIER_CORE = 1;
+    private static final int TIER_COMMON = 2;
+    // Tier 3（备用）无常量：HOOK_POINT_TIERS 里除 1/2 外一律按备用处理。
+
+    /** Hook 点开关：19 点，顺序与 CaptureStore.HOOK_POINT_KEYS 一致。 */
+    private boolean[] pointEnabled = new boolean[0];
+    /** 各 hook 点的已抓条数（countHookPoints 口径：点的 hook 字段等于该点
+     * hook 名的记入该点），后台线程算，mtime 未变时用缓存。 */
+    private int[] pointCounts = new int[0];
+    private long lastIndexMtime = -2; // -2 = 从未算过
+    private boolean pointCountsLoaded;
+    private final Object countLock = new Object();
+    /** 后台读回来的设置只在用户没有新改动时才应用（防覆盖刚点的开关）。 */
+    private int hookEditSeq;
+    private SwitchMaterial[] pointSwitches = new SwitchMaterial[0];
+    private TextView[] pointDescViews = new TextView[0];
+    private TextView[] categoryCountViews = new TextView[0];
+    private TextView[] categoryArrowViews = new TextView[0];
+    private LinearLayout[] categoryPointLists = new LinearLayout[0];
+    private boolean[] categoryExpanded = new boolean[0];
+    private int[] categoryOfPoint = new int[0];
+    /** 点所属的卡片序号（buildHookCards 里由首次出现顺序算好）。 */
+    private int[] categoryCardOfPoint = new int[0];
+    private TextView hookSummary;
     /** refreshHookUi 里 setChecked 会触发监听，用它防递归保存。 */
     private boolean hookUiUpdating;
 
@@ -46,6 +84,17 @@ public class SettingsActivity extends Activity {
     private boolean unlimited;
     /** refreshSchedUi 里 setChecked 会触发监听，用它防递归保存。 */
     private boolean schedUiUpdating;
+    /** 目录占用缓存：只在 onResume 时算一次，不在每次设置改动时重算（P0-3）。 */
+    private long cachedDirBytes;
+
+    /** 自动上传配置（§6.5）：开关 + 仓库名 + Token + 测试连接 + 上次状态。 */
+    private Switch uploadSwitch;
+    private EditText uploadRepoInput;
+    private EditText uploadTokenInput;
+    private Button uploadTestBtn;
+    private TextView uploadTestResult;
+    private TextView uploadLast;
+    private boolean uploadUiUpdating;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -117,108 +166,521 @@ public class SettingsActivity extends Activity {
                 return false;
             }
         });
+        cachedDirBytes = dirTotalBytes(CaptureStore.DIR);
         refreshSchedUi();
 
-        // Hook 开关：7 类勾选框 + 预设；改动写 hooks.json，重启支付宝生效。
-        hookTitle = findViewById(R.id.hook_title);
-        LinearLayout hookChecks = findViewById(R.id.hook_checks);
-        hookEnabled = CaptureStore.readHookSettings();
-        for (int i = 0; i < CaptureStore.HOOK_KEYS.length; i++) {
-            final int idx = i;
-            CheckBox cb = new CheckBox(this);
-            cb.setText(CaptureStore.HOOK_LABELS[i]);
-            cb.setTextSize(13);
-            cb.setChecked(hookEnabled[i]);
-            cb.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-                @Override
-                public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                    if (hookUiUpdating) {
-                        return;
-                    }
-                    hookEnabled[idx] = isChecked;
-                    saveHookSettings();
-                    refreshHookUi();
-                }
-            });
-            hookBoxes[i] = cb;
-            hookChecks.addView(cb);
-        }
+        // Hook 配置页：大类卡片 + 19 个点行，由 HOOK_POINT_* 表驱动。
+        hookSummary = findViewById(R.id.hook_summary);
+        pointEnabled = CaptureStore.readHookPointSettings();
+        buildHookCards();
         findViewById(R.id.preset_all).setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                applyHookPreset(new boolean[]{true, true, true, true, true, true, true}, "全量");
+                boolean[] preset = new boolean[CaptureStore.HOOK_POINT_KEYS.length];
+                java.util.Arrays.fill(preset, true);
+                applyHookPreset(preset, "全部开启");
             }
         });
         findViewById(R.id.preset_script).setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                applyHookPreset(new boolean[]{false, false, true, false, false, false, false},
-                        "只抓脚本");
+                boolean[] preset = new boolean[CaptureStore.HOOK_POINT_KEYS.length];
+                for (String key : SCRIPT_ONLY_KEYS) {
+                    int idx = indexOfPointKey(key);
+                    if (idx >= 0) {
+                        preset[idx] = true;
+                    }
+                }
+                applyHookPreset(preset, "只抓脚本");
             }
         });
-        findViewById(R.id.preset_net).setOnClickListener(new View.OnClickListener() {
+        findViewById(R.id.preset_none).setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                applyHookPreset(new boolean[]{true, true, false, true, false, false, false},
-                        "只抓网络");
-            }
-        });
-        findViewById(R.id.preset_ad).setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                applyHookPreset(new boolean[]{false, false, false, false, true, false, false},
-                        "只抓广告");
+                applyHookPreset(
+                        new boolean[CaptureStore.HOOK_POINT_KEYS.length], "全部关闭");
             }
         });
         refreshHookUi();
+
+        // 自动上传配置（§6.5）：开关默认关；仓库名默认 TimouL/xr-reverse-research；
+        // Token 密码式掩码输入（XML 里 inputType=textPassword，退出重进仍掩码）。
+        uploadSwitch = findViewById(R.id.upload_switch);
+        uploadRepoInput = findViewById(R.id.upload_repo);
+        uploadTokenInput = findViewById(R.id.upload_token);
+        uploadTestBtn = findViewById(R.id.upload_test);
+        uploadTestResult = findViewById(R.id.upload_test_result);
+        uploadLast = findViewById(R.id.upload_last);
+        uploadUiUpdating = true;
+        try {
+            uploadSwitch.setChecked(RepoUploader.isUploadEnabled());
+            String repo = RepoUploader.getRepo();
+            uploadRepoInput.setText(repo == null || repo.trim().isEmpty()
+                    ? DEFAULT_UPLOAD_REPO : repo.trim());
+            String token = RepoUploader.getToken();
+            if (token != null) {
+                uploadTokenInput.setText(token);
+            }
+        } finally {
+            uploadUiUpdating = false;
+        }
+        uploadSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                if (uploadUiUpdating) {
+                    return;
+                }
+                RepoUploader.setUploadEnabled(isChecked);
+                Toast.makeText(SettingsActivity.this, isChecked
+                        ? "已开启自动上传：有新 bin 时上传到仓库"
+                        : "已关闭自动上传", Toast.LENGTH_SHORT).show();
+            }
+        });
+        View.OnFocusChangeListener uploadSaveOnBlur = new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                if (!hasFocus) {
+                    saveUploadInputs();
+                }
+            }
+        };
+        uploadRepoInput.setOnFocusChangeListener(uploadSaveOnBlur);
+        uploadTokenInput.setOnFocusChangeListener(uploadSaveOnBlur);
+        TextView.OnEditorActionListener uploadSaveOnDone =
+                new TextView.OnEditorActionListener() {
+                    @Override
+                    public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
+                        if (actionId == EditorInfo.IME_ACTION_DONE
+                                || actionId == EditorInfo.IME_ACTION_GO) {
+                            saveUploadInputs();
+                            return true;
+                        }
+                        return false;
+                    }
+                };
+        uploadRepoInput.setOnEditorActionListener(uploadSaveOnDone);
+        uploadTokenInput.setOnEditorActionListener(uploadSaveOnDone);
+        uploadTestBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                testUploadConnection();
+            }
+        });
+        refreshUploadLast();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        hookCounts = CaptureStore.countHookCategories();
-        refreshHookUi();
+        // P0-3：目录占用只在这里算一次；P1-4：点条数放后台线程算（mtime 缓存）。
+        cachedDirBytes = dirTotalBytes(CaptureStore.DIR);
         refreshSchedUi();
+        refreshUploadLast();
+        refreshHookCountsAsync();
     }
 
-    /** Hook 开关 UI：勾选框状态 + “类别（条数）”标签 + 标题里的启用数。 */
+    // ---------- Hook 配置页：建卡片 ----------
+
+    /** 按 HOOK_POINT_* 表建大类卡片：每个大类一张 MaterialCardView（圆角
+     * 12dp，带阴影），卡片头是大类名 + “n/m 开”计数 + 展开/收起箭头，
+     * 下面是该大类的 hook 点行；默认全部展开。 */
+    private void buildHookCards() {
+        LinearLayout container = findViewById(R.id.hook_cards);
+        container.removeAllViews();
+        int n = CaptureStore.HOOK_POINT_KEYS.length;
+        pointSwitches = new SwitchMaterial[n];
+        pointDescViews = new TextView[n];
+        categoryOfPoint = new int[n];
+        categoryCardOfPoint = new int[n];
+        // 大类顺序：按点在表里首次出现的顺序（与 spec §4.2 表的顺序一致）。
+        java.util.ArrayList<Integer> catOrder = new java.util.ArrayList<Integer>();
+        java.util.ArrayList<String> catNames = new java.util.ArrayList<String>();
+        for (int i = 0; i < n; i++) {
+            int cat = indexOfCategory(CaptureStore.HOOK_POINT_CATEGORIES[i]);
+            categoryOfPoint[i] = cat;
+            if (!catOrder.contains(cat)) {
+                catOrder.add(cat);
+                // 已知大类用中文名；未知大类直接用 key 作卡片名，不丢信息。
+                catNames.add(cat >= 0 && cat < CATEGORY_NAMES.length
+                        ? CATEGORY_NAMES[cat]
+                        : CaptureStore.HOOK_POINT_CATEGORIES[i]);
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            categoryCardOfPoint[i] = catOrder.indexOf(categoryOfPoint[i]);
+        }
+        categoryCountViews = new TextView[catOrder.size()];
+        categoryArrowViews = new TextView[catOrder.size()];
+        categoryPointLists = new LinearLayout[catOrder.size()];
+        categoryExpanded = new boolean[catOrder.size()];
+        java.util.Arrays.fill(categoryExpanded, true);
+
+        for (int c = 0; c < catOrder.size(); c++) {
+            final int catIdx = c;
+            int cat = catOrder.get(c);
+            MaterialCardView card = new MaterialCardView(this);
+            LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            cardLp.topMargin = dp(8);
+            card.setLayoutParams(cardLp);
+            card.setRadius(dp(12));
+            card.setCardElevation(dp(4));
+            card.setUseCompatPadding(true);
+
+            LinearLayout cardBody = new LinearLayout(this);
+            cardBody.setOrientation(LinearLayout.VERTICAL);
+            cardBody.setPadding(dp(12), dp(8), dp(12), dp(8));
+
+            // 卡片头：大类名（加粗）+ “n/m 开”计数 + 展开/收起箭头。
+            LinearLayout header = new LinearLayout(this);
+            header.setOrientation(LinearLayout.HORIZONTAL);
+            header.setGravity(Gravity.CENTER_VERTICAL);
+            header.setPadding(0, dp(4), 0, dp(4));
+            TextView nameView = new TextView(this);
+            nameView.setText(catNames.get(c));
+            nameView.setTextSize(15);
+            nameView.setTypeface(Typeface.DEFAULT_BOLD);
+            LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            header.addView(nameView, nameLp);
+            TextView countView = new TextView(this);
+            countView.setTextSize(12);
+            countView.setTextColor(0xFF757575);
+            LinearLayout.LayoutParams countLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            countLp.rightMargin = dp(8);
+            header.addView(countView, countLp);
+            TextView arrowView = new TextView(this);
+            arrowView.setText("▼");
+            arrowView.setTextSize(13);
+            arrowView.setTextColor(0xFF757575);
+            header.addView(arrowView);
+            categoryCountViews[c] = countView;
+            categoryArrowViews[c] = arrowView;
+
+            // 该大类的 hook 点行。
+            final LinearLayout pointList = new LinearLayout(this);
+            pointList.setOrientation(LinearLayout.VERTICAL);
+            categoryPointLists[c] = pointList;
+            boolean firstRow = true;
+            for (int i = 0; i < n; i++) {
+                if (categoryOfPoint[i] != cat) {
+                    continue;
+                }
+                if (!firstRow) {
+                    View divider = new View(this);
+                    divider.setBackgroundColor(0xFFE0E0E0);
+                    pointList.addView(divider, new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT, 1));
+                }
+                firstRow = false;
+                pointList.addView(buildPointRow(i));
+            }
+
+            header.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    categoryExpanded[catIdx] = !categoryExpanded[catIdx];
+                    refreshCategoryExpanded(catIdx);
+                }
+            });
+            cardBody.addView(header);
+            cardBody.addView(pointList);
+            card.addView(cardBody);
+            container.addView(card);
+        }
+    }
+
+    /** 一行 hook 点：左侧 SwitchMaterial 开关；中间两行——第一行 hook 名
+     *（等宽字体）+ 分级徽章，第二行用途说明（灰字 12sp）+ 已抓条数。 */
+    private View buildPointRow(final int idx) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(6), 0, dp(6));
+
+        SwitchMaterial sw = new SwitchMaterial(this);
+        sw.setChecked(idx < pointEnabled.length && pointEnabled[idx]);
+        sw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                if (hookUiUpdating) {
+                    return;
+                }
+                hookEditSeq++;
+                pointEnabled[idx] = isChecked;
+                saveHookPointSettings();
+                refreshHookUi();
+            }
+        });
+        pointSwitches[idx] = sw;
+        row.addView(sw);
+
+        LinearLayout middle = new LinearLayout(this);
+        middle.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams middleLp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        middleLp.leftMargin = dp(12);
+        row.addView(middle, middleLp);
+
+        // 第一行：hook 名（等宽）+ 分级徽章。
+        LinearLayout line1 = new LinearLayout(this);
+        line1.setOrientation(LinearLayout.HORIZONTAL);
+        line1.setGravity(Gravity.CENTER_VERTICAL);
+        TextView nameView = new TextView(this);
+        nameView.setText(CaptureStore.HOOK_POINT_NAMES[idx]);
+        nameView.setTextSize(13);
+        nameView.setTypeface(Typeface.MONOSPACE);
+        line1.addView(nameView);
+        TextView badge = new TextView(this);
+        int tier = CaptureStore.HOOK_POINT_TIERS[idx];
+        badge.setText(tierName(tier));
+        badge.setTextSize(10);
+        badge.setPadding(dp(6), dp(2), dp(6), dp(2));
+        LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        badgeLp.leftMargin = dp(8);
+        if (tier == TIER_CORE) {
+            badge.setBackgroundResource(R.drawable.badge_tier_core);
+            badge.setTextColor(0xFFFFFFFF);
+        } else if (tier == TIER_COMMON) {
+            badge.setBackgroundResource(R.drawable.badge_tier_common);
+            badge.setTextColor(resolveAccentColor());
+        } else {
+            badge.setBackgroundResource(R.drawable.badge_tier_backup);
+            badge.setTextColor(0xFF757575);
+        }
+        line1.addView(badge, badgeLp);
+        middle.addView(line1);
+
+        // 第二行：用途说明（灰字 12sp）+ 已抓条数。
+        TextView descView = new TextView(this);
+        descView.setTextSize(12);
+        descView.setTextColor(0xFF757575);
+        descView.setPadding(0, dp(2), 0, 0);
+        pointDescViews[idx] = descView;
+        middle.addView(descView);
+        return row;
+    }
+
+    private void refreshCategoryExpanded(int catIdx) {
+        categoryPointLists[catIdx].setVisibility(
+                categoryExpanded[catIdx] ? View.VISIBLE : View.GONE);
+        categoryArrowViews[catIdx].setText(categoryExpanded[catIdx] ? "▼" : "▶");
+    }
+
+    /** Hook 开关 UI：开关状态 + 汇总行“已开启 X / 19 个 hook 点” +
+     * 各大类“n/m 开”计数 + 各点用途说明（含已抓条数）。 */
     private void refreshHookUi() {
         hookUiUpdating = true;
         try {
+            int n = CaptureStore.HOOK_POINT_KEYS.length;
             int on = 0;
-            for (int i = 0; i < hookBoxes.length; i++) {
-                if (hookBoxes[i] == null) {
-                    continue;
+            for (int i = 0; i < n; i++) {
+                if (i < pointSwitches.length && pointSwitches[i] != null) {
+                    pointSwitches[i].setChecked(
+                            i < pointEnabled.length && pointEnabled[i]);
                 }
-                hookBoxes[i].setChecked(hookEnabled[i]);
-                hookBoxes[i].setText(CaptureStore.HOOK_LABELS[i]
-                        + "（" + hookCounts[i] + "）");
-                if (hookEnabled[i]) {
+                if (i < pointDescViews.length && pointDescViews[i] != null) {
+                    pointDescViews[i].setText(pointDescLine(i));
+                }
+                if (i < pointEnabled.length && pointEnabled[i]) {
                     on++;
                 }
             }
-            if (hookTitle != null) {
-                hookTitle.setText("抓取类型（" + on + "/7 已启用，改动需重启支付宝才生效）：");
+            if (hookSummary != null) {
+                hookSummary.setText("已开启 " + on + " / "
+                        + n + " 个 hook 点");
+            }
+            for (int c = 0; c < categoryCountViews.length; c++) {
+                int total = 0;
+                int enabled = 0;
+                for (int i = 0; i < n; i++) {
+                    if (categoryCardOfPoint[i] != c) {
+                        continue;
+                    }
+                    total++;
+                    if (i < pointEnabled.length && pointEnabled[i]) {
+                        enabled++;
+                    }
+                }
+                if (categoryCountViews[c] != null) {
+                    categoryCountViews[c].setText(enabled + "/" + total + " 开");
+                }
+                refreshCategoryExpanded(c);
             }
         } finally {
             hookUiUpdating = false;
         }
     }
 
-    /** 勾选改动立即写 hooks.json；提示重启后生效。 */
-    private void saveHookSettings() {
-        CaptureStore.saveHookSettings(hookEnabled);
-        Toast.makeText(this, "已保存：改动需重启支付宝后生效",
-                Toast.LENGTH_SHORT).show();
+    /** 用途说明行：用途说明 + 已抓条数（countHookPoints 口径）。 */
+    private String pointDescLine(int idx) {
+        String desc = CaptureStore.HOOK_POINT_DESCS[idx];
+        int count = idx < pointCounts.length ? pointCounts[idx] : 0;
+        return desc + " · 已抓 " + count + " 条";
     }
 
-    /** 一键预设：一次设好 7 类勾选并保存。 */
+    /** 点开关改动实时保存到 hooks.json；不弹 Toast（页脚已写明实时保存）。 */
+    private void saveHookPointSettings() {
+        CaptureStore.saveHookPointSettings(pointEnabled);
+    }
+
+    /** 一键预设：一次设好 19 个点开关并保存。 */
     private void applyHookPreset(boolean[] preset, String name) {
-        hookEnabled = preset.clone();
-        CaptureStore.saveHookSettings(hookEnabled);
+        hookEditSeq++;
+        pointEnabled = preset.clone();
+        CaptureStore.saveHookPointSettings(pointEnabled);
         refreshHookUi();
         Toast.makeText(this, "已应用预设“" + name + "”，重启支付宝后生效",
                 Toast.LENGTH_SHORT).show();
+    }
+
+    /** P1-4：点条数放后台线程算；仅当 index.jsonl 的 mtime 变化时重算，
+     * 否则用缓存。设置也在后台重读，但用户在此期间点了开关就不覆盖。 */
+    private void refreshHookCountsAsync() {
+        final int seqAtStart = hookEditSeq;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final boolean[] settings = CaptureStore.readHookPointSettings();
+                java.io.File index = new java.io.File(CaptureStore.DIR, "index.jsonl");
+                long mtime = index.exists() ? index.lastModified() : -1;
+                boolean needCount;
+                synchronized (countLock) {
+                    needCount = !pointCountsLoaded || mtime != lastIndexMtime;
+                }
+                if (needCount) {
+                    int[] counts = CaptureStore.countHookPoints();
+                    synchronized (countLock) {
+                        pointCounts = counts;
+                        lastIndexMtime = mtime;
+                        pointCountsLoaded = true;
+                    }
+                }
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isFinishing()) {
+                            return;
+                        }
+                        if (seqAtStart == hookEditSeq) {
+                            pointEnabled = settings;
+                        }
+                        refreshHookUi();
+                    }
+                });
+            }
+        }, "XRScriptCapture-hook-counts").start();
+    }
+
+    private int indexOfPointKey(String key) {
+        String[] keys = CaptureStore.HOOK_POINT_KEYS;
+        for (int i = 0; i < keys.length; i++) {
+            if (keys[i].equals(key)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private int indexOfCategory(String key) {
+        for (int i = 0; i < CATEGORY_KEYS.length; i++) {
+            if (CATEGORY_KEYS[i].equals(key)) {
+                return i;
+            }
+        }
+        return -1; // 未知大类：卡片名直接用 key（见 buildHookCards 的 catNames）
+    }
+
+    private static String tierName(int tier) {
+        if (tier == TIER_CORE) {
+            return "核心";
+        }
+        if (tier == TIER_COMMON) {
+            return "常用";
+        }
+        return "备用";
+    }
+
+    /** App 主题的 accent 色（沿用现有 App 主题；取不到时用 Material 默认）。 */
+    private int resolveAccentColor() {
+        TypedValue tv = new TypedValue();
+        if (getTheme().resolveAttribute(android.R.attr.colorAccent, tv, true)) {
+            return tv.data;
+        }
+        return 0xFF6200EE;
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    // ---------- 自动上传配置（§6.5） ----------
+
+    /** 仓库名/Token 失焦或按完成时保存；Token 只进 RepoUploader 的私有配置，
+     * 不记日志、不在界面上明文显示（输入框本身是密码式掩码）。 */
+    private void saveUploadInputs() {
+        String repo = uploadRepoInput.getText().toString().trim();
+        RepoUploader.setRepo(repo);
+        RepoUploader.setToken(uploadTokenInput.getText().toString());
+    }
+
+    /** “测试连接”：后台线程调 RepoUploader.testConnection，只显示结果。 */
+    private void testUploadConnection() {
+        final String repo = uploadRepoInput.getText().toString().trim();
+        final String token = uploadTokenInput.getText().toString();
+        if (repo.isEmpty() || repo.indexOf('/') < 0 || token.isEmpty()) {
+            uploadTestResult.setText("请先填写仓库名（owner/repo）与 Token");
+            return;
+        }
+        uploadTestBtn.setEnabled(false);
+        uploadTestResult.setText("测试中…");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String result;
+                try {
+                    result = RepoUploader.testConnection(repo, token);
+                } catch (Throwable t) {
+                    result = "测试失败（异常）";
+                }
+                if (result == null || result.isEmpty()) {
+                    result = "测试失败（无返回）";
+                }
+                final String show = result;
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isFinishing()) {
+                            return;
+                        }
+                        uploadTestResult.setText(show);
+                        uploadTestBtn.setEnabled(true);
+                    }
+                });
+            }
+        }, "XRScriptCapture-upload-test").start();
+    }
+
+    /** “上次上传状态/时间”显示行；从未上传过显示“尚未上传”。 */
+    private void refreshUploadLast() {
+        if (uploadLast == null) {
+            return;
+        }
+        String s = null;
+        try {
+            s = RepoUploader.getLastUploadStatus();
+        } catch (Throwable ignored) {
+        }
+        if (s == null || s.trim().isEmpty()) {
+            uploadLast.setText("上次上传：尚未上传");
+        } else {
+            uploadLast.setText("上次上传：" + s.trim());
+        }
     }
 
     /** 定时抓取设置与容量设置：从 capture_settings.json 读当前值。 */
@@ -249,7 +711,8 @@ public class SettingsActivity extends Activity {
             capacityInput.setText(String.valueOf(capacityMb));
             unlimitedSwitch.setChecked(unlimited);
             capacityInput.setEnabled(!unlimited);
-            long used = dirTotalBytes(CaptureStore.DIR);
+            // P0-3：用 onResume 时算好的缓存值，不在这里重扫目录。
+            long used = cachedDirBytes;
             String capText = unlimited ? "不限制" : capacityMb + "MB";
             capacityHint.setText("已用 " + formatSize(used) + " / 上限 " + capText
                     + (unlimited ? "" : "（超了会停写，清空后恢复）"));
@@ -258,7 +721,7 @@ public class SettingsActivity extends Activity {
         }
     }
 
-    /** 目录实际占用（每次现扫，hook 进程新抓的文件也能算进来）。 */
+    /** 目录实际占用（只在 onCreate/onResume 时算一次，见 cachedDirBytes）。 */
     private static long dirTotalBytes(java.io.File dir) {
         long total = 0;
         if (dir == null) {

@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 设置页（v2.0.7）：抓取类型（Hook 勾选 + 预设 + 各类别条数）、定时抓取、容量上限；
-     从主界面移出来，主界面只留顶栏、状态卡、筛选栏、列表、底栏。 -->
+<!-- 设置页（v2.0.8）：Hook 配置成分层卡片页（大类卡片 + 19 个 hook 点行 +
+     3 个预设 + 汇总行，见 v2.0.8-spec §4/§5）、定时抓取、容量上限、
+     自动上传配置（§6.5）。hook 点行由 SettingsActivity 按
+     CaptureStore.HOOK_POINT_* 表动态生成，不在 XML 里写死。 -->
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent">
@@ -23,8 +25,9 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:text="抓取类型（7/7 已启用，改动需重启支付宝才生效）："
-            android:textSize="13sp" />
+            android:text="Hook 配置"
+            android:textSize="15sp"
+            android:textStyle="bold" />
 
         <LinearLayout
             android:id="@+id/preset_row"
@@ -38,7 +41,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="全量"
+                android:text="全部开启"
                 android:textSize="12sp" />
 
             <Button
@@ -50,27 +53,36 @@
                 android:textSize="12sp" />
 
             <Button
-                android:id="@+id/preset_net"
+                android:id="@+id/preset_none"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="只抓网络"
-                android:textSize="12sp" />
-
-            <Button
-                android:id="@+id/preset_ad"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="只抓广告"
+                android:text="全部关闭"
                 android:textSize="12sp" />
         </LinearLayout>
 
+        <TextView
+            android:id="@+id/hook_summary"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="已开启 — / 19 个 hook 点"
+            android:textSize="12sp" />
+
         <LinearLayout
-            android:id="@+id/hook_checks"
+            android:id="@+id/hook_cards"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="vertical" />
+
+        <TextView
+            android:id="@+id/hook_footer"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="核心点默认开，备用点默认关、留着以防 XR 改名或专门调试时再开。开关实时保存到 hooks.json；“只抓脚本”即主应用现有配置（仅脚本类开启）。开关改动需重启支付宝后生效。"
+            android:textColor="#757575"
+            android:textSize="12sp" />
 
         <TextView
             android:layout_width="match_parent"
@@ -159,6 +171,107 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
             android:text="已用 — / 上限 500MB"
+            android:textSize="12sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="自动上传"
+            android:textSize="15sp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <Switch
+                android:id="@+id/upload_switch"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="自动上传新 bin 到仓库" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="仓库" />
+
+            <EditText
+                android:id="@+id/upload_repo"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1"
+                android:hint="owner/repo"
+                android:inputType="text"
+                android:text="TimouL/xr-reverse-research"
+                android:textSize="14sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Token" />
+
+            <EditText
+                android:id="@+id/upload_token"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1"
+                android:hint="细粒度 PAT（仅 contents:write）"
+                android:inputType="textPassword"
+                android:textSize="14sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <Button
+                android:id="@+id/upload_test"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="测试连接"
+                android:textSize="13sp" />
+
+            <TextView
+                android:id="@+id/upload_test_result"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:layout_weight="1"
+                android:text=""
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/upload_last"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:text="上次上传：尚未上传"
             android:textSize="12sp" />
 
     </LinearLayout>

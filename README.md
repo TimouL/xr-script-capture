@@ -87,6 +87,15 @@ App 主界面（列表上方）有一排「定时抓取」开关 + 开始/结束
 - **界面看到所有内容**：rpc 点开直接看完整 JSON（op + 入参 + 响应）；xlight/h5/trigger 点开看详情，不再是「没有文件」的提示；所有 kind 都能进列表、能被标签筛出来。点名册与设置文件不再进列表（它们不是抓取内容）。
 - **H5 全量**：URL 标记过滤去掉，全量记录；同一 URL 60 秒节流保留。
 
+### v2.0.8（2026-12-04）：小程序 hook 移植 + hook 点清理 + 卡崩修复 + 开关细化 + UI 翻新 + 新 bin 自动上传
+
+- **小程序 hook 移植（gr MiniProgramCaptureHook，7 通道 30 类）**：补小程序/H5 带体流量（OkHttp HTTP/WS、Ariver WS JSAPI、JSAPI 网络与子进程 RPC、原生 H5 传输层、HttpURLConnection、页内 JS 注入），记录落 `CaptureStore` 结构化（kind=`minihttp`，每条一个 JSON 文件 + index 行，响应体上限 64KB）。只读不改业务；`observeTraffic`（shryou uid 学习，mod 的需求）已删；开关走新点级（m_ok/m_ws/m_api/m_h5/m_huc/m_js）。补不上 XR vendor 流量（XR 用重打包混淆的 OkHttp 副本，不走标准 okhttp3）与 `queryAppInfoGroup` 响应——vendor 缺口仍靠自己的 xs1/es1。
+- **hook 点清理**：全量实测证实 execute 类 hook 对 nn4 几乎无补充（41 个 bin 里 37 个与 nn4 逐字节相同；h25/f14 的 2,102 条 js 里 96% 是解码字符串噪声）。h25.F/f14.H、QuickJS.execute、p01.b 默认关（留作兜底，防 XR 改名 nn4）；跨重启去重失效已修（capture() 等 indexLoaded 置位，2 秒超时兜底）；HookEntry 里“execute 常只抓碎片”的注释已按实测改写。
+- **卡崩修复**：根因是每次打开时主线程全量重读索引 + 全量扫目录（主应用索引 15 小时内 1,515→10,015 行，手机 ANR 证实）。reload() 移出主线程（后台加载 + 先显示后填充）；索引解析降级为字段抽取 + 只读最新 2,000 条；每轮只扫一次目录、占用字节数缓存；SimpleDateFormat 只建一次；索引轮转（>5,000 行或 5MB 归档为 index-YYYYMMDD-HHmmss.jsonl）；ScriptViewActivity 后台读文件 + 首屏截断（200KB/2,000 行）；设置页计数移出主线程；deleteAll 放后台。换 RecyclerView 不治卡崩，本版不做。
+- **开关细化**：7 个大类勾选改为分层——大类下面展开 19 个具体 hook 点，按重要性排序（核心 6 默认开、常用 9 默认开、备用 4 默认关），每点一行用途说明；预设：全部开启 / 只抓脚本（只开 nn4.f + qj3）/ 全部关闭。老 hooks.json 只有 7 个大类键时，点级判定 = 大类值 AND tier 默认值，主应用现有“只抓脚本”配置升级后仍只开 nn4.f + qj3。
+- **UI 翻新**：只翻新 hook 配置页（主界面不动）：大类圆角卡片、分层展开、每行开关 + 名字 + 分级徽章（核心/常用/备用三色）+ 用途说明、顶部 3 个预设、汇总行实时变。MaterialCardView / SwitchMaterial（material:1.12.0）。
+- **新 bin 自动上传**：抓到新 bin（MD5 从未在仓库 scripts/bin/ 出现过）就自动传到 TimouL/xr-reverse-research（PUT /contents，文件名 `<ScriptName>-<XR版本>-<md5短>.bin`，如 AntFarm-3.7.6-4f56eb5a.bin）；.dis.txt 由仓库 Action 自动生成（监听 scripts/bin/*.bin 的 push，跑 tools/qbc_dis.py）。设置页三项配置：开关（默认关）、仓库名（默认 TimouL/xr-reverse-research）、Token（掩码输入）；上传失败只记日志重试，绝不影响抓取。
+
 ### v2.0.7（2026-12-03）：全面重构主界面
 
 - **原因**：v2.0.6 主界面把所有东西堆在一个长页面上（统计、按钮、四行筛选 chips、定时、容量、Hook 勾选、诊断、列表），四行 chips 横向溢出被截断（海洋/RPC/ALCHEI 只剩一半），整体又凌乱又复杂、观感差。

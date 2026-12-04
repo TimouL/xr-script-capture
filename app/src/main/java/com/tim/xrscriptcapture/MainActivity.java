@@ -17,9 +17,6 @@ import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import org.json.JSONArray;
-import org.json.JSONObject;
-
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
@@ -28,11 +25,12 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -61,7 +59,16 @@ import java.util.Set;
  * （总计/占用/最近/状态四格，点一下展开完整诊断）、筛选栏（一行摘要，
  * 点开底部面板）、列表、底栏（刷新/清空/翻页）。筛选（四组维度）和设置
  * （Hook 勾选/预设/定时/容量）分别收到底部面板和单独的设置页里，主界面
- * 不再堆所有东西。 */
+ * 不再堆所有东西。
+ * v2.0.8 卡崩修复（spec §3）：P0-1 reload() 移出主线程（后台加载 +
+ * 先显示后填充，加载代号丢弃过期结果）；P0-2 索引解析降级为字段抽取
+ * （CaptureStore.extractStringField/extractField）+ 尾部截断加载（初始
+ * 只读最新 2,000 条，加“加载全部”入口）；P0-3 每轮 reload 只扫一次
+ * 目录（listFiles 结果共用），占用字节数缓存；P0-4 SimpleDateFormat
+ * 只建一次，显示时间加载时算好缓存；P1-1 列表里单列“历史归档”入口
+ * （按需加载 index-*.jsonl）；P1-5 deleteAll() 放后台线程；P2-2
+ * Entry.tags 改 String[]、业务标签懒算；顶部统计加 HTTP N 与小程序 N
+ * （kind=minihttp 单独计数）。 */
 public class MainActivity extends Activity {
 
     private TextView hintView;
@@ -71,6 +78,10 @@ public class MainActivity extends Activity {
     /** Entries actually shown (after the tag filter); click positions index this list. */
     private final List<Entry> shown = new ArrayList<>();
     private ArrayAdapter<String> adapter;
+    /** “清空”按钮：删除放后台跑，删除中禁用防重入（P1-5）。 */
+    private Button clearBtn;
+    /** 删除进行中标志，防重入。 */
+    private volatile boolean deleting;
 
     /** 状态卡（v2.0.7）：总计/占用/最近/状态四格；点一下展开完整诊断。 */
     private TextView statTotal;
@@ -101,6 +112,37 @@ public class MainActivity extends Activity {
     private Button prevPageBtn;
     private Button nextPageBtn;
 
+    /** P0-1：加载代号，每次 reload() 加一；后台线程回主线程前核对代号，
+     * 连续触发时丢弃过期结果；onDestroy() 时再加一，销毁后不回调。 */
+    private volatile int loadGeneration;
+    /** Activity 已销毁（后台回调的另一重 guard）。 */
+    private volatile boolean destroyed;
+
+    /** P0-2：初始加载只从索引尾部（最新）读前 2,000 条。 */
+    private static final int INDEX_TAIL_LIMIT = 2000;
+    /** 已点“加载全部”时全量读索引（否则只读尾部）。 */
+    private boolean loadAllEntries;
+    /** 当前在看的索引文件（默认 index.jsonl；归档入口切到 index-*.jsonl）。 */
+    private String currentIndexName = "index.jsonl";
+    /** 当前索引文件的总行数（尾部截断时“加载全部”入口用）。 */
+    private int totalIndexLines;
+    /** 当前列表是否被尾部截断（只加载了最新 2,000 条）。 */
+    private boolean indexTruncated;
+    /** 全索引里 kind=http / kind=minihttp 的条数（顶部统计用，截断时也全量计）。 */
+    private int httpCount;
+    private int miniHttpCount;
+    /** P0-3：占用字节数缓存，每轮 reload 算一次，不再每次渲染重扫。 */
+    private long cachedDirBytes;
+    /** P1-1：DIR 下的归档索引文件（index-*.jsonl），最新在前。 */
+    private List<String> archiveFiles = new ArrayList<>();
+
+    /** 列表末尾的附加入口（只在最后一页出现）：加载全部 / 历史归档 / 返回当前索引。 */
+    private static final int EXTRA_LOAD_ALL = 1;
+    private static final int EXTRA_ARCHIVE = 2;
+    private static final int EXTRA_BACK_TO_CURRENT = 3;
+    /** 与 applyFilterAndRender() 追加的附加行一一对应。 */
+    private final List<Integer> extraActions = new ArrayList<>();
+
     static final class Entry {
         String hook;
         String name;
@@ -110,24 +152,127 @@ public class MainActivity extends Activity {
         long time;
         long size;
         String kind;
-        /** 标签（index 里有就直接读，没有就按 CaptureStore.tagsFor 现场推断）。 */
-        List<String> tags = new ArrayList<>();
+        /** 标签（index 里有就直接读，没有就按 CaptureStore.tagsFor 现场推断）。
+         * P2-2：数组代替 ArrayList，每条省一次 list 分配。 */
+        String[] tags = new String[0];
+        /** P0-4：显示用时间字符串缓存，第一次渲染时算好，之后直接取。 */
+        String displayTimeCache;
+        /** P2-2：业务标签缓存（null = 未算）；先查 tags 数组里已有的业务标签，
+         * 没有才调 CaptureStore.businessTag() 现算。 */
+        String businessTagCache;
+    }
+
+    /** P0-4：一个 static final SimpleDateFormat 复用，只在主线程用
+     * （displayTime() 只在渲染/详情等主线程路径调，无线程安全问题）。 */
+    private static final java.text.SimpleDateFormat TIME_FORMAT;
+    static {
+        TIME_FORMAT = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",
+                java.util.Locale.getDefault());
+        TIME_FORMAT.setTimeZone(java.util.TimeZone.getDefault());
     }
 
     /** 把 epoch 毫秒按设备当前系统时区格式化（自动跟随系统时区设置，不写死时区）。 */
     static String formatLocalTime(long epochMs) {
-        java.text.SimpleDateFormat f = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",
-                java.util.Locale.getDefault());
-        f.setTimeZone(java.util.TimeZone.getDefault());
-        return f.format(new java.util.Date(epochMs));
+        return TIME_FORMAT.format(new java.util.Date(epochMs));
     }
 
-    /** 显示用时间：优先用 epoch 按系统时区格式化；没有 epoch 时退回 timeStr。 */
+    /** 显示用时间：优先用 epoch 按系统时区格式化；没有 epoch 时退回 timeStr。
+     * P0-4：算一次存进 Entry，渲染时直接取。 */
     private static String displayTime(Entry e) {
-        if (e.time > 0) {
-            return formatLocalTime(e.time);
+        if (e.displayTimeCache != null) {
+            return e.displayTimeCache;
         }
-        return e.timeStr;
+        String s;
+        if (e.time > 0) {
+            s = formatLocalTime(e.time);
+        } else {
+            s = e.timeStr == null ? "" : e.timeStr;
+        }
+        e.displayTimeCache = s;
+        return s;
+    }
+
+    /** P2-2：业务标签懒算——先用 tags 数组里已有的业务标签（index 里有就
+     * 直接用，不调 businessTag）；没有才按名字现算一次并缓存。 */
+    private static String businessTagOf(Entry e) {
+        if (e.businessTagCache != null) {
+            return e.businessTagCache;
+        }
+        for (String tag : e.tags) {
+            if (isBusinessTag(tag)) {
+                e.businessTagCache = tag;
+                return tag;
+            }
+        }
+        String b = CaptureStore.businessTag(e.name);
+        e.businessTagCache = b;
+        return b;
+    }
+
+    private static boolean isBusinessTag(String tag) {
+        if (tag == null) {
+            return false;
+        }
+        for (String b : BUSINESS_ORDER) {
+            if (b.equals(tag)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsTag(String[] tags, String tag) {
+        if (tags == null || tag == null) {
+            return false;
+        }
+        for (String t : tags) {
+            if (tag.equals(t)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 新est-first 排序：time 降序；time 相同按下 file/name 排（timeStr 可能为空，
+     * 不再拿它当 tiebreak）。 */
+    private static final java.util.Comparator<Entry> ENTRY_COMPARATOR =
+            new java.util.Comparator<Entry>() {
+                @Override
+                public int compare(Entry a, Entry b) {
+                    if (a.time != b.time) {
+                        return Long.compare(b.time, a.time);
+                    }
+                    int c = compareStr(b.file, a.file);
+                    if (c != 0) {
+                        return c;
+                    }
+                    return compareStr(b.name, a.name);
+                }
+            };
+
+    private static int compareStr(String a, String b) {
+        if (a == null) {
+            return b == null ? 0 : -1;
+        }
+        if (b == null) {
+            return 1;
+        }
+        return a.compareTo(b);
+    }
+
+    /** 后台加载一次 reload 的全部结果，主线程回调时一次性换上。 */
+    private static final class LoadResult {
+        final List<Entry> entries = new ArrayList<>();
+        Map<String, Integer> tagCounts = new HashMap<>();
+        int totalIndexLines;
+        boolean indexTruncated;
+        int httpCount;
+        int miniHttpCount;
+        int scannedAdded;
+        long dirBytes;
+        List<String> archiveFiles = new ArrayList<>();
+        String diag = "";
+        boolean dirExists;
     }
 
     @Override
@@ -140,7 +285,7 @@ public class MainActivity extends Activity {
         diagView.setMovementMethod(new android.text.method.ScrollingMovementMethod());
         listView = findViewById(R.id.list);
         Button refreshBtn = findViewById(R.id.btn_refresh);
-        Button clearBtn = findViewById(R.id.btn_clear);
+        clearBtn = findViewById(R.id.btn_clear);
         Button permBtn = findViewById(R.id.btn_perm);
 
         // 顶栏（v2.0.7）：重启支付宝 + 设置页入口。
@@ -213,7 +358,17 @@ public class MainActivity extends Activity {
             @Override
             public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
                 // 分页（v2.0.6）：position 是当前页内的位置，换算到过滤后的全列表。
-                Entry e = shown.get(currentPage * PAGE_SIZE + position);
+                int pageStart = currentPage * PAGE_SIZE;
+                int pageCount = Math.min(PAGE_SIZE, Math.max(0, shown.size() - pageStart));
+                if (position >= pageCount) {
+                    // 最后一页末尾的附加入口（加载全部 / 历史归档 / 返回当前索引）。
+                    int extraIdx = position - pageCount;
+                    if (extraIdx >= 0 && extraIdx < extraActions.size()) {
+                        handleExtraAction(extraActions.get(extraIdx));
+                    }
+                    return;
+                }
+                Entry e = shown.get(pageStart + position);
                 if (e.file == null || e.file.isEmpty()) {
                     // 只有 index 的记录（trigger/xlight/h5）：看详情，不再弹“没有文件”。
                     openTextViewer(e.name, detailTextFor(e));
@@ -248,8 +403,9 @@ public class MainActivity extends Activity {
                         .setPositiveButton("删除", new android.content.DialogInterface.OnClickListener() {
                             @Override
                             public void onClick(android.content.DialogInterface d, int which) {
+                                // P1-5：deleteAll() 自己放后台跑，删完回主线程 reload()，
+                                // 这里不再紧接着调 reload()。
                                 deleteAll();
-                                reload();
                             }
                         })
                         .setNegativeButton("取消", null)
@@ -274,6 +430,13 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         reload();
+    }
+
+    @Override
+    protected void onDestroy() {
+        destroyed = true;
+        loadGeneration++; // 让已在跑的后台加载回主线程时丢弃结果
+        super.onDestroy();
     }
 
     /** Tap a .bin capture: decode it on-device, or look at the raw bytes. */
@@ -380,16 +543,16 @@ public class MainActivity extends Activity {
         return sb.toString();
     }
 
-    private static String joinTags(List<String> tags) {
-        if (tags == null || tags.isEmpty()) {
+    private static String joinTags(String[] tags) {
+        if (tags == null || tags.length == 0) {
             return "—";
         }
         StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < tags.size(); i++) {
+        for (int i = 0; i < tags.length; i++) {
             if (i > 0) {
                 sb.append(" / ");
             }
-            sb.append(tags.get(i));
+            sb.append(tags[i]);
         }
         return sb.toString();
     }
@@ -406,72 +569,119 @@ public class MainActivity extends Activity {
         return out.toByteArray();
     }
 
+    /** P0-1：reload() 移出主线程。主线程只做权限提示 + 首次加载显示
+     * “加载中…”（已有列表时保留旧列表）；loadFromIndex() + scanDir() +
+     * 排序 + 标签计数 + 诊断读取全在后台线程做完，完成后 runOnUiThread
+     * 一次性换上；加载代号过期或 Activity 已销毁时丢弃结果。 */
     private void reload() {
         boolean hasPerm = Environment.isExternalStorageManager();
         hintView.setVisibility(hasPerm ? View.GONE : View.VISIBLE);
         findViewById(R.id.btn_perm).setVisibility(hasPerm ? View.GONE : View.VISIBLE);
 
-        entries.clear();
-        File dir = CaptureStore.DIR;
-        if (dir.exists()) {
-            loadFromIndex();
-            // Always merge the directory scan: files the module never indexed
-            // (.dis.txt pushed back from the VM, decoded on-device, or left
-            // over after the index was cleared) must still show up.
-            scanDir(dir);
+        final int gen = ++loadGeneration;
+        // 加载期间：已有列表保留；首次加载（列表为空）显示“加载中…”。
+        if (entries.isEmpty() && adapter != null) {
+            adapter.clear();
+            adapter.add("加载中…");
+            adapter.notifyDataSetChanged();
+            if (statTotal != null) {
+                statTotal.setText("加载中…");
+            }
         }
-        // newest first
-        Collections.sort(entries, new java.util.Comparator<Entry>() {
+        final String indexName = currentIndexName;
+        final boolean loadAll = loadAllEntries;
+        new Thread(new Runnable() {
             @Override
-            public int compare(Entry a, Entry b) {
-                if (a.time != b.time) {
-                    return Long.compare(b.time, a.time);
+            public void run() {
+                final LoadResult res = new LoadResult();
+                File dir = CaptureStore.DIR;
+                res.dirExists = dir.exists();
+                // P0-3：一次 reload 只 listFiles() 一次，结果在 scanDir()、
+                // 占用统计、归档列表之间共用。
+                File[] files = res.dirExists ? dir.listFiles() : null;
+                if (res.dirExists) {
+                    loadFromIndex(new File(dir, indexName), res.entries, loadAll, res);
+                    // Always merge the directory scan: files the module never indexed
+                    // (.dis.txt pushed back from the VM, decoded on-device, or left
+                    // over after the index was cleared) must still show up.
+                    res.scannedAdded = scanDir(dir, files, res.entries);
+                    // P0-2：尾部读入天然倒序；只有目录扫描并入了未进索引的文件时
+                    // 才需要再排一次（index 部分本身已是 newest-first）。
+                    if (res.scannedAdded > 0) {
+                        Collections.sort(res.entries, ENTRY_COMPARATOR);
+                    }
                 }
-                return b.timeStr.compareTo(a.timeStr);
-            }
-        });
-        // 各标签的条数（筛选面板用）
-        currentTagCounts = new HashMap<>();
-        for (Entry e : entries) {
-            for (String tag : e.tags) {
-                Integer n = currentTagCounts.get(tag);
-                currentTagCounts.put(tag, (n == null ? 0 : n.intValue()) + 1);
-            }
-        }
-        currentPage = 0; // 刷新回第 1 页
-        applyFilterAndRender();
-        updateFilterBar();
+                res.dirBytes = dirTotalBytes(files);
+                res.archiveFiles = listArchiveIndexes(files);
+                // 各标签的条数（筛选面板用）；业务标签只在 tags 数组里没有时现算。
+                res.tagCounts = new HashMap<>();
+                for (Entry e : res.entries) {
+                    for (String tag : e.tags) {
+                        Integer n = res.tagCounts.get(tag);
+                        res.tagCounts.put(tag, (n == null ? 0 : n.intValue()) + 1);
+                    }
+                    String b = businessTagOf(e);
+                    if (b != null && !containsTag(e.tags, b)) {
+                        Integer n = res.tagCounts.get(b);
+                        res.tagCounts.put(b, (n == null ? 0 : n.intValue()) + 1);
+                    }
+                }
+                // Diagnostics: what the module itself reported from inside Alipay.
+                res.diag = CaptureStore.readStatus(25);
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        // 过期结果（连续触发时旧的那次）与销毁后的回调直接丢弃。
+                        if (destroyed || gen != loadGeneration) {
+                            return;
+                        }
+                        entries.clear();
+                        entries.addAll(res.entries);
+                        currentTagCounts = res.tagCounts;
+                        totalIndexLines = res.totalIndexLines;
+                        indexTruncated = res.indexTruncated;
+                        httpCount = res.httpCount;
+                        miniHttpCount = res.miniHttpCount;
+                        cachedDirBytes = res.dirBytes;
+                        archiveFiles = res.archiveFiles;
+                        currentPage = 0; // 刷新回第 1 页
+                        applyFilterAndRender();
+                        updateFilterBar();
 
-        // Diagnostics: what the module itself reported from inside Alipay.
-        String diag = CaptureStore.readStatus(25);
-        boolean noStatus = diag.isEmpty();
-        if (noStatus) {
-            if (!dir.exists()) {
-                diag = "抓取目录还不存在：模块在支付宝里还没有写过任何东西。\n"
-                        + "请确认：已在 LSPosed 里启用本模块（作用域只勾支付宝），\n"
-                        + "然后重启支付宝、跑一轮 XR 任务，再点刷新。";
-            } else {
-                diag = "目录已存在，但模块还没有写过诊断信息。\n"
-                        + "重启支付宝、跑一轮 XR 任务后再点刷新。";
+                        String diag = res.diag;
+                        boolean noStatus = diag.isEmpty();
+                        if (noStatus) {
+                            if (!res.dirExists) {
+                                diag = "抓取目录还不存在：模块在支付宝里还没有写过任何东西。\n"
+                                        + "请确认：已在 LSPosed 里启用本模块（作用域只勾支付宝），\n"
+                                        + "然后重启支付宝、跑一轮 XR 任务，再点刷新。";
+                            } else {
+                                diag = "目录已存在，但模块还没有写过诊断信息。\n"
+                                        + "重启支付宝、跑一轮 XR 任务后再点刷新。";
+                            }
+                        }
+                        diagView.setText(diag);
+                        // 诊断摘要（v2.0.6）：只看一行就知道正常与否，详情点状态卡展开。
+                        if (!res.dirExists) {
+                            diagSummary = "不正常（抓取目录不存在）";
+                        } else if (noStatus) {
+                            diagSummary = "不正常（模块未写诊断）";
+                        } else if (diag.contains("hooked ")) {
+                            diagSummary = "正常";
+                        } else {
+                            diagSummary = "不正常（未见已装 hook）";
+                        }
+                        updateStatusState();
+                        updateDiagHint();
+                    }
+                });
             }
-        }
-        diagView.setText(diag);
-        // 诊断摘要（v2.0.6）：只看一行就知道正常与否，详情点状态卡展开。
-        if (!dir.exists()) {
-            diagSummary = "不正常（抓取目录不存在）";
-        } else if (noStatus) {
-            diagSummary = "不正常（模块未写诊断）";
-        } else if (diag.contains("hooked ")) {
-            diagSummary = "正常";
-        } else {
-            diagSummary = "不正常（未见已装 hook）";
-        }
-        updateStatusState();
-        updateDiagHint();
+        }, "XRScriptCapture-reload").start();
     }
 
     /** 按已选标签过滤并渲染当前页，同时刷新状态卡与分页栏。
-     * 分页（v2.0.6）：只渲染当前页的 100 条；页数按过滤后的条数算。 */
+     * 分页（v2.0.6）：只渲染当前页的 100 条；页数按过滤后的条数算。
+     * 最后一页末尾追加附加入口（加载全部 / 历史归档 / 返回当前索引）。 */
     private void applyFilterAndRender() {
         shown.clear();
         for (Entry e : entries) {
@@ -495,11 +705,75 @@ public class MainActivity extends Activity {
             String sub = e.hook + " · " + e.kind + " · " + formatSize(e.size) + " · " + displayTime(e);
             lines.add(title + "\n" + sub);
         }
+        // 附加入口只放最后一页。
+        extraActions.clear();
+        if (currentPage == total - 1) {
+            if (indexTruncated) {
+                lines.add("▼ 加载全部（共 " + totalIndexLines + " 条）");
+                extraActions.add(EXTRA_LOAD_ALL);
+            }
+            if (isViewingArchive()) {
+                lines.add("▲ 返回当前索引（index.jsonl）");
+                extraActions.add(EXTRA_BACK_TO_CURRENT);
+            } else if (!archiveFiles.isEmpty()) {
+                lines.add("▦ 历史归档（" + archiveFiles.size() + " 个索引文件，点击查看）");
+                extraActions.add(EXTRA_ARCHIVE);
+            }
+        }
         adapter.clear();
         adapter.addAll(lines);
         adapter.notifyDataSetChanged();
         updateStats();
         updatePageUi();
+    }
+
+    /** 附加入口的点击处理。 */
+    private void handleExtraAction(int action) {
+        if (action == EXTRA_LOAD_ALL) {
+            loadAllEntries = true;
+            reload();
+        } else if (action == EXTRA_ARCHIVE) {
+            showArchiveDialog();
+        } else if (action == EXTRA_BACK_TO_CURRENT) {
+            currentIndexName = "index.jsonl";
+            loadAllEntries = false;
+            reload();
+        }
+    }
+
+    private boolean isViewingArchive() {
+        return !"index.jsonl".equals(currentIndexName);
+    }
+
+    /** P1-1：历史归档入口——列出 DIR 下的 index-*.jsonl，点一个就按需加载
+     * 该归档索引（尾部 2,000 条）；在看归档时首项为返回当前索引。 */
+    private void showArchiveDialog() {
+        final List<String> names = new ArrayList<>(archiveFiles);
+        final boolean viewingArchive = isViewingArchive();
+        final String[] items = new String[names.size() + (viewingArchive ? 1 : 0)];
+        int i = 0;
+        if (viewingArchive) {
+            items[i++] = "返回当前索引（index.jsonl）";
+        }
+        for (String n : names) {
+            items[i++] = n;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("历史归档")
+                .setItems(items, new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface d, int which) {
+                        if (viewingArchive && which == 0) {
+                            currentIndexName = "index.jsonl";
+                        } else {
+                            int idx = viewingArchive ? which - 1 : which;
+                            currentIndexName = names.get(idx);
+                        }
+                        loadAllEntries = false;
+                        reload();
+                    }
+                })
+                .show();
     }
 
     /** 总页数（按过滤后的条数算；0 条时为 1 页，避免除零与越界）。 */
@@ -523,18 +797,22 @@ public class MainActivity extends Activity {
     }
 
     /** 分组筛选（v2.0.6）：行内 OR、行间 AND——每行有选中时，条目至少带上该行
-     * 的一个选中标签；某行没选时该行不过滤；四行都没选时显示全部。 */
+     * 的一个选中标签；某行没选时该行不过滤；四行都没选时显示全部。
+     * 业务行走懒算的 businessTagOf()，其余行直接查 tags 数组。 */
     private boolean matchesFilter(Entry e) {
-        return matchesDim(e, selBusiness) && matchesDim(e, selType)
-                && matchesDim(e, selSource) && matchesDim(e, selApi);
+        return matchesDim(e, selBusiness, true) && matchesDim(e, selType, false)
+                && matchesDim(e, selSource, false) && matchesDim(e, selApi, false);
     }
 
-    private boolean matchesDim(Entry e, Set<String> selected) {
+    private boolean matchesDim(Entry e, Set<String> selected, boolean business) {
         if (selected.isEmpty()) {
             return true;
         }
-        for (String tag : selected) {
-            if (e.tags.contains(tag)) {
+        if (business) {
+            return selected.contains(businessTagOf(e));
+        }
+        for (String tag : e.tags) {
+            if (selected.contains(tag)) {
                 return true;
             }
         }
@@ -542,17 +820,16 @@ public class MainActivity extends Activity {
     }
 
     /** 状态卡（v2.0.7）：总计 / 占用 / 最近三格；状态格在 reload 末尾
-     * 由 updateStatusState 单独填（诊断摘要算在 applyFilterAndRender 之后）。 */
+     * 由 updateStatusState 单独填（诊断摘要算在 applyFilterAndRender 之后）。
+     * P0-3：占用直接取缓存值，不再每次渲染重扫目录。
+     * 顶部统计第二行：HTTP N 与小程序 N（kind=minihttp 单独计数，全索引口径）。 */
     private void updateStats() {
-        String last = "—";
-        for (Entry e : entries) {
-            if (last.equals("—")) {
-                last = displayTime(e);
-            }
-        }
-        long used = dirTotalBytes(CaptureStore.DIR);
-        statTotal.setText(entries.size() + " 条");
-        statUsed.setText(formatSize(used));
+        String last = entries.isEmpty() ? "—" : displayTime(entries.get(0));
+        String total = indexTruncated
+                ? entries.size() + " / " + totalIndexLines + " 条"
+                : entries.size() + " 条";
+        statTotal.setText(total + "\nHTTP " + httpCount + " · 小程序 " + miniHttpCount);
+        statUsed.setText(formatSize(cachedDirBytes));
         statLast.setText(last);
     }
 
@@ -578,28 +855,43 @@ public class MainActivity extends Activity {
         diagHint.setText(diagExpanded ? "点一下收起诊断" : "点一下展开诊断");
     }
 
-    /** 目录实际占用（每次现扫，hook 进程新抓的文件也能算进来）。 */
-    private static long dirTotalBytes(File dir) {
+    /** P0-3：目录实际占用——用本轮 reload 共用的那次 listFiles() 结果算，
+     * 不再每次调用都重新 listFiles()。 */
+    private static long dirTotalBytes(File[] files) {
         long total = 0;
-        if (dir == null) {
+        if (files == null) {
             return 0;
         }
-        File[] files = dir.listFiles();
-        if (files != null) {
-            for (File f : files) {
-                if (f.isFile()) {
-                    total += f.length();
-                }
+        for (File f : files) {
+            if (f.isFile()) {
+                total += f.length();
             }
         }
         return total;
+    }
+
+    /** P1-1：DIR 下的归档索引文件（index-*.jsonl），文件名含时间戳，
+     * 倒序即最新在前；用本轮 reload 共用的 listFiles() 结果，不再扫目录。 */
+    private static List<String> listArchiveIndexes(File[] files) {
+        List<String> out = new ArrayList<>();
+        if (files == null) {
+            return out;
+        }
+        for (File f : files) {
+            String n = f.getName();
+            if (n.startsWith("index-") && n.endsWith(".jsonl") && f.isFile()) {
+                out.add(n);
+            }
+        }
+        Collections.sort(out, Collections.reverseOrder());
+        return out;
     }
 
     /** 业务标签的固定顺序；类型标签的固定顺序；来源与 op 按字母排。 */
     private static final String[] BUSINESS_ORDER = {
             "农场", "森林", "庄园", "海洋", "芝麻", "游戏中心", "金豆", "会员", "运动", "广告", "跳转", "其他"};
     private static final String[] TYPE_ORDER = {
-            "js", "bin", "dis", "rpc", "mtop", "trigger", "xlight", "h5"};
+            "js", "bin", "dis", "rpc", "mtop", "trigger", "xlight", "h5", "http", "minihttp"};
 
     /** 筛选栏摘要：没选显示“未筛选”，否则按业务/类型/来源/接口顺序列出已选标签。 */
     private void updateFilterBar() {
@@ -875,110 +1167,236 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void loadFromIndex() {
-        File index = new File(CaptureStore.DIR, "index.jsonl");
-        if (!index.exists()) {
+    /** P0-2：索引解析降级为字段抽取 + 尾部截断加载。
+     * (a) 不每行 new JSONObject，改用 CaptureStore.extractStringField /
+     * extractField 式字符串定位，只取需要的 7 个字段（time/timeStr/hook/
+     * name/size/kind/file/tags），跳过 org.json 的 HashMap 分配；
+     * (b) 初始加载只从索引尾部（最新）读前 2,000 条（loadAll 时全读），
+     * 尾部倒序读入天然 newest-first；HTTP/小程序计数按全索引行计
+     * （截断时也不少算）。 */
+    private void loadFromIndex(File indexFile, List<Entry> out, boolean loadAll, LoadResult res) {
+        if (!indexFile.exists()) {
             return;
         }
+        ArrayDeque<String> tail = new ArrayDeque<>();
+        int total = 0;
+        int http = 0;
+        int miniHttp = 0;
         try (BufferedReader r = new BufferedReader(
-                new InputStreamReader(new FileInputStream(index), StandardCharsets.UTF_8))) {
+                new InputStreamReader(new FileInputStream(indexFile), StandardCharsets.UTF_8))) {
             String line;
             while ((line = r.readLine()) != null) {
                 line = line.trim();
                 if (line.isEmpty()) {
                     continue;
                 }
-                try {
-                    JSONObject o = new JSONObject(line);
-                    Entry e = new Entry();
-                    e.hook = o.optString("hook");
-                    e.name = o.optString("name");
-                    e.file = o.optString("file");
-                    e.timeStr = o.optString("timeStr");
-                    e.time = o.optLong("time");
-                    e.size = o.optLong("size");
-                    e.kind = o.optString("kind");
-                    // v2.0：index 里有 tags 就直接读；老 index 没有时按同一规则现场推断。
-                    JSONArray arr = o.optJSONArray("tags");
-                    if (arr != null) {
-                        for (int i = 0; i < arr.length(); i++) {
-                            e.tags.add(arr.optString(i));
-                        }
-                    }
-                    if (e.tags.isEmpty()) {
-                        e.tags.addAll(Arrays.asList(
-                                CaptureStore.tagsFor(e.hook, e.name, e.kind)));
-                    }
-                    // 交叉校验：index 有记录但文件已不存在的，不计入统计也不显示。
-                    if (e.file != null && !e.file.isEmpty()
-                            && !new File(CaptureStore.DIR, e.file).exists()) {
-                        continue;
-                    }
-                    entries.add(e);
-                } catch (Exception ignored) {
+                total++;
+                String kind = CaptureStore.extractStringField(line, "kind");
+                if ("http".equals(kind)) {
+                    http++;
+                } else if ("minihttp".equals(kind)) {
+                    miniHttp++;
+                }
+                tail.addLast(line);
+                if (!loadAll && tail.size() > INDEX_TAIL_LIMIT) {
+                    tail.removeFirst();
                 }
             }
         } catch (Exception ignored) {
+            return;
+        }
+        res.totalIndexLines = total;
+        res.httpCount = http;
+        res.miniHttpCount = miniHttp;
+        res.indexTruncated = !loadAll && total > INDEX_TAIL_LIMIT;
+        // 尾部倒序读入：最新在前，排序可省。
+        Iterator<String> it = tail.descendingIterator();
+        while (it.hasNext()) {
+            Entry e = parseIndexLine(it.next());
+            if (e == null) {
+                continue;
+            }
+            // 交叉校验：index 有记录但文件已不存在的，不计入统计也不显示。
+            if (e.file != null && !e.file.isEmpty()
+                    && !new File(CaptureStore.DIR, e.file).exists()) {
+                continue;
+            }
+            out.add(e);
         }
     }
 
-    private void scanDir(File dir) {
+    /** 一行索引解析为 Entry：字段抽取，不 new JSONObject。 */
+    private static Entry parseIndexLine(String line) {
+        try {
+            Entry e = new Entry();
+            e.hook = CaptureStore.extractStringField(line, "hook");
+            e.name = CaptureStore.extractStringField(line, "name");
+            e.file = CaptureStore.extractStringField(line, "file");
+            e.timeStr = CaptureStore.extractStringField(line, "timeStr");
+            e.time = extractLongField(line, "time");
+            e.size = extractLongField(line, "size");
+            e.kind = CaptureStore.extractStringField(line, "kind");
+            // v2.0：index 里有 tags 就直接读；老 index 没有时按同一规则现场推断。
+            String[] tags = extractTagsField(line);
+            if (tags != null && tags.length > 0) {
+                e.tags = tags;
+            } else {
+                e.tags = CaptureStore.tagsFor(e.hook, e.name, e.kind);
+            }
+            return e;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    /** 取一行 JSON 里的长整数字段（time/size 这类数值字段没有引号，
+     * CaptureStore.extractField 只认 "key":"value" 字符串形，数值走这里）。 */
+    private static long extractLongField(String json, String key) {
+        String needle = "\"" + key + "\":";
+        int i = json.indexOf(needle);
+        if (i < 0) {
+            return 0;
+        }
+        int s = i + needle.length();
+        int e = s;
+        while (e < json.length()
+                && (Character.isDigit(json.charAt(e)) || json.charAt(e) == '-')) {
+            e++;
+        }
+        if (e == s) {
+            return 0;
+        }
+        try {
+            return Long.parseLong(json.substring(s, e));
+        } catch (NumberFormatException ignored) {
+            return 0;
+        }
+    }
+
+    /** 取一行 JSON 里的 tags 数组（["a","b",...]）；没有该字段返回 null。 */
+    private static String[] extractTagsField(String json) {
+        int i = json.indexOf("\"tags\":[");
+        if (i < 0) {
+            return null;
+        }
+        int s = json.indexOf('[', i);
+        int e = json.indexOf(']', s);
+        if (e < 0) {
+            return null;
+        }
+        String inner = json.substring(s + 1, e);
+        List<String> tags = new ArrayList<>();
+        int p = 0;
+        while (p < inner.length()) {
+            int q1 = inner.indexOf('"', p);
+            if (q1 < 0) {
+                break;
+            }
+            int q2 = inner.indexOf('"', q1 + 1);
+            if (q2 < 0) {
+                break;
+            }
+            tags.add(inner.substring(q1 + 1, q2));
+            p = q2 + 1;
+        }
+        return tags.toArray(new String[0]);
+    }
+
+    /** 目录扫描：用本轮 reload 共用的那次 listFiles() 结果（P0-3，不再自己
+     * listFiles()）。返回并入的新条数（>0 时 reload 里再排一次序）。
+     * P2-2：这里只给类型 + 来源两个标签，业务标签由 businessTagOf() 懒算。
+     * P0-4：不再逐文件 new SimpleDateFormat，显示时间由 displayTime() 在
+     * 主线程第一次渲染时算好缓存。归档索引（index-*.jsonl）不进列表。 */
+    private int scanDir(File dir, File[] files, List<Entry> out) {
         Set<String> indexed = new HashSet<>();
-        for (Entry e : entries) {
+        for (Entry e : out) {
             if (e.file != null) {
                 indexed.add(e.file);
             }
         }
-        File[] files = dir.listFiles();
         if (files == null) {
-            return;
+            return 0;
         }
+        int added = 0;
         for (File f : files) {
             String n = f.getName();
             // 点名册与设置文件不是抓取内容，不进列表（v2.0）。
+            // 归档索引（index-*.jsonl）走“历史归档”入口，也不进列表。
             if (n.equals("index.jsonl") || n.equals("status.log")
                     || n.equals("capture_settings.json") || n.equals("hooks.json")
-                    || n.startsWith("rpc_census_") || !f.isFile()
-                    || indexed.contains(n)) {
+                    || n.startsWith("rpc_census_") || (n.startsWith("index-") && n.endsWith(".jsonl"))
+                    || !f.isFile() || indexed.contains(n)) {
                 continue;
             }
             Entry e = new Entry();
             e.file = n;
             e.name = n;
             e.hook = "—";
+            String kind;
             if (n.endsWith(".dis.txt")) {
-                e.kind = "dis";
+                kind = "dis";
             } else if (n.endsWith(".js")) {
-                e.kind = "js";
+                kind = "js";
             } else if (n.endsWith(".bin")) {
-                e.kind = "bin";
+                kind = "bin";
             } else {
-                e.kind = "file";
+                kind = "file";
             }
+            e.kind = kind;
             e.size = f.length();
             e.time = f.lastModified();
-            e.timeStr = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",
-                    java.util.Locale.getDefault()).format(new java.util.Date(f.lastModified()));
-            e.tags.addAll(Arrays.asList(CaptureStore.tagsFor(e.hook, e.name, e.kind)));
-            entries.add(e);
+            e.tags = new String[]{kind, "—"};
+            out.add(e);
+            added++;
         }
+        return added;
     }
 
+    /** P1-5：deleteAll() 放后台线程跑，删完回主线程 reload()；
+     * 删除中禁用“清空”按钮防重入，删完恢复。 */
     private void deleteAll() {
-        File dir = CaptureStore.DIR;
-        File[] files = dir.listFiles();
-        if (files == null) {
+        if (deleting) {
             return;
         }
-        for (File f : files) {
-            if (f.getName().equals("status.log")
-                    || f.getName().equals("capture_settings.json")
-                    || f.getName().equals("hooks.json")) {
-                continue; // 保留诊断日志与设置；清空只删抓取记录
-            }
-            f.delete();
+        deleting = true;
+        if (clearBtn != null) {
+            clearBtn.setEnabled(false);
         }
-        Toast.makeText(this, "已清空", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "正在清空…", Toast.LENGTH_SHORT).show();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                File dir = CaptureStore.DIR;
+                File[] files = dir.listFiles();
+                if (files != null) {
+                    for (File f : files) {
+                        if (f.getName().equals("status.log")
+                                || f.getName().equals("capture_settings.json")
+                                || f.getName().equals("hooks.json")) {
+                            continue; // 保留诊断日志与设置；清空只删抓取记录
+                        }
+                        f.delete();
+                    }
+                }
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        deleting = false;
+                        if (clearBtn != null) {
+                            clearBtn.setEnabled(true);
+                        }
+                        if (destroyed) {
+                            return;
+                        }
+                        Toast.makeText(MainActivity.this, "已清空", Toast.LENGTH_SHORT).show();
+                        // 归档也随清空删掉了，回到当前索引。
+                        currentIndexName = "index.jsonl";
+                        loadAllEntries = false;
+                        reload();
+                    }
+                });
+            }
+        }, "XRScriptCapture-delete-all").start();
     }
 
     private static String formatSize(long bytes) {

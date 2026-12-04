@@ -81,9 +81,10 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  * v2.0.4 hooks only ever captured 4 complete shared modules; the 38 task
  * scripts were never captured as complete modules. qj3/p01 only cover the
  * module-loader path, which task scripts never take; the QuickJS.execute
- * hook only captures whatever bytecode fragment is passed at execution
- * time (the midnight 00:54 alchemy chunk execute_286ab896.bin has 3
- * functions while its _eval_ declares 8 closures). nn4.f() is the one
+ * hook captures the complete bytecode passed at execution time, duplicating
+ * nn4.f()'s output (2026-12-04 full comparison: 41 execute bins, all complete
+ * execution units, 90% byte-identical to nn4 captures — the "fragment" theory
+ * was disproved, see v2.0.8-spec §2.1). nn4.f() is the one
  * common funnel of both paths: the module path (h=25) and the task path
  * (h=15, rh1's {type:'Foundation'} query dispatching on nn4.type
  * containing 'script') both end at nn4.f(), whose return value is the
@@ -98,6 +99,12 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  * disabled categories as "still not loaded". Default is all enabled
  * (full capture unchanged); a change takes effect on the next Alipay
  * restart, since hooks install at class-load time.
+ *
+ * v2.0.8: gr 小程序 hook 移植（MiniProgramCaptureHook，30 个目标类，6 个新点
+ * m_ok/m_ws/m_api/m_h5/m_huc/m_js）；开关改为点级（pointForClass +
+ * CaptureStore.isHookPointEnabled），categoryForClass 保留只用于重试汇总
+ * 排除已关类别；QuickJS 一类两点（qexec/qce）按方法守门；hookNn4 上方
+ * execute 相关的旧注释已按实测改写（见 v2.0.8-spec §2.1）。
  */
 public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
@@ -138,13 +145,46 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
      * 同一做法，从 XR 自己的 classloader 里按名解析）。 */
     private static final String CLS_C13 = "c13";
     private static final String CLS_DM0 = "dm0";
+    /** 系统 WebView（既是现有 H5 类，也是 gr 小程序类的 m_js 通道，见 maybeHookClass）。 */
+    private static final String CLS_ANDROID_WEBVIEW = "android.webkit.WebView";
     private static final String CLS_FASTJSON_OBJECT = "com.alibaba.fastjson.JSONObject";
     private static final String CLS_LAA =
             "com.alipay.mobile.framework.LauncherApplicationAgent";
 
     private static final String[] TARGETS = {
             CLS_P01, CLS_QJ3, CLS_RJ3, CLS_QJS, CLS_H25, CLS_F14, CLS_OB, CLS_II3,
-            CLS_XS1, CLS_ES1, CLS_NN4
+            CLS_XS1, CLS_ES1, CLS_NN4,
+            // v2.0.8：gr 小程序 hook 的 30 个目标类（见 MiniProgramCaptureHook）
+            "okhttp3.RealCall",
+            "okhttp3.internal.connection.RealCall",
+            "okhttp3.OkHttpClient",
+            "com.alibaba.ariver.commonability.network.websocket.WebSocketBridgeExtension",
+            "com.alibaba.ariver.commonability.network.websocket.WebSocketBridgeCallback",
+            "com.alibaba.ariver.commonability.network.jsapi.NetworkBridgeExtension",
+            "com.alibaba.ariver.jsapi.network.NetworkBridgeExtension",
+            "com.alibaba.ariver.commonability.network.rpc.RpcBridgeExtension",
+            "com.alibaba.ariver.commonability.network.rpc.TinyRpcBridgeExtension",
+            "com.alibaba.ariver.commonability.network.rpc.TinyAppxRpcBridgeExtension",
+            "com.alibaba.ariver.engine.common.bridge.internal.DefaultBridgeCallback",
+            "com.alibaba.xriver.android.proxy.CRVNetworkProxy",
+            "com.alibaba.xriver.android.proxy.CRVRequestProxy",
+            "com.alipay.mobile.nebulacore.plugin.H5HttpPlugin",
+            "com.alipay.mobile.common.transport.h5.H5NetworkManager",
+            "com.alipay.mobile.common.transport.h5.H5HttpUrlResponse",
+            "com.alipay.mobile.nebula.networksupervisor.H5NetworkSupervisor",
+            "com.alipay.mobile.common.transport.http.HttpManager",
+            "com.alipay.mobile.common.transport.http.HttpUrlRequest",
+            "com.alipay.mobile.common.transport.http.HttpWorker",
+            "com.alibaba.ariver.kernel.common.network.http.RVHttpRequest$Builder",
+            "com.alibaba.ariver.kernel.common.network.http.RVHttpRequest",
+            "com.alibaba.ariver.engine.common.bridge.dispatch.BridgeDispatcher",
+            "com.alibaba.ariver.engine.api.bridge.model.NativeCallContext",
+            "com.alibaba.ariver.engine.api.bridge.model.NativeCallContext$Builder",
+            "com.alipay.mobile.nebulax.engine.api.network.AlipayNetwork",
+            "com.alipay.mobile.nebulax.engine.api.network.AlipayRequest",
+            "com.android.okhttp.internal.huc.HttpURLConnectionImpl",
+            "android.webkit.WebView",
+            "com.uc.webview.export.WebView"
     };
 
     private static final Set<String> hooked = new HashSet<>();
@@ -162,6 +202,8 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             new java.util.concurrent.atomic.AtomicInteger(0);
     /** Mtop hook 是否已装上（v2.0）；装不上时由 scheduleRetry 定期重试。 */
     private static volatile boolean mtopHooked = false;
+    /** MiniProgramCaptureHook 是否已 install 过（v2.0.8，首次发现 gr 类时装）。 */
+    private static volatile boolean miniInstalled = false;
     /** Mtop 类别被关掉时的提示只记一次（v2.0.6）。 */
     private static volatile boolean mtopDisabledLogged = false;
 
@@ -490,6 +532,17 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                             if (cat != null && !CaptureStore.isHookEnabled(cat)) {
                                 continue;
                             }
+                            // v2.0.8：点级开关同理，点关掉的不算“缺失”。
+                            String point = pointForClass(name);
+                            if (point != null && !CaptureStore.isHookPointEnabled(point)) {
+                                continue;
+                            }
+                            // QuickJS 一类两点（类级无单点）：两点都关时不算“缺失”。
+                            if (CLS_QJS.equals(name)
+                                    && !CaptureStore.isHookPointEnabled("qexec")
+                                    && !CaptureStore.isHookPointEnabled("qce")) {
+                                continue;
+                            }
                             if (missing.length() > 0) {
                                 missing.append(',');
                             }
@@ -538,17 +591,91 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         return null;
     }
 
+    /** 类名 → hooks.json 点 key（v2.0.8-spec §4.3，maybeHookClass 点级守门用）。
+     * QuickJS 一类两点按方法分（execute→qexec，compile/evaluate→qce），类级
+     * 返回 null，由 hookQuickJS 内按方法守门；未知类返回 null。 */
+    private static String pointForClass(String name) {
+        if (CLS_NN4.equals(name)) {
+            return "nn4";
+        }
+        if (CLS_P01.equals(name)) {
+            return "p01";
+        }
+        if (CLS_QJ3.equals(name)) {
+            return "qj3";
+        }
+        if (CLS_H25.equals(name) || CLS_F14.equals(name)) {
+            return "h25";
+        }
+        if (CLS_RJ3.equals(name)) {
+            return "rj3";
+        }
+        if (CLS_OB.equals(name)) {
+            return "ob";
+        }
+        if (CLS_II3.equals(name)) {
+            return "ii3";
+        }
+        if (CLS_XS1.equals(name)) {
+            return "xs1";
+        }
+        if (CLS_ES1.equals(name)) {
+            return "es1";
+        }
+        if (CLS_MTOP_SERVICE.equals(name)) {
+            return "mtop";
+        }
+        if (isWebViewClass(name) || NEBULA_WEBVIEW_CLIENT_CLASS.equals(name)) {
+            return "h5";
+        }
+        // gr 30 类按通道（映射单一来源在 MiniProgramCaptureHook.pointKeyForClass）。
+        return MiniProgramCaptureHook.pointKeyForClass(name);
+    }
+
+    /** gr 小程序分支：首次发现调 install（挂全部已加载的 gr 类），之后按类调
+     * onClassLoaded。point 为 null 时不守门；点关时只记一行跳过。 */
+    private static void hookMiniClass(Class<?> clazz, String point) {
+        if (point != null && !CaptureStore.isHookPointEnabled(point)) {
+            log("hook skipped (disabled in hooks.json): " + clazz.getName() + " [" + point + "]");
+            return;
+        }
+        if (!miniInstalled) {
+            miniInstalled = true;
+            MiniProgramCaptureHook.install(clazz.getClassLoader());
+            log("MiniProgramCaptureHook installed");
+        } else {
+            MiniProgramCaptureHook.onClassLoaded(clazz);
+        }
+    }
+
     private static synchronized void maybeHookClass(Class<?> clazz) {
         String name = clazz.getName();
         if (!hooked.add(name)) {
             return; // already installed (or attempted) for this class
         }
         try {
-            // v2.0.6：Hook 开关（hooks.json）。关掉的类别不装；改动只在下次
+            // v2.0.8：Hook 开关改为点级（hooks.json）。关掉的点不装；改动只在下次
             // 重启支付宝后生效（已装上的 hook 不会被中途拆掉）。
-            String cat = categoryForClass(name);
-            if (cat != null && !CaptureStore.isHookEnabled(cat)) {
-                log("hook skipped (disabled in hooks.json): " + name + " [" + cat + "]");
+            if (isWebViewClass(name)) {
+                // 系统 WebView 是双通道类：现有 H5（loadUrl/shouldInterceptRequest，
+                // 点 h5）与 gr 页内 JS 注入（点 m_js）分别守门、分别装。
+                if (CaptureStore.isHookPointEnabled("h5")) {
+                    hookWebViewClass(clazz);
+                } else {
+                    log("hook skipped (disabled in hooks.json): " + name + " [h5]");
+                }
+                if (CLS_ANDROID_WEBVIEW.equals(name)) {
+                    hookMiniClass(clazz, "m_js");
+                }
+                return;
+            }
+            if (MiniProgramCaptureHook.isTargetClass(name)) {
+                hookMiniClass(clazz, pointForClass(name));
+                return;
+            }
+            String point = pointForClass(name);
+            if (point != null && !CaptureStore.isHookPointEnabled(point)) {
+                log("hook skipped (disabled in hooks.json): " + name + " [" + point + "]");
                 return;
             }
             if (CLS_P01.equals(name)) {
@@ -573,8 +700,6 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                 hookEs1(clazz);
             } else if (CLS_NN4.equals(name)) {
                 hookNn4(clazz);
-            } else if (isWebViewClass(name)) {
-                hookWebViewClass(clazz);
             } else if (NEBULA_WEBVIEW_CLIENT_CLASS.equals(name)) {
                 hookClientClass(clazz);
             } else {
@@ -627,9 +752,11 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
     //
     // 为什么需要它：v2.0.4 的钩子只能抓到 4 个完整共享模块，38 个任务
     // 脚本从未以完整模块被抓到。qj3/p01 只覆盖模块加载器那条路，任务脚
-    // 本不走它；QuickJS.execute 钩子只抓执行时传入的那一份字节码，经常
-    // 是碎片——午夜 00:54 的炼金块 execute_286ab896.bin 只有 3 个函数，
-    // _eval_ 声明 8 个闭包、只给了 2 个函数体。完整文件一直没抓到。
+    // 本不走它；QuickJS.execute 钩子抓到的是执行时传入的完整字节码，与
+    // nn4.f 解密的同一份内容重复——2026-12-04 全量比对证实：41 个 execute
+    // bin 全是完整执行单元，90% 与 nn4 逐字节相同；“碎片”理论已被证伪
+    // （2026-12-03 11:22 勘误：炼金 nn4.f 块与 execute 块字节完全一致，
+    // execute 当时抓到的就是完整模块，见 v2.0.8-spec §2.1）。
     //
     // 哪一层（深挖报告 task-script-loading-report.md，XR 3.7.6 dex +
     // x5 反汇编 + rh1/nn4 全链实证）：
@@ -712,30 +839,44 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
 
     // QuickJSContext compile/evaluate (String overloads carry source text)
     // and execute(byte[]) (bytecode).
+    // v2.0.8：QuickJS 一类两点，按方法守门（execute→qexec，compile/evaluate→qce）。
     private static void hookQuickJS(Class<?> clazz) {
-        String[] textMethods = {"compile", "compileModule", "evaluate", "evaluateModule"};
-        for (final String m : textMethods) {
-            hookQjsText(clazz, m, new Class<?>[]{String.class});
-            hookQjsText(clazz, m, new Class<?>[]{String.class, String.class});
+        boolean anyHooked = false;
+        if (CaptureStore.isHookPointEnabled("qce")) {
+            String[] textMethods = {"compile", "compileModule", "evaluate", "evaluateModule"};
+            for (final String m : textMethods) {
+                hookQjsText(clazz, m, new Class<?>[]{String.class});
+                hookQjsText(clazz, m, new Class<?>[]{String.class, String.class});
+            }
+            anyHooked = true;
+        } else {
+            log("hook skipped (disabled in hooks.json): QuickJS compile/evaluate [qce]");
         }
-        try {
-            XposedHelpers.findAndHookMethod(clazz, "execute", byte[].class,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            try {
-                                byte[] data = (byte[]) param.args[0];
-                                if (data != null) {
-                                    CaptureStore.capture("QuickJS.execute", "execute", data);
+        if (CaptureStore.isHookPointEnabled("qexec")) {
+            try {
+                XposedHelpers.findAndHookMethod(clazz, "execute", byte[].class,
+                        new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                try {
+                                    byte[] data = (byte[]) param.args[0];
+                                    if (data != null) {
+                                        CaptureStore.capture("QuickJS.execute", "execute", data);
+                                    }
+                                } catch (Throwable ignored) {
                                 }
-                            } catch (Throwable ignored) {
                             }
-                        }
-                    });
-        } catch (Throwable t) {
-            log("hook QuickJS.execute failed: " + t);
+                        });
+                anyHooked = true;
+            } catch (Throwable t) {
+                log("hook QuickJS.execute failed: " + t);
+            }
+        } else {
+            log("hook skipped (disabled in hooks.json): QuickJS.execute [qexec]");
         }
-        log("hooked QuickJSContext");
+        if (anyHooked) {
+            log("hooked QuickJSContext");
+        }
     }
 
     private static void hookQjsText(Class<?> clazz, final String method, Class<?>[] params) {

@@ -32,8 +32,18 @@ import java.util.concurrent.atomic.AtomicInteger;
  * "xlight" (BaseTaskRpcCall.xlightPlugin 调用记录，见 captureXlight),
  * "h5" (WebView 页面 URL 记录，见 captureH5),
  * "mtop" (Mtop 同步调用记录，见 captureMtop),
- * "http" (XR 厂商 HTTP 调用记录，见 captureHttp，v2.0.4)。
+ * "http" (XR 厂商 HTTP 调用记录，见 captureHttp，v2.0.4),
+ * "minihttp" (小程序/小游戏全通道抓包记录，见 captureMiniHttp，v2.0.8)。
  * tags: 标签数组 [业务, 类型, 来源, (op/api 短名)]，见 tagsFor。
+ *
+ * v2.0.8：① 新增 minihttp 记录（gr 小程序 hook 的结构化落点，
+ * 每条独立事件、不做 MD5 去重，响应体超 64KB 截断）；② hook 开关细化为
+ * 19 个点（HOOK_POINT_*，大类 + tier 默认值判定，见 §4.3），新增“小程序”
+ * 大类 mini；③ 跨重启去重修复（选 §2.2 方案 b：capture() 先等
+ * indexLoaded 置位再查 seenMd5，2s 超时兜底放行）；④ 索引轮转
+ * （超 5,000 行或 5MB 时归档为 index-YYYYMMDD-HHmmss.jsonl）；⑤ 新 bin
+ * 捕获后调 RepoUploader.onNewBin，启动时调一次 syncKnownHashes
+ * （均为后台、尽力而为、绝不阻塞抓取/写盘）。
  *
  * RPC 抓取（v1.6，v2.0 放开）：hook XR 的共享 RPC 入口 ob.F，记录
  * op + 入参 + 原始响应。v2.0 起不再设白名单（全部 op 都抓）、不再截断
@@ -205,19 +215,23 @@ public final class CaptureStore {
         }
     }
 
-    /** 写盘线程首次动作：建目录、读 index 重建去重集、扫目录算占用。 */
+    /** 写盘线程首次动作：建目录、读 index 重建去重集、扫目录算占用。
+     * v2.0.8：同时数出当前索引行数（供索引轮转用）；末尾调一次
+     * RepoUploader.syncKnownHashes()（后台、尽力而为，见 §6.4）。 */
     private static void writerInit() {
         try {
             if (!DIR.exists()) {
                 DIR.mkdirs();
             }
             java.util.Set<String> seen = new java.util.HashSet<>();
+            int lines = 0;
             if (INDEX.exists()) {
                 try (BufferedReader r = new BufferedReader(
                         new InputStreamReader(new FileInputStream(INDEX),
                                 StandardCharsets.UTF_8))) {
                     String line;
                     while ((line = r.readLine()) != null) {
+                        lines++;
                         String md5 = extractField(line, "md5");
                         if (md5 != null && !md5.isEmpty()) {
                             seen.add(md5);
@@ -239,8 +253,10 @@ public final class CaptureStore {
             } catch (Throwable ignored) {
             }
             final long scanned = total;
+            final int scannedLines = lines;
             synchronized (CaptureStore.class) {
                 seenMd5.addAll(seen);
+                indexLineCount = scannedLines;
                 // 合并不覆盖：调用线程可能已为已入队文件累加过 dirBytes
                 if (dirBytes < scanned) {
                     dirBytes = scanned;
@@ -253,6 +269,12 @@ public final class CaptureStore {
                 capacityInit = true;
                 indexLoaded = true;
             }
+        }
+        // v2.0.8 §6.4：启动时同步一次仓库已知 hash 集（RepoUploader 内部
+        // 自己开后台线程；这里只管调，任何异常都不得影响抓取/写盘）。
+        try {
+            RepoUploader.syncKnownHashes();
+        } catch (Throwable ignored) {
         }
     }
 
@@ -317,16 +339,96 @@ public final class CaptureStore {
         return line.toString().getBytes(StandardCharsets.UTF_8);
     }
 
-    /** 后台写盘线程：把一条已拼好的 index 行追加进 index.jsonl。 */
+    // ---- v2.0.8 P1-1：索引轮转 ----
+    //
+    // 索引超过 5,000 行或 5MB 时轮转为 index-YYYYMMDD-HHmmss.jsonl，另起
+    // 新索引。轮转只换文件：内存里的 seenMd5 不动（本进程内去重仍覆盖
+    // 轮转前的 hash）；下次进程启动重建 seenMd5 时只读当前索引（spec
+    // §3.2 P1-1），轮转前的 bin 在重启后理论上可再记一次——这是 spec
+    // 接受的取舍，换来启动时不必全量扫归档索引。
+    private static final int INDEX_MAX_LINES = 5000;
+    private static final long INDEX_MAX_BYTES = 5L * 1024 * 1024;
+    /** 当前索引已有的行数（writerInit 数出，之后每追加一行 +1；只在
+     * CaptureStore.class 锁内读写）。 */
+    private static long indexLineCount = 0;
+
+    /** 后台写盘线程：把一条已拼好的 index 行追加进 index.jsonl。
+     * v2.0.8：追加前先判轮转（锁内判、锁内写；enqueueWrite 的 2s 兜底
+     * 直写路径也走这里，同样受锁保护）。 */
     private static void appendIndexBytes(byte[] bytes) throws Exception {
-        try (FileOutputStream out = new FileOutputStream(INDEX, true)) {
-            out.write(bytes);
+        synchronized (CaptureStore.class) {
+            rotateIndexIfNeededLocked();
+            try (FileOutputStream out = new FileOutputStream(INDEX, true)) {
+                out.write(bytes);
+            }
+            indexLineCount++;
+        }
+    }
+
+    /** 调用方已持有 CaptureStore.class 锁。超限时把当前索引重命名归档，
+     * 下一次追加即新建空索引。重命名失败时不抛错、不丢记录（继续追加）。 */
+    private static void rotateIndexIfNeededLocked() {
+        try {
+            if (!INDEX.exists()) {
+                return;
+            }
+            if (indexLineCount < INDEX_MAX_LINES && INDEX.length() < INDEX_MAX_BYTES) {
+                return;
+            }
+            String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
+                    .format(new Date());
+            File archived = new File(DIR, "index-" + stamp + ".jsonl");
+            if (INDEX.renameTo(archived)) {
+                indexLineCount = 0;
+            }
+        } catch (Throwable ignored) {
+            // 轮转失败不影响写盘：继续往当前索引追加
         }
     }
 
     private static final Set<String> seenMd5 = new HashSet<>();
     private static final Map<String, Long> lastTrigger = new HashMap<>();
-    private static boolean indexLoaded = false;
+    /** 写盘线程重建完 seenMd5 后置位；capture() 的去重检查先等它
+     * （v2.0.8 §2.2 方案 b）。volatile：等待方在锁外读。 */
+    private static volatile boolean indexLoaded = false;
+
+    /** v2.0.8 §2.2 去重修复，选方案 (b)：
+     *
+     * 根因：capture() 在 synchronized 里查 seenMd5，但不等 indexLoaded
+     * 置位——writerInit() 在写盘线程首次动作时才从索引重建 seenMd5，
+     * 重建完成前到达的 capture() 查的是空集，重复的就漏进来了
+     * （同一 MD5 在单份索引里出现 57 次）。
+     *
+     * 为什么不选 (a)：(a) 的“enqueueWrite 在 indexLoaded 置位前阻塞”
+     * 拦不住重复——capture() 查 seenMd5 在先、enqueueWrite 在后，
+     * 等 enqueue 时去重决定早已做出，重复记录照样入队。(a) 只有把
+     * 检查本身也挪到等待之后才有效，那正是 (b)。
+     * 为什么不选 (c)：sidecar 要多维护一份去重集文件（写时序、损坏、
+     * 与索引不一致时以谁为准），比等一次重建复杂，且解决不了
+     * “重建完成前到达的调用”本身。
+     *
+     * (b) 的做法：capture() 在进锁查 seenMd5 之前先等 indexLoaded
+     * 置位；2 秒超时兜底，超时后放行、不丢记录。等待在锁外做（写盘
+     * 线程置位 indexLoaded 需要进同一把锁，锁内等会死锁）。 */
+    private static final long INDEX_LOAD_WAIT_TIMEOUT_MS = 2000;
+    private static final long INDEX_LOAD_WAIT_STEP_MS = 10;
+
+    /** 在锁外等写盘线程重建完 seenMd5；已置位时立即返回，超时后放行。 */
+    private static void awaitIndexLoaded() {
+        if (indexLoaded) {
+            return;
+        }
+        ensureWriterStarted(); // 没启动写盘线程就永远等不到置位
+        long waitedMs = 0;
+        while (!indexLoaded && waitedMs < INDEX_LOAD_WAIT_TIMEOUT_MS) {
+            try {
+                Thread.sleep(INDEX_LOAD_WAIT_STEP_MS);
+            } catch (InterruptedException e) {
+                break;
+            }
+            waitedMs += INDEX_LOAD_WAIT_STEP_MS;
+        }
+    }
 
     /**
      * 系统当前时区（自动跟随手机设置，不写死）：读 persist.sys.timezone，
@@ -357,13 +459,18 @@ public final class CaptureStore {
     }
 
     /** Capture raw bytes (from p01.b / getModuleBytecode / execute).
-     * v2.0.2：调用线程只做内存里的事（md5/去重/文件名/index 行），写盘走后台队列。 */
+     * v2.0.2：调用线程只做内存里的事（md5/去重/文件名/index 行），写盘走后台队列。
+     * v2.0.8：去重检查前先等 indexLoaded（方案 b，见 awaitIndexLoaded）；
+     * 新 bin（kind="bin"）记入 index 后调 RepoUploader.onNewBin（§6.4）。 */
     public static void capture(String hook, String name, byte[] data) {
         if (data == null || data.length == 0 || !isWithinWindow()) {
             return;
         }
+        awaitIndexLoaded();
         File file;
         byte[] indexBytes;
+        boolean isNewBin = false;
+        String newBinMd5 = null;
         synchronized (CaptureStore.class) {
             try {
                 String md5 = md5Hex(data);
@@ -382,6 +489,10 @@ public final class CaptureStore {
                 file = new File(DIR, fileName);
                 dirBytes += data.length + indexBytes.length;
                 seenMd5.add(md5);
+                if (!text) {
+                    isNewBin = true;
+                    newBinMd5 = md5;
+                }
                 capacityWarned = false;
             } catch (Throwable t) {
                 HookEntry.log("capture failed (" + hook + "): " + t);
@@ -389,6 +500,55 @@ public final class CaptureStore {
             }
         }
         enqueueWrite(file, data, indexBytes);
+        if (isNewBin) {
+            // v2.0.8 §6.4：仅 kind="bin" 的新条目触发上传；RepoUploader
+            // 内部自己开后台线程，这里只管调，任何异常不得影响抓取/写盘。
+            try {
+                RepoUploader.onNewBin(file, name, xrVersion(), newBinMd5);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** XR 应用的 versionName（只用于新 bin 上传的文件名标注，见 §6.2）。
+     * 代码库里没有现成的 XR 版本获取方式（"3.7.6" 只以字面量出现在注释
+     * 里），所以用 PackageManager 读 XR 应用的 versionName；读不到时
+     * fallback "3.7.6"。
+     * 读法：经 ActivityThread.currentApplication()（反射，不依赖
+     * Hidden API 的编译期引用）拿 Application，再调 PackageManager。
+     * 两个进程都可用：hook 进程（支付宝内）与模块 App 进程都能查到
+     * 已安装的 XR 包。结果缓存，只读一次。
+     * 包名已核实：xr-3.7.6.apk（aapt2：name='com.leo.xposed.xradiant'
+     * versionCode='11408' versionName='3.7.6'）；之前误写成支付宝包名
+     * 会读到支付宝的 versionName，2026-12-04 集成时修正。
+     * TODO: 若 XR 改包名或 versionName 规则变化，这里 fallback 的
+     * "3.7.6" 会过期——届时按实际版本更新该常量。 */
+    public static final String XR_PACKAGE = "com.leo.xposed.xradiant";
+    private static final String XR_VERSION_FALLBACK = "3.7.6";
+    private static String cachedXrVersion = null;
+
+    static String xrVersion() {
+        if (cachedXrVersion != null) {
+            return cachedXrVersion;
+        }
+        String v = null;
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object app = at.getMethod("currentApplication").invoke(null);
+            if (app != null) {
+                Object pm = app.getClass().getMethod("getPackageManager").invoke(app);
+                Object pi = pm.getClass()
+                        .getMethod("getPackageInfo", String.class, int.class)
+                        .invoke(pm, XR_PACKAGE, 0);
+                Object vn = pi.getClass().getField("versionName").get(pi);
+                if (vn instanceof String && !((String) vn).isEmpty()) {
+                    v = (String) vn;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        cachedXrVersion = v != null ? v : XR_VERSION_FALLBACK;
+        return cachedXrVersion;
     }
 
     /** Capture a String (from QuickJS compile/evaluate or decode helpers). */
@@ -802,6 +962,118 @@ public final class CaptureStore {
             return String.valueOf(v);
         }
         return "\"" + jsonEsc(String.valueOf(v)) + "\"";
+    }
+
+    // ---- 小程序/小游戏全通道抓包记录（v2.0.8，§1.4） ----
+    //
+    // 移植自 gr MiniProgramCaptureHook 的记录落点：gr 原样只调 Log.debug，
+    // 这里改为 CaptureStore 结构化记录——每条一个 JSON 文本文件 +
+    // index 里 kind="minihttp"、name="<方法> <URL>"、hook=传入的 hookName。
+    // 每条调用都是独立事件，不做 MD5 去重（与 RPC/Mtop 一致）。
+    // 请求与响应配对只在通道本身提供两侧时做（OkHttp peekBody、JSAPI 的
+    // DefaultBridgeCallback 响应配对、HttpURLConnection 的 Tee 流）；
+    // 只观测到一侧的，记观测到的一侧：无响应的一方传空串、status 传 -1，
+    // 不虚构状态码。响应体超过 64KB 时截断（沿用 gr 的
+    // MAX_BODY_CAPTURE=65536 语义）。全文存（与 RPC/Mtop 一致，不做脱敏、
+    // 不截断请求体）；量级只由容量上限控制。写盘走后台写盘器。
+
+    /** gr 的响应体上限（MAX_BODY_CAPTURE），单位：字符。 */
+    public static final int MAX_MINI_HTTP_BODY = 65536;
+
+    /**
+     * 记录一条小程序通道的 HTTP 调用：URL/方法/请求头/请求体 + 状态码/
+     * 响应体 + 通道名。index 里 kind="minihttp"、name="<方法> <URL>"、
+     * hook=传入的 hookName；tags 走现有 tagsFor。
+     * channel 取值：okhttp / okhttp_ws / ariver_ws / jsapi /
+     * h5transport / httpurlconnection / webview_js。
+     * status=-1 且 responseBody 为空串表示无响应（不虚构状态码）。
+     */
+    public static void captureMiniHttp(String url, String method,
+                                       org.json.JSONObject requestHeaders,
+                                       String requestBody, int status,
+                                       String responseBody, String channel,
+                                       String hookName) {
+        // 空 URL 也放行：无 URL 的 JSAPI/RPC 记录（SUB_RPC 的 op-only 记录、
+        // JSAPI_CTX 无 URL 时）url 为 ""，是合法记录（method 里是接口/op 名），
+        // 不能丢。miniHttpFileName 对空 host 已有 "minihttp" 兜底，name 为空 URL
+        // 时只取 method，不留尾空格。
+        if (url == null || !isWithinWindow()) {
+            return;
+        }
+        Object[] record;
+        synchronized (CaptureStore.class) {
+            record = buildMiniHttpRecordLocked(url, method, requestHeaders,
+                    requestBody, status, responseBody, channel, hookName);
+        }
+        if (record != null) {
+            enqueueWrite((File) record[0], (byte[]) record[1], (byte[]) record[2]);
+        }
+    }
+
+    /** 调用方已持有 CaptureStore.class 锁；只拼记录/算 md5/拼 index 行，
+     * 返回 {文件, 内容字节, index 行字节}（容量满时返回 null），写盘由
+     * 调用方在锁外丢进后台队列。 */
+    private static Object[] buildMiniHttpRecordLocked(String url, String method,
+                                                      org.json.JSONObject requestHeaders,
+                                                      String requestBody, int status,
+                                                      String responseBody, String channel,
+                                                      String hookName) {
+        try {
+            String resp = responseBody == null ? "" : responseBody;
+            if (resp.length() > MAX_MINI_HTTP_BODY) {
+                resp = resp.substring(0, MAX_MINI_HTTP_BODY);
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.append("{\"url\":\"").append(jsonEsc(url)).append("\"");
+            sb.append(",\"method\":\"").append(jsonEsc(method == null ? "" : method)).append("\"");
+            sb.append(",\"requestHeaders\":")
+                    .append(requestHeaders == null ? "{}" : requestHeaders.toString());
+            sb.append(",\"requestBody\":\"")
+                    .append(jsonEsc(requestBody == null ? "" : requestBody)).append("\"");
+            sb.append(",\"status\":").append(status);
+            sb.append(",\"responseBody\":\"").append(jsonEsc(resp)).append("\"");
+            sb.append(",\"channel\":\"").append(jsonEsc(channel == null ? "" : channel)).append("\"}");
+            byte[] data = sb.toString().getBytes(StandardCharsets.UTF_8);
+            if (!hasCapacity(data.length + 512)) {
+                onCapacityHit();
+                return null;
+            }
+            String md5 = md5Hex(data);
+            String fileName = miniHttpFileName(url);
+            String name = (method == null || method.isEmpty() ? "?" : method)
+                    + (url == null || url.isEmpty() ? "" : " " + url);
+            String hook = hookName == null || hookName.isEmpty() ? "minihttp" : hookName;
+            byte[] indexBytes = buildIndexLineBytes(hook, name, data.length,
+                    md5, "minihttp", fileName);
+            File file = new File(DIR, fileName);
+            dirBytes += data.length + indexBytes.length;
+            capacityWarned = false;
+            return new Object[]{file, data, indexBytes};
+        } catch (Throwable t) {
+            HookEntry.log("captureMiniHttp failed: " + t);
+            return null;
+        }
+    }
+
+    private static String miniHttpFileName(String url) {
+        String host = url;
+        int scheme = host.indexOf("://");
+        if (scheme >= 0) {
+            host = host.substring(scheme + 3);
+        }
+        int slash = host.indexOf('/');
+        if (slash >= 0) {
+            host = host.substring(0, slash);
+        }
+        host = host.replaceAll("[^A-Za-z0-9._-]+", "_");
+        if (host.length() > 40) {
+            host = host.substring(0, 40);
+        }
+        if (host.isEmpty()) {
+            host = "minihttp";
+        }
+        return "minihttp_" + host + "_" + RPC_TS.format(new Date())
+                + "_" + rpcSeq.incrementAndGet() + ".js";
     }
 
     // ---- xlightPlugin 调用记录（v1.7，v2.0 放开） ----
@@ -1388,14 +1660,75 @@ public final class CaptureStore {
     public static final String HOOK_XLIGHT = "xlight";
     public static final String HOOK_H5 = "h5";
     public static final String HOOK_TRIGGER = "trigger";
+    /** v2.0.8 新增大类：小程序（gr 小程序 hook 的 6 个通道）。 */
+    public static final String HOOK_MINI = "mini";
     public static final String[] HOOK_KEYS = {
-            HOOK_RPC, HOOK_MTOP, HOOK_SCRIPT, HOOK_HTTP, HOOK_XLIGHT, HOOK_H5, HOOK_TRIGGER};
+            HOOK_RPC, HOOK_MTOP, HOOK_SCRIPT, HOOK_HTTP, HOOK_XLIGHT, HOOK_H5,
+            HOOK_TRIGGER, HOOK_MINI};
     /** 勾选框上的中文名，与 HOOK_KEYS 一一对应。 */
     public static final String[] HOOK_LABELS = {
-            "RPC", "Mtop", "脚本", "厂商 HTTP", "xlight", "H5", "触发"};
+            "RPC", "Mtop", "脚本", "厂商 HTTP", "xlight", "H5", "触发", "小程序"};
     public static final File HOOKS_FILE = new File(DIR, "hooks.json");
     private static long hooksFileMtime = -2; // -2 = 从未读过
-    private static boolean[] hooksEnabled = {true, true, true, true, true, true, true};
+    private static boolean[] hooksEnabled = {true, true, true, true, true, true, true, true};
+
+    // ---- Hook 点模型（v2.0.8，§4.2/§4.3） ----
+    //
+    // 19 个点，分三级：Tier 1 核心 6 个、Tier 2 常用 9 个、Tier 3 备用 4 个。
+    // 默认开 15 个、关 4 个（Tier 3 全关）。顺序与 spec §4.2 的表一致，
+    // 所有点级数组都按此顺序对齐。
+    public static final String[] HOOK_POINT_KEYS = {
+            "nn4", "qj3", "qexec", "p01", "h25", "qce",
+            "ob", "mtop", "ii3", "xs1", "es1", "h5", "rj3",
+            "m_ok", "m_ws", "m_api", "m_h5", "m_huc", "m_js"};
+    /** 点级默认值：Tier 1/2 为 true，Tier 3（qexec/p01/h25/qce）为 false。 */
+    public static final boolean[] HOOK_POINT_DEFAULTS = {
+            true, true, false, false, false, false,
+            true, true, true, true, true, true, true,
+            true, true, true, true, true, true};
+    /** 1=核心 / 2=常用 / 3=备用，与 HOOK_POINT_KEYS 对齐。 */
+    public static final int[] HOOK_POINT_TIERS = {
+            1, 2, 3, 3, 3, 3,
+            1, 1, 1, 1, 1, 2, 2,
+            2, 2, 2, 2, 2, 2};
+    /** 点所属大类 key（HOOK_KEYS 里的值），与 HOOK_POINT_KEYS 对齐。 */
+    public static final String[] HOOK_POINT_CATEGORIES = {
+            HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT,
+            HOOK_RPC, HOOK_MTOP, HOOK_XLIGHT, HOOK_HTTP, HOOK_HTTP, HOOK_H5, HOOK_TRIGGER,
+            HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI};
+    /** 显示名（spec §4.2 表的 hook 点列），供 UI 用。 */
+    public static final String[] HOOK_POINT_NAMES = {
+            "nn4.f", "qj3.getModuleBytecode", "QuickJS.execute", "p01.b",
+            "h25.F / f14.H", "QuickJS compile / evaluate",
+            "ob.F", "MtopService.syncRequestFastJson", "ii3.call", "xs1.c", "es1",
+            "loadUrl / shouldInterceptRequest", "rj3.E",
+            "OkHttp HTTP / WS", "Ariver WS JSAPI", "JSAPI 网络与子进程 RPC",
+            "原生 H5 传输层", "HttpURLConnection", "页内 JS 注入"};
+    /** 用途说明（spec §4.2 表的用途说明列），供 UI 用。 */
+    public static final String[] HOOK_POINT_DESCS = {
+            "解密漏斗，抓完整模块/任务脚本字节码；唯一完整脚本来源",
+            "模块按名取字节码，模块加载入口",
+            "执行时传入的字节码；nn4 的下游复述，90% 与 nn4 逐字节相同",
+            "模块缓存字节；4/4 与 nn4 相同",
+            "解码字符串；2,102 条，96% 是噪声（类名/异常/URL/SQL）",
+            "源码文本；至今 0 条记录",
+            "XR 的共享 RPC 执行器，全部 XR RPC 的 op 与请求/响应",
+            "XR 的 Mtop 调用",
+            "xlight 插件调用（id=8），广告互动",
+            "XR 的厂商 HTTP 请求（gamesapi2 等）：URL、方法、请求体、请求头",
+            "厂商 HTTP 响应，与 xs1.c 配对",
+            "WebView 加载与拦截，只记 URL，不碰 body",
+            "任务触发日志",
+            "支付宝侧经 OkHttp 的流量，带请求/响应体",
+            "小程序 WS 的 JSAPI 调用与回调",
+            "小程序 JSAPI 的 request/上传/RPC 调用参数 + 响应",
+            "H5NetworkManager / HttpManager 等，请求/响应体",
+            "Unity / Cocos 原生 SDK 的 HTTP 请求/响应体",
+            "WebView 内 fetch / XHR / WebSocket 的请求体 + 响应体"};
+    /** 当前点级判定结果（loadHooksLocked 算好），与 HOOK_POINT_KEYS 对齐。 */
+    private static boolean[] hookPoints = HOOK_POINT_DEFAULTS.clone();
+    /** 文件里是否写了该点的点键（points 对象里有没有该键）。 */
+    private static boolean[] hookPointExplicit = new boolean[HOOK_POINT_KEYS.length];
 
     /** 某类 hook 是否启用：文件缺失/损坏/键缺失时一律 true（全量默认）。 */
     public static boolean isHookEnabled(String key) {
@@ -1410,38 +1743,172 @@ public final class CaptureStore {
         }
     }
 
-    /** UI 侧读取当前勾选：boolean[7]，顺序与 HOOK_KEYS 一致；文件缺失时全 true。 */
-    public static boolean[] readHookSettings() {
+    /**
+     * 某 hook 点是否启用（v2.0.8，§4.3 判定规则；结果由 loadHooksLocked
+     * 按规则预先算进 hookPoints，这里只查表）：
+     * ① 文件里有点键 → 用点键的值；
+     * ② 没有点键 → 该点所属大类的键值 AND 该点的 tier 默认值；
+     * ③ 大类键也没有 → tier 默认值（大类缺失时读作 true，true AND
+     * tier 默认值 = tier 默认值，与规则 ③ 同值）；
+     * ④ 文件缺失/损坏 → tier 默认值（大类全读作 true，同上）。
+     * 例外（§4.4 的验收要求压过规则 ③ 的字面读法）：mini 是 v2.0.8
+     * 新增大类，老文件里根本没有 mini 键；若按规则 ③ 把缺失的 mini
+     * 键读作 true，6 个小程序点会随升级悄悄全开，老“只抓脚本”文件
+     * 就不再是“只开 nn4.f + qj3”。所以文件存在、但没有 mini 键时，
+     * mini 大类读作 false（升级不悄悄开新功能）；文件缺失/损坏时
+     * 仍按规则 ④ 走 tier 默认值（新装机默认开，见 loadHooksLocked）。
+     * 关键情形：老文件只有 7 个大类键时，主应用“只抓脚本”配置
+     * （script:true 其余 false）解析出来仍是只开 nn4.f + qj3
+     * （qexec/p01/h25/qce 属脚本大类但 tier 默认关，所以仍关）。
+     */
+    public static boolean isHookPointEnabled(String pointKey) {
         synchronized (CaptureStore.class) {
             loadHooksLocked();
-            return hooksEnabled.clone();
+            for (int i = 0; i < HOOK_POINT_KEYS.length; i++) {
+                if (HOOK_POINT_KEYS[i].equals(pointKey)) {
+                    return hookPoints[i];
+                }
+            }
+            return true; // 未知点：放行
         }
     }
 
-    /** UI 侧保存勾选：立即写 hooks.json；本进程下次判定立即重读。 */
-    public static void saveHookSettings(boolean[] enabled) {
+    /** UI 侧读取当前点级勾选：boolean[19]，顺序与 HOOK_POINT_KEYS 一致。 */
+    public static boolean[] readHookPointSettings() {
+        synchronized (CaptureStore.class) {
+            loadHooksLocked();
+            return hookPoints.clone();
+        }
+    }
+
+    /** UI 侧保存点级勾选：立即写 hooks.json（同时写大类键与 points 对象，
+     * 保持老版本可读）；本进程下次判定立即重读。
+     * 大类键的写法：该大类任一点开着，大类键即为 true（OR）；新版本读
+     * 点时以 points 对象为准，大类键只供老版本与规则 ② 的回退用。 */
+    public static void saveHookPointSettings(boolean[] values) {
         synchronized (CaptureStore.class) {
             try {
                 ensureDir();
-                StringBuilder sb = new StringBuilder("{");
-                for (int i = 0; i < HOOK_KEYS.length; i++) {
-                    if (i > 0) {
-                        sb.append(',');
-                    }
-                    boolean v = enabled != null && i < enabled.length && enabled[i];
-                    sb.append('"').append(HOOK_KEYS[i]).append("\":").append(v);
+                boolean[] pts = new boolean[HOOK_POINT_KEYS.length];
+                for (int i = 0; i < pts.length; i++) {
+                    pts[i] = values != null && i < values.length && values[i];
                 }
-                sb.append('}');
-                writeFile(HOOKS_FILE, sb.toString().getBytes(StandardCharsets.UTF_8));
+                boolean[] cats = deriveCategoriesFromPoints(pts);
+                writeHooksFileLocked(cats, pts);
+                hooksEnabled = cats;
+                hookPoints = pts.clone();
+                boolean[] exp = new boolean[pts.length];
+                java.util.Arrays.fill(exp, true);
+                hookPointExplicit = exp;
                 hooksFileMtime = -2; // 强制下次重读
             } catch (Throwable ignored) {
             }
         }
     }
 
-    /** 各 Hook 类别已抓条数 int[7]，顺序同 HOOK_KEYS；供设置页勾选框标签用。
+    /** 点级值 → 大类值：大类任一点开着即为 true。 */
+    private static boolean[] deriveCategoriesFromPoints(boolean[] pts) {
+        boolean[] cats = new boolean[HOOK_KEYS.length];
+        for (int i = 0; i < HOOK_POINT_KEYS.length; i++) {
+            if (pts != null && i < pts.length && pts[i]) {
+                int c = categoryIndexForPoint(i);
+                if (c >= 0) {
+                    cats[c] = true;
+                }
+            }
+        }
+        return cats;
+    }
+
+    /** 点下标 → 其所属大类在 HOOK_KEYS 里的下标；找不到返回 -1。 */
+    private static int categoryIndexForPoint(int pointIdx) {
+        if (pointIdx < 0 || pointIdx >= HOOK_POINT_CATEGORIES.length) {
+            return -1;
+        }
+        String cat = HOOK_POINT_CATEGORIES[pointIdx];
+        for (int i = 0; i < HOOK_KEYS.length; i++) {
+            if (HOOK_KEYS[i].equals(cat)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /** UI 侧读取当前勾选：boolean[7]，顺序与旧 HOOK_KEYS 前 7 项一致；
+     * 文件缺失时全 true。v2.0.8：兼容入口，mini 位不在这 7 项里
+     * （读点级用 readHookPointSettings）。 */
+    public static boolean[] readHookSettings() {
+        synchronized (CaptureStore.class) {
+            loadHooksLocked();
+            boolean[] out = new boolean[7];
+            for (int i = 0; i < 7; i++) {
+                out[i] = hooksEnabled[i];
+            }
+            return out;
+        }
+    }
+
+    /** UI 侧保存勾选：立即写 hooks.json；本进程下次判定立即重读。
+     * v2.0.8：兼容入口，内部转调点级实现——按 §4.3 规则 ② 把 7 个大类
+     * 值派生为 19 个点值（大类值 AND tier 默认值），再与大类键一起写入；
+     * 第 8 个大类 mini 旧入口没有，写 true（默认开）。 */
+    public static void saveHookSettings(boolean[] enabled) {
+        synchronized (CaptureStore.class) {
+            try {
+                ensureDir();
+                boolean[] cats = new boolean[HOOK_KEYS.length];
+                for (int i = 0; i < cats.length; i++) {
+                    if (i < 7) {
+                        cats[i] = enabled != null && i < enabled.length && enabled[i];
+                    } else {
+                        cats[i] = true; // mini：旧入口没有，默认 true
+                    }
+                }
+                boolean[] pts = new boolean[HOOK_POINT_KEYS.length];
+                for (int i = 0; i < pts.length; i++) {
+                    int c = categoryIndexForPoint(i);
+                    pts[i] = c >= 0 && cats[c] && HOOK_POINT_DEFAULTS[i];
+                }
+                writeHooksFileLocked(cats, pts);
+                hooksEnabled = cats;
+                hookPoints = pts.clone();
+                boolean[] exp = new boolean[pts.length];
+                java.util.Arrays.fill(exp, true);
+                hookPointExplicit = exp;
+                hooksFileMtime = -2; // 强制下次重读
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** 调用方已持有 CaptureStore.class 锁。写 hooks.json：8 个大类键 +
+     * points 对象（19 个点键），一次写完。 */
+    private static void writeHooksFileLocked(boolean[] cats, boolean[] pts)
+            throws Exception {
+        StringBuilder sb = new StringBuilder("{");
+        for (int i = 0; i < HOOK_KEYS.length; i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append('"').append(HOOK_KEYS[i]).append("\":")
+                    .append(cats != null && i < cats.length && cats[i]);
+        }
+        sb.append(",\"points\":{");
+        for (int i = 0; i < HOOK_POINT_KEYS.length; i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append('"').append(HOOK_POINT_KEYS[i]).append("\":")
+                    .append(pts != null && i < pts.length && pts[i]);
+        }
+        sb.append("}}");
+        writeFile(HOOKS_FILE, sb.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** 各 Hook 类别已抓条数 int[8]，顺序同 HOOK_KEYS；供设置页勾选框标签用。
      * 口径与 MainActivity 的列表一致：index 有记录但文件已不存在的不算；
-     * 目录里没进 index 的文件按后缀归类（.dis.txt→dis，.js→js，.bin→bin）。 */
+     * 目录里没进 index 的文件按后缀归类（.dis.txt→dis，.js→js，.bin→bin），
+     * 其中 minihttp_*.js 归 mini（第 8 位）；v2.0.8：kind="minihttp" 记入 mini 位。 */
     public static int[] countHookCategories() {
         int[] counts = new int[HOOK_KEYS.length];
         Set<String> indexed = new HashSet<>();
@@ -1482,6 +1949,8 @@ public final class CaptureStore {
                 String kind;
                 if (n.endsWith(".dis.txt")) {
                     kind = "dis";
+                } else if (n.startsWith("minihttp_") && n.endsWith(".js")) {
+                    kind = "minihttp";
                 } else if (n.endsWith(".js")) {
                     kind = "js";
                 } else if (n.endsWith(".bin")) {
@@ -1496,6 +1965,103 @@ public final class CaptureStore {
             }
         }
         return counts;
+    }
+
+    /** 各 hook 点已抓条数 int[19]，顺序同 HOOK_POINT_KEYS；供新配置页用。
+     * 口径：index 里 hook 字段等于该点 hook 名的记入该点（只读当前索引，
+     * 不做文件存在性校验，与 countHookCategories 的文件校验口径不同——
+     * 点级计数只关心“该 hook 触发过几次”，文件在不在不影响）。
+     * 特殊映射（index 的 hook 字段写法与点 key 不完全相同）：
+     * h25 点同时认 "h25.F" 与 "f14.H"；qce 点认 "QuickJS.compile" 与
+     * "QuickJS.evaluate"；ii3 点认 captureXlight 写死的 "xlightPlugin"；
+     * h5 点认 captureH5 写死的 "H5"；m_* 点认 hook 为同名点 key 的
+     * minihttp 记录（kind 须为 "minihttp"）。
+     * es1 的说明：请求与响应共用一条 http 记录（hook 均为 "xs1.c"，
+     * kind="http"，index 里没有状态字段可区分），严格按 hook 相等则
+     * es1 恒为 0；这里把同一条 http 记录同时计入 xs1 与 es1——每条
+     * 完整记录都是一次 xs1 请求 + 一次 es1 响应配对的结果，两点计数
+     * 相等即表示配对完整。 */
+    public static int[] countHookPoints() {
+        int[] counts = new int[HOOK_POINT_KEYS.length];
+        File index = new File(DIR, "index.jsonl");
+        if (!index.exists()) {
+            return counts;
+        }
+        try (BufferedReader r = new BufferedReader(
+                new InputStreamReader(new FileInputStream(index), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                line = line.trim();
+                if (line.isEmpty()) {
+                    continue;
+                }
+                String hook = extractStringField(line, "hook");
+                if (hook == null || hook.isEmpty()) {
+                    continue;
+                }
+                String kind = extractStringField(line, "kind");
+                for (int i = 0; i < HOOK_POINT_KEYS.length; i++) {
+                    if (hookMatchesPoint(hook, kind, i)) {
+                        counts[i]++;
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return counts;
+    }
+
+    /** index 里一条记录的 hook/kind 是否属于第 pointIdx 个点。 */
+    private static boolean hookMatchesPoint(String hook, String kind, int pointIdx) {
+        String key = HOOK_POINT_KEYS[pointIdx];
+        if (key.startsWith("m_")) {
+            // 小程序点：hook 为同名点 key 的 minihttp 记录
+            return "minihttp".equals(kind) && key.equals(hook);
+        }
+        if ("h25".equals(key)) {
+            return "h25.F".equals(hook) || "f14.H".equals(hook)
+                    || "h25".equals(hook) || "f14".equals(hook);
+        }
+        if ("qce".equals(key)) {
+            return "QuickJS.compile".equals(hook) || "QuickJS.evaluate".equals(hook);
+        }
+        if ("ii3".equals(key)) {
+            return "xlightPlugin".equals(hook);
+        }
+        if ("h5".equals(key)) {
+            return "H5".equals(hook);
+        }
+        if ("es1".equals(key)) {
+            // 与 xs1 共享同一条 http 记录（见 countHookPoints 注释）
+            return "xs1.c".equals(hook) && "http".equals(kind);
+        }
+        if ("xs1".equals(key)) {
+            return "xs1.c".equals(hook) && "http".equals(kind);
+        }
+        // 其余点：hook 名即 HOOK_POINT_NAMES 对应的 index 写法
+        if ("nn4".equals(key)) {
+            return "nn4.f".equals(hook);
+        }
+        if ("qj3".equals(key)) {
+            return "qj3.getModuleBytecode".equals(hook);
+        }
+        if ("qexec".equals(key)) {
+            return "QuickJS.execute".equals(hook);
+        }
+        if ("p01".equals(key)) {
+            return "p01.b".equals(hook);
+        }
+        if ("ob".equals(key)) {
+            return "ob.F".equals(hook);
+        }
+        if ("mtop".equals(key)) {
+            return "Mtop.syncRequestFastJson".equals(hook);
+        }
+        if ("rj3".equals(key)) {
+            return "rj3.E".equals(hook);
+        }
+        return false;
     }
 
     /** kind → Hook 类别下标；脚本类 kind（js/bin/dis）都算“脚本”。 */
@@ -1521,11 +2087,15 @@ public final class CaptureStore {
         if ("trigger".equals(kind)) {
             return 6;
         }
+        if ("minihttp".equals(kind)) {
+            return 7;
+        }
         return -1;
     }
 
-    /** 取一行 JSON 里的字符串字段；取不到返回 null。 */
-    private static String extractStringField(String json, String key) {
+    /** 取一行 JSON 里的字符串字段；取不到返回 null。
+     * v2.0.8：改为包内可见，供 MainActivity 的 P0-2 字段抽取复用。 */
+    static String extractStringField(String json, String key) {
         try {
             String needle = "\"" + key + "\"";
             int i = json.indexOf(needle);
@@ -1550,27 +2120,114 @@ public final class CaptureStore {
         }
     }
 
-    /** 文件 mtime 未变时不解析；文件缺失/损坏时回到全 true。 */
+    /** 文件 mtime 未变时不解析；文件缺失/损坏时回到全 true（大类）与
+     * tier 默认值（点级）。v2.0.8：同时解析 points 对象，按 §4.3 规则
+     * 预先算好 hookPoints（isHookPointEnabled 只查表）。
+     * 注意 "mtop" 既是大类键又是点键：大类值只从 points 对象之前的
+     * 部分取（jsonBeforePoints），点值只从 points 对象内取，两边
+     * 互不串——否则新文件 {"mtop":false,"points":{"mtop":true}} 会
+     * 把点值误读成大类值。 */
     private static void loadHooksLocked() {
         long mtime = HOOKS_FILE.exists() ? HOOKS_FILE.lastModified() : -1;
         if (mtime == hooksFileMtime) {
             return;
         }
         hooksFileMtime = mtime;
-        boolean[] def = {true, true, true, true, true, true, true};
+        boolean[] def = {true, true, true, true, true, true, true, true};
         if (mtime < 0) {
             hooksEnabled = def;
+            resetHookPointsToDefaults();
             return;
         }
         try {
             String json = new String(readAllBytes(HOOKS_FILE), StandardCharsets.UTF_8);
+            String headJson = jsonBeforePoints(json);
             boolean[] v = new boolean[HOOK_KEYS.length];
             for (int i = 0; i < HOOK_KEYS.length; i++) {
-                v[i] = extractBool(json, HOOK_KEYS[i], true);
+                v[i] = extractBool(headJson, HOOK_KEYS[i], true);
+            }
+            // v2.0.8：mini 是新大类；文件存在、但没有 mini 键时 mini 读作
+            // false（见 isHookPointEnabled 注释里的例外：升级不悄悄开新功能，
+            // §4.4 要求老“只抓脚本”文件升级后仍只开 nn4.f + qj3）。
+            // 文件缺失/损坏时走上面的全 true（规则 ④，新装机默认开）。
+            if (headJson.indexOf("\"" + HOOK_MINI + "\"") < 0) {
+                v[HOOK_KEYS.length - 1] = false;
             }
             hooksEnabled = v;
+            parseHookPointsLocked(json);
         } catch (Throwable ignored) {
             hooksEnabled = def;
+            resetHookPointsToDefaults();
+        }
+    }
+
+    /** 点级回到 tier 默认值（文件缺失/损坏时），explicit 全 false。 */
+    private static void resetHookPointsToDefaults() {
+        hookPoints = HOOK_POINT_DEFAULTS.clone();
+        hookPointExplicit = new boolean[HOOK_POINT_KEYS.length];
+    }
+
+    /** 按 §4.3 规则算 hookPoints：points 对象里有点键 → 用点键的值；
+     * 没有点键 → 大类值 AND tier 默认值（大类缺失读作 true，即 tier 默认值）。 */
+    private static void parseHookPointsLocked(String json) {
+        String pointsJson = extractObjectField(json, "points");
+        boolean[] pts = new boolean[HOOK_POINT_KEYS.length];
+        boolean[] exp = new boolean[HOOK_POINT_KEYS.length];
+        for (int i = 0; i < HOOK_POINT_KEYS.length; i++) {
+            if (pointsJson != null
+                    && pointsJson.indexOf("\"" + HOOK_POINT_KEYS[i] + "\"") >= 0) {
+                exp[i] = true;
+                pts[i] = extractBool(pointsJson, HOOK_POINT_KEYS[i],
+                        HOOK_POINT_DEFAULTS[i]);
+            } else {
+                exp[i] = false;
+                int c = categoryIndexForPoint(i);
+                boolean cat = c >= 0 && c < hooksEnabled.length && hooksEnabled[c];
+                pts[i] = cat && HOOK_POINT_DEFAULTS[i];
+            }
+        }
+        hookPoints = pts;
+        hookPointExplicit = exp;
+    }
+
+    /** 取 JSON 里 "points" 之前（不含）的部分，供大类键解析用。 */
+    private static String jsonBeforePoints(String json) {
+        int i = json.indexOf("\"points\"");
+        return i >= 0 ? json.substring(0, i) : json;
+    }
+
+    /** 取 JSON 里 key 对应的 {...} 对象子串（含花括号）；取不到返回 null。
+     * 花括号按深度配对（points 对象里只有布尔值，不用处理字符串内括号）。 */
+    private static String extractObjectField(String json, String key) {
+        try {
+            String needle = "\"" + key + "\"";
+            int i = json.indexOf(needle);
+            if (i < 0) {
+                return null;
+            }
+            int c = json.indexOf(':', i + needle.length());
+            if (c < 0) {
+                return null;
+            }
+            int open = json.indexOf('{', c + 1);
+            if (open < 0) {
+                return null;
+            }
+            int depth = 0;
+            for (int j = open; j < json.length(); j++) {
+                char ch = json.charAt(j);
+                if (ch == '{') {
+                    depth++;
+                } else if (ch == '}') {
+                    depth--;
+                    if (depth == 0) {
+                        return json.substring(open, j + 1);
+                    }
+                }
+            }
+            return null;
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
@@ -1675,7 +2332,8 @@ public final class CaptureStore {
         }
     }
 
-    private static String extractField(String json, String key) {
+    /** v2.0.8：改为包内可见，供 MainActivity 的 P0-2 字段抽取复用。 */
+    static String extractField(String json, String key) {
         String needle = "\"" + key + "\":\"";
         int i = json.indexOf(needle);
         if (i < 0) {
