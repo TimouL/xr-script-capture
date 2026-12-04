@@ -18,8 +18,7 @@ import android.widget.TextView;
 import android.widget.TimePicker;
 import android.widget.Toast;
 
-import com.google.android.material.card.MaterialCardView;
-import com.google.android.material.switchmaterial.SwitchMaterial;
+import androidx.cardview.widget.CardView;
 
 /** 设置页（v2.0.8）：Hook 配置成分层配置页——大类卡片（MaterialCardView，
  * 圆角 12dp）下面展开 19 个 hook 点，每点一行 SwitchMaterial 开关 +
@@ -56,7 +55,7 @@ public class SettingsActivity extends Activity {
     private final Object countLock = new Object();
     /** 后台读回来的设置只在用户没有新改动时才应用（防覆盖刚点的开关）。 */
     private int hookEditSeq;
-    private SwitchMaterial[] pointSwitches = new SwitchMaterial[0];
+    private Switch[] pointSwitches = new Switch[0];
     private TextView[] pointDescViews = new TextView[0];
     private TextView[] categoryCountViews = new TextView[0];
     private TextView[] categoryArrowViews = new TextView[0];
@@ -288,7 +287,7 @@ public class SettingsActivity extends Activity {
         LinearLayout container = findViewById(R.id.hook_cards);
         container.removeAllViews();
         int n = CaptureStore.HOOK_POINT_KEYS.length;
-        pointSwitches = new SwitchMaterial[n];
+        pointSwitches = new Switch[n];
         pointDescViews = new TextView[n];
         categoryOfPoint = new int[n];
         categoryCardOfPoint = new int[n];
@@ -318,7 +317,7 @@ public class SettingsActivity extends Activity {
         for (int c = 0; c < catOrder.size(); c++) {
             final int catIdx = c;
             int cat = catOrder.get(c);
-            MaterialCardView card = new MaterialCardView(this);
+            CardView card = new CardView(this);
             LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -401,7 +400,7 @@ public class SettingsActivity extends Activity {
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(0, dp(6), 0, dp(6));
 
-        SwitchMaterial sw = new SwitchMaterial(this);
+        Switch sw = new Switch(this);
         sw.setChecked(idx < pointEnabled.length && pointEnabled[idx]);
         sw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
