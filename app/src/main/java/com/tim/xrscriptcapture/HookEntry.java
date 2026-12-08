@@ -558,7 +558,9 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                     }
                     if (missing.length() > 0) {
                         log("still not loaded after retries: " + missing);
-                        // 诊断：重试跑完仍没装上的点就是红灯（已断开）。
+                        // 诊断（v2.0.14）：红灯只给“装过但失败”的点（当前黄灯）。
+                        // 从没加载过的点（灰灯）保持灰灯“未加载”，不标红——XR 类是
+                        // 懒加载，120 秒内没走到那条路很正常，不是断开。
                         for (String name : TARGETS) {
                             if (!hooked.contains(name)) {
                                 String cat = categoryForClass(name);
@@ -574,7 +576,9 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                                         && !CaptureStore.isHookPointEnabled("qce")) {
                                     continue;
                                 }
-                                if (point != null) {
+                                if (point != null
+                                        && CaptureStore.getHookPointState(point)
+                                                == CaptureStore.HOOK_STATE_YELLOW) {
                                     CaptureStore.setHookPointState(point,
                                             CaptureStore.HOOK_STATE_RED,
                                             "not loaded after retries");
@@ -584,7 +588,9 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                     } else {
                         log("all target classes hooked");
                     }
-                    if (!mtopHooked) {
+                    if (!mtopHooked
+                            && CaptureStore.getHookPointState("mtop")
+                                    == CaptureStore.HOOK_STATE_YELLOW) {
                         log("Mtop hook still not installed after retries "
                                 + "(MtopService not resolvable in this process)");
                         CaptureStore.setHookPointState("mtop", CaptureStore.HOOK_STATE_RED,

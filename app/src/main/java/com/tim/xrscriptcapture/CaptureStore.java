@@ -1862,6 +1862,18 @@ public final class CaptureStore {
         }
     }
 
+    /** hook 进程调用：读某点当前状态（没上报过返回灰灯）。v2.0.14：重试收尾
+     * 标红前用它判断——只有黄灯（装过但失败）才标红，从没加载过的保持灰灯。 */
+    public static int getHookPointState(String pointKey) {
+        if (pointKey == null || pointKey.isEmpty()) {
+            return HOOK_STATE_GRAY;
+        }
+        synchronized (CaptureStore.class) {
+            int[] st = hookPointStates.get(pointKey);
+            return st == null ? HOOK_STATE_GRAY : st[0];
+        }
+    }
+
     /** 把内存里的点状态写成 hook_status.json（调用方持有锁）。 */
     private static void writeHookStatusLocked() {
         try {

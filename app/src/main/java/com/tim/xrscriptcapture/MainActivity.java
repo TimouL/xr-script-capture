@@ -297,6 +297,15 @@ public class MainActivity extends Activity {
         }
         setContentView(R.layout.activity_main);
 
+        // v2.0.14：左上角标题带版本号（XR脚本抓取 v2.0.14），一眼看出装的是哪个版本。
+        try {
+            android.widget.TextView titleView = findViewById(R.id.title_text);
+            if (titleView != null) {
+                titleView.setText("XR脚本抓取 v" + BuildConfig.VERSION_NAME);
+            }
+        } catch (Throwable ignored) {
+        }
+
         hintView = findViewById(R.id.hint);
         diagView = findViewById(R.id.diag);
         diagView.setMovementMethod(new android.text.method.ScrollingMovementMethod());
