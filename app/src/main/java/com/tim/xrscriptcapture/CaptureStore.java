@@ -885,6 +885,44 @@ public final class CaptureStore {
         }
     }
 
+    /** ri3.call 响应（v2.0.16）：afterHookedMethod 取返回值（响应体字符串）落盘。
+     * 文件名 ri3_<方法>_resp_<时间>_<序号>.js，与请求文件只差 _resp 后缀、序号+1，
+     * 时间基本相同，可一一对上。内容 {"discriminator":N,"method":"...","response":"..."}。 */
+    public static void noteRi3Response(int discriminator, String methodName,
+                                      String responseText) {
+        if (!isWithinWindow()) {
+            return;
+        }
+        try {
+            StringBuilder sb = new StringBuilder();
+            sb.append("{\"discriminator\":").append(discriminator);
+            sb.append(",\"method\":\"").append(jsonEsc(methodName == null ? "" : methodName)).append("\"");
+            sb.append(",\"response\":\"").append(jsonEsc(responseText == null ? "" : responseText)).append("\"");
+            sb.append("}");
+            byte[] data = sb.toString().getBytes(StandardCharsets.UTF_8);
+            synchronized (CaptureStore.class) {
+                if (!hasCapacity(data.length + 512)) {
+                    onCapacityHit();
+                    return;
+                }
+                String md5 = md5Hex(data);
+                String safeMethod = (methodName == null || methodName.isEmpty())
+                        ? "ri3" : methodName.replaceAll("[^A-Za-z0-9._-]+", "_");
+                String fileName = "ri3_" + safeMethod + "_resp_"
+                        + RPC_TS.format(new Date())
+                        + "_" + rpcSeq.incrementAndGet() + ".js";
+                byte[] indexBytes = buildIndexLineBytes("ri3.call",
+                        "ri3 " + methodName + " resp", data.length, md5, "http", fileName);
+                File file = new File(DIR, fileName);
+                dirBytes += data.length + indexBytes.length;
+                capacityWarned = false;
+                enqueueWrite(file, data, indexBytes);
+            }
+        } catch (Throwable t) {
+            HookEntry.log("noteRi3Response failed: " + t);
+        }
+    }
+
     /** 调用方已持有 CaptureStore.class 锁；只拼记录/算 md5/拼 index 行，
      * 返回 {文件, 内容字节, index 行字节}（容量满时返回 null），写盘由
      * 调用方在锁外丢进后台队列。status=-1 表示请求发出后没等到响应

@@ -1203,12 +1203,17 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         }
     }
 
-    /** ri3.call(Object[])（v2.0.9）：JS 的 Http.get/post/postForm/
+    /** ri3.call(Object[])（v2.0.9，v2.0.16 加响应）：JS 的 Http.get/post/postForm/
      * exchange 的原生入口。a 字段是方法区分码（反汇编 + h25_decode 实证：
      * 3=GET_ASSIST_LIST，4=postJson，5=put，6=postForm，7=post，8=get，
-     * 9=exchange）。只记 before（JS 层调用意图：区分码 + 原始参数），
-     * 不等返回值；响应仍由 es1 抓。参数不强行解析（sb/bj3 构造器内部
-     * 才拆 objArr），原样字符串化后截断，URL/请求体肉眼可见即可。 */
+     * 9=exchange）。before 记请求（JS 层调用意图：区分码 + 原始参数）；
+     * after 记响应——ri3.call 经 rj3.O → ow3.L 同步跑完任务取结果返回，
+     * 返回值就是响应体字符串（sb 任务里 xs1.e() 取 c13 + eq1.F() 执行，
+     * 响应经 Q() 取出）。响应文件与请求文件同方法名、只差 _resp 后缀、
+     * 序号+1，时间基本相同，可一一对上。xs1.c 不在厂商上报路径上（走
+     * xs1.e()+eq1.F()），故响应不挂 xs1，挂 ri3.call 返回值。
+     * 参数不强行解析（sb/bj3 构造器内部才拆 objArr），原样字符串化后截断，
+     * URL/请求体/响应体肉眼可见即可。 */
     private static void hookRi3(final Class<?> clazz) {
         try {
             XposedHelpers.findAndHookMethod(clazz, "call", Object[].class,
@@ -1216,27 +1221,8 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
                             try {
-                                int disc = -1;
-                                try {
-                                    java.lang.reflect.Field f =
-                                            findField(param.thisObject.getClass(), "a");
-                                    Object v = f.get(param.thisObject);
-                                    if (v instanceof Number) {
-                                        disc = ((Number) v).intValue();
-                                    }
-                                } catch (Throwable ignored) {
-                                }
-                                String methodName;
-                                switch (disc) {
-                                    case 3: methodName = "GET_ASSIST_LIST"; break;
-                                    case 4: methodName = "postJson"; break;
-                                    case 5: methodName = "put"; break;
-                                    case 6: methodName = "postForm"; break;
-                                    case 7: methodName = "post"; break;
-                                    case 8: methodName = "get"; break;
-                                    case 9: methodName = "exchange"; break;
-                                    default: methodName = "id_" + disc; break;
-                                }
+                                int disc = ri3Disc(param);
+                                String methodName = ri3MethodName(disc);
                                 Object[] args = (Object[]) param.args[0];
                                 StringBuilder sb = new StringBuilder();
                                 if (args != null) {
@@ -1260,11 +1246,59 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                             } catch (Throwable ignored) {
                             }
                         }
+
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                int disc = ri3Disc(param);
+                                String methodName = ri3MethodName(disc);
+                                String resp;
+                                try {
+                                    Object r = param.getResult();
+                                    resp = r == null ? "<null>" : String.valueOf(r);
+                                } catch (Throwable t) {
+                                    resp = "<unprintable: " + t + ">";
+                                }
+                                if (resp != null && resp.length() > 4000) {
+                                    resp = resp.substring(0, 4000) + "…(truncated)";
+                                }
+                                CaptureStore.noteRi3Response(disc, methodName, resp);
+                            } catch (Throwable ignored) {
+                            }
+                        }
                     });
             log("hooked ri3.call (JS vendor HTTP bridge capture)");
         } catch (Throwable t) {
             log("hook ri3.call failed: " + t);
             hooked.remove(CLS_RI3);
+        }
+    }
+
+    /** ri3.call 的方法区分码（this.a 字段）。 */
+    private static int ri3Disc(XC_MethodHook.MethodHookParam param) {
+        try {
+            java.lang.reflect.Field f =
+                    findField(param.thisObject.getClass(), "a");
+            Object v = f.get(param.thisObject);
+            if (v instanceof Number) {
+                return ((Number) v).intValue();
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1;
+    }
+
+    /** ri3 方法区分码 → 方法名（v2.0.9 的映射，before/after 共用）。 */
+    private static String ri3MethodName(int disc) {
+        switch (disc) {
+            case 3: return "GET_ASSIST_LIST";
+            case 4: return "postJson";
+            case 5: return "put";
+            case 6: return "postForm";
+            case 7: return "post";
+            case 8: return "get";
+            case 9: return "exchange";
+            default: return "id_" + disc;
         }
     }
 
