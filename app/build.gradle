@@ -6,12 +6,17 @@ android {
     namespace 'com.tim.xrscriptcapture'
     compileSdk 34
 
+    // v2.0.15：BuildConfig 默认不生成（AGP 8+），标题要读 VERSION_NAME 必须开。
+    buildFeatures {
+        buildConfig = true
+    }
+
     defaultConfig {
         applicationId 'com.tim.xrscriptcapture'
         minSdk 28
         targetSdk 34
-        versionCode 25
-        versionName '2.0.14'
+        versionCode 26
+        versionName '2.0.15'
     }
 
     compileOptions {

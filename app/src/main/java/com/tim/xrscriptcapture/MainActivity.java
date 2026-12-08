@@ -297,7 +297,8 @@ public class MainActivity extends Activity {
         }
         setContentView(R.layout.activity_main);
 
-        // v2.0.14：左上角标题带版本号（XR脚本抓取 v2.0.14），一眼看出装的是哪个版本。
+        // v2.0.14：左上角标题带版本号（XR脚本抓取 v2.0.15），一眼看出装的是哪个版本。
+        // v2.0.15：BuildConfig 需在 build.gradle 开 buildFeatures 才会生成。
         try {
             android.widget.TextView titleView = findViewById(R.id.title_text);
             if (titleView != null) {
