@@ -22,12 +22,13 @@
             android:textSize="19sp"
             android:textStyle="bold" />
 
-        <Button
+        <ImageButton
             android:id="@+id/btn_restart_alipay"
             android:layout_width="48dp"
             android:layout_height="48dp"
-            android:text="↻"
-            android:textSize="18sp" />
+            android:src="@drawable/ic_restart"
+            android:background="?android:attr/selectableItemBackgroundBorderless"
+            android:contentDescription="重启支付宝" />
 
         <Button
             android:id="@+id/btn_settings"
@@ -181,6 +182,25 @@
             android:scrollbars="vertical"
             android:textSize="12sp"
             android:typeface="monospace"
+            android:visibility="gone" />
+
+        <!-- Hook 点图形化诊断（v2.0.10）：红/黄/绿/灰灯，按红→黄→绿→灰排序；
+             绿灯闪烁表示正常，灰灯不闪表示未启用。随诊断一起展开/收起。 -->
+        <TextView
+            android:id="@+id/hook_status_title"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="Hook 点"
+            android:textSize="12sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
+        <LinearLayout
+            android:id="@+id/hook_status_list"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
             android:visibility="gone" />
     </LinearLayout>
 

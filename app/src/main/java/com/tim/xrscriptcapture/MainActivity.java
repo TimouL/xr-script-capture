@@ -93,6 +93,12 @@ public class MainActivity extends Activity {
     private boolean diagExpanded;
     /** 当前诊断文本对应的摘要（reload 里算出）。 */
     private String diagSummary;
+    /** Hook 点图形化诊断（v2.0.10）：标题 + 灯列表，随诊断一起展开/收起。 */
+    private TextView hookStatusTitle;
+    private android.widget.LinearLayout hookStatusList;
+    /** 绿灯闪烁动画（v2.0.10）：每次重绘先停掉旧的，避免泄漏与叠加。 */
+    private final java.util.List<android.animation.ObjectAnimator> greenBlinkAnimators =
+            new ArrayList<>();
 
     /** 筛选栏（v2.0.7）：一行摘要，点开底部面板；面板里的选择先暂存，
      * 点“应用筛选”才生效。 */
@@ -289,10 +295,11 @@ public class MainActivity extends Activity {
         Button permBtn = findViewById(R.id.btn_perm);
 
         // 顶栏（v2.0.7）：重启支付宝 + 设置页入口。
+        // v2.0.9：重启先弹确认框，确认后才执行（电源图标 + 确认框，不再像刷新）。
         findViewById(R.id.btn_restart_alipay).setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                restartAlipay();
+                confirmRestartAlipay();
             }
         });
         findViewById(R.id.btn_settings).setOnClickListener(new View.OnClickListener() {
@@ -308,12 +315,20 @@ public class MainActivity extends Activity {
         statLast = findViewById(R.id.stat_last);
         statState = findViewById(R.id.stat_state);
         diagHint = findViewById(R.id.diag_hint);
+        hookStatusTitle = findViewById(R.id.hook_status_title);
+        hookStatusList = findViewById(R.id.hook_status_list);
         diagView.setVisibility(View.GONE);
         findViewById(R.id.status_card).setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 diagExpanded = !diagExpanded;
                 diagView.setVisibility(diagExpanded ? View.VISIBLE : View.GONE);
+                if (hookStatusTitle != null) {
+                    hookStatusTitle.setVisibility(diagExpanded ? View.VISIBLE : View.GONE);
+                }
+                if (hookStatusList != null) {
+                    hookStatusList.setVisibility(diagExpanded ? View.VISIBLE : View.GONE);
+                }
                 updateDiagHint();
             }
         });
@@ -436,6 +451,14 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         destroyed = true;
         loadGeneration++; // 让已在跑的后台加载回主线程时丢弃结果
+        // 停掉绿灯闪烁动画，避免泄漏。
+        for (android.animation.ObjectAnimator a : greenBlinkAnimators) {
+            try {
+                a.cancel();
+            } catch (Throwable ignored) {
+            }
+        }
+        greenBlinkAnimators.clear();
         super.onDestroy();
     }
 
@@ -661,6 +684,8 @@ public class MainActivity extends Activity {
                             }
                         }
                         diagView.setText(diag);
+                        // Hook 点图形化诊断（v2.0.10）：随每次刷新重绘。
+                        renderHookStatus();
                         // 诊断摘要（v2.0.6）：只看一行就知道正常与否，详情点状态卡展开。
                         if (!res.dirExists) {
                             diagSummary = "不正常（抓取目录不存在）";
@@ -853,6 +878,180 @@ public class MainActivity extends Activity {
             return;
         }
         diagHint.setText(diagExpanded ? "点一下收起诊断" : "点一下展开诊断");
+    }
+
+    /** Hook 点图形化诊断（v2.0.10）：读 hook_status.json，按红→黄→绿→灰
+     * 排序渲染。绿灯闪烁（alpha 动画），红/黄/灰常亮。文件不存在时只显示
+     * 一行提示（hook 进程还没写过状态，重启支付宝跑一轮 XR 任务后就有）。 */
+    private void renderHookStatus() {
+        if (hookStatusList == null) {
+            return;
+        }
+        // 停掉上一轮的绿灯动画，避免叠加与泄漏。
+        for (android.animation.ObjectAnimator a : greenBlinkAnimators) {
+            try {
+                a.cancel();
+            } catch (Throwable ignored) {
+            }
+        }
+        greenBlinkAnimators.clear();
+        hookStatusList.removeAllViews();
+
+        String json = CaptureStore.readHookStatusJson();
+        if (json == null || json.isEmpty()) {
+            android.widget.TextView hint = new android.widget.TextView(this);
+            hint.setText("暂无 Hook 点状态：重启支付宝、跑一轮 XR 任务后再点刷新。");
+            hint.setTextSize(12);
+            hint.setTextColor(0xFF888888);
+            hookStatusList.addView(hint);
+            return;
+        }
+
+        // 解析出每点的状态，拼成待渲染项。
+        java.util.List<HookStatusItem> items = new ArrayList<>();
+        try {
+            org.json.JSONObject root = new org.json.JSONObject(json);
+            org.json.JSONObject points = root.optJSONObject("points");
+            String[] keys = CaptureStore.HOOK_POINT_KEYS;
+            String[] names = CaptureStore.HOOK_POINT_NAMES;
+            String[] descs = CaptureStore.HOOK_POINT_DESCS;
+            for (int i = 0; i < keys.length; i++) {
+                int state = CaptureStore.HOOK_STATE_GRAY;
+                String detail = "";
+                if (points != null && points.has(keys[i])) {
+                    org.json.JSONObject p = points.optJSONObject(keys[i]);
+                    if (p != null) {
+                        state = p.optInt("state", CaptureStore.HOOK_STATE_GRAY);
+                        detail = p.optString("detail", "");
+                    }
+                }
+                // 没上报过的点按灰灯处理（未启用/未加载）。
+                items.add(new HookStatusItem(keys[i],
+                        i < names.length ? names[i] : keys[i],
+                        i < descs.length ? descs[i] : "",
+                        state, detail));
+            }
+        } catch (Throwable t) {
+            android.widget.TextView hint = new android.widget.TextView(this);
+            hint.setText("Hook 点状态解析失败：" + t.getMessage());
+            hint.setTextSize(12);
+            hint.setTextColor(0xFFB00020);
+            hookStatusList.addView(hint);
+            return;
+        }
+
+        // 排序：红(3) → 黄(2) → 绿(1) → 灰(0)；同状态按点 key 顺序。
+        java.util.Collections.sort(items, new java.util.Comparator<HookStatusItem>() {
+            @Override
+            public int compare(HookStatusItem a, HookStatusItem b) {
+                return Integer.compare(b.state, a.state);
+            }
+        });
+
+        for (HookStatusItem item : items) {
+            hookStatusList.addView(buildHookStatusRow(item));
+        }
+    }
+
+    /** 一行 Hook 点状态：彩灯 + 名称/说明 + 状态标签。 */
+    private android.view.View buildHookStatusRow(HookStatusItem item) {
+        android.widget.LinearLayout row = new android.widget.LinearLayout(this);
+        row.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        int pad = (int) (8 * getResources().getDisplayMetrics().density);
+        row.setPadding(0, pad / 2, 0, pad / 2);
+
+        // 彩灯：16dp 圆点。
+        android.view.View dot = new android.view.View(this);
+        int dotSize = (int) (12 * getResources().getDisplayMetrics().density);
+        android.widget.LinearLayout.LayoutParams dotParams =
+                new android.widget.LinearLayout.LayoutParams(dotSize, dotSize);
+        dotParams.rightMargin = (int) (10 * getResources().getDisplayMetrics().density);
+        dot.setLayoutParams(dotParams);
+        android.graphics.drawable.GradientDrawable bg =
+                new android.graphics.drawable.GradientDrawable();
+        bg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        int color;
+        String tag;
+        switch (item.state) {
+            case CaptureStore.HOOK_STATE_RED:
+                color = 0xFFE5484D;
+                tag = "断开";
+                break;
+            case CaptureStore.HOOK_STATE_YELLOW:
+                color = 0xFFF5A623;
+                tag = "重试中";
+                break;
+            case CaptureStore.HOOK_STATE_GREEN:
+                color = 0xFF2EA043;
+                tag = "正常";
+                break;
+            default:
+                color = 0xFF9AA0A6;
+                tag = "未启用";
+                break;
+        }
+        bg.setColor(color);
+        dot.setBackground(bg);
+        row.addView(dot);
+
+        // 绿灯闪烁：alpha 1 ↔ 0.35 循环。
+        if (item.state == CaptureStore.HOOK_STATE_GREEN) {
+            android.animation.ObjectAnimator anim =
+                    android.animation.ObjectAnimator.ofFloat(dot, "alpha", 1f, 0.35f, 1f);
+            anim.setDuration(1600);
+            anim.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+            anim.start();
+            greenBlinkAnimators.add(anim);
+        }
+
+        // 名称 + 说明。
+        android.widget.LinearLayout texts = new android.widget.LinearLayout(this);
+        texts.setOrientation(android.widget.LinearLayout.VERTICAL);
+        android.widget.LinearLayout.LayoutParams textParams =
+                new android.widget.LinearLayout.LayoutParams(
+                        0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        texts.setLayoutParams(textParams);
+        android.widget.TextView nameView = new android.widget.TextView(this);
+        nameView.setText(item.name);
+        nameView.setTextSize(14);
+        nameView.setTypeface(null, android.graphics.Typeface.BOLD);
+        texts.addView(nameView);
+        String sub = (item.detail != null && !item.detail.isEmpty())
+                ? item.detail : item.desc;
+        if (sub != null && !sub.isEmpty()) {
+            android.widget.TextView descView = new android.widget.TextView(this);
+            descView.setText(sub);
+            descView.setTextSize(12);
+            descView.setTextColor(0xFF888888);
+            texts.addView(descView);
+        }
+        row.addView(texts);
+
+        // 状态标签。
+        android.widget.TextView tagView = new android.widget.TextView(this);
+        tagView.setText(tag);
+        tagView.setTextSize(11);
+        tagView.setTextColor(color);
+        row.addView(tagView);
+        return row;
+    }
+
+    /** Hook 点诊断渲染项（内部用）。 */
+    private static class HookStatusItem {
+        final String key;
+        final String name;
+        final String desc;
+        final int state;
+        final String detail;
+
+        HookStatusItem(String key, String name, String desc, int state, String detail) {
+            this.key = key;
+            this.name = name;
+            this.desc = desc;
+            this.state = state;
+            this.detail = detail;
+        }
     }
 
     /** P0-3：目录实际占用——用本轮 reload 共用的那次 listFiles() 结果算，
@@ -1125,27 +1324,95 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 重启支付宝（v2.0.6）：root 下 force-stop 再拉起主号支付宝，让新勾选生效。
-     * 无 root / 命令失败时明确提示手动重启，绝不静默无事发生。 */
+    /** 点重启先弹确认框（v2.0.9）：说明会强制停止并拉起支付宝、需要 root，
+     * 确认后才执行。v2.0.10：标题里写清是分身还是主应用，避免误会。 */
+    private void confirmRestartAlipay() {
+        final int userId = currentUserId();
+        final String who = userId == 999 ? "分身" : userId == 0 ? "主应用" : ("用户 " + userId);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("重启" + who + "的支付宝？")
+                .setMessage("将强制停止" + who + "的支付宝并重新拉起，让新勾选的 Hook 生效。\n需要 root 权限；没有 root 时请手动重启。")
+                .setPositiveButton("重启", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface d, int which) {
+                        restartAlipay();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** 当前 Android 用户 id（主应用 0，分身 999）；取不到返回 -1。
+     * 用 Process.myUid() / 100000（公开 API）：UID = userId * 100000 + 应用 id，
+     * 所以除以 100000 就是 userId。UserHandle.myUserId() 是 @hide，不在
+     * 公开 android.jar 里，编译不过。 */
+    private static int currentUserId() {
+        try {
+            return android.os.Process.myUid() / 100000;
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    /** 重启支付宝（v2.0.6）：root 下 force-stop 再拉起支付宝，让新勾选生效。
+     * v2.0.9：无 root / 命令失败时不再只弹一句 toast，改弹对话框说明原因
+     * （去 KernelSU / Magisk 给抓取工具授 root）并提供“打开支付宝”兜底。
+     * v2.0.10：按当前用户重启（分身 999 / 主应用 0）。之前没加 --user，
+     * root 下 am 默认操作 user 0，所以分身点重启会把主应用的支付宝重启了。 */
     private void restartAlipay() {
         Toast.makeText(this, "正在重启支付宝…", Toast.LENGTH_SHORT).show();
         new Thread(new Runnable() {
             @Override
             public void run() {
+                int userId = currentUserId();
+                String userArg = userId >= 0 ? " --user " + userId : "";
                 final boolean ok = runRootCommand(
-                        "am force-stop com.eg.android.AlipayGphone"
-                        + " && am start -n com.eg.android.AlipayGphone/.AlipayLogin");
+                        "am force-stop" + userArg + " com.eg.android.AlipayGphone"
+                        + " && am start" + userArg + " -n com.eg.android.AlipayGphone/.AlipayLogin");
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
-                        Toast.makeText(MainActivity.this, ok
-                                ? "支付宝已重启，新勾选已生效"
-                                : "重启失败（可能没有 root）：请手动重启支付宝",
-                                Toast.LENGTH_LONG).show();
+                        if (ok) {
+                            int uid = currentUserId();
+                            String who = uid == 999 ? "分身" : uid == 0 ? "主应用" : ("用户 " + uid);
+                            Toast.makeText(MainActivity.this, who + "的支付宝已重启，新勾选已生效",
+                                    Toast.LENGTH_LONG).show();
+                        } else {
+                            new android.app.AlertDialog.Builder(MainActivity.this)
+                                    .setTitle("重启失败：没有 root 权限")
+                                    .setMessage("抓取工具没有拿到 root，无法强制停止支付宝。\n\n请在 KernelSU / Magisk 里给“XR脚本抓取”授予 root 权限后重试；或者点“打开支付宝”先切过去，再手动强行停止一次。")
+                                    .setPositiveButton("打开支付宝",
+                                            new android.content.DialogInterface.OnClickListener() {
+                                                @Override
+                                                public void onClick(
+                                                        android.content.DialogInterface d,
+                                                        int which) {
+                                                    openAlipay();
+                                                }
+                                            })
+                                    .setNegativeButton("取消", null)
+                                    .show();
+                        }
                     }
                 });
             }
         }, "XRScriptCapture-restart-alipay").start();
+    }
+
+    /** 无 root 兜底：用 Intent 拉起支付宝主界面（不强制停止，只切过去）。 */
+    private void openAlipay() {
+        try {
+            android.content.Intent it = getPackageManager()
+                    .getLaunchIntentForPackage("com.eg.android.AlipayGphone");
+            if (it != null) {
+                startActivity(it);
+            } else {
+                Toast.makeText(this, "找不到支付宝", Toast.LENGTH_SHORT).show();
+            }
+        } catch (Throwable t) {
+            Toast.makeText(this, "打开支付宝失败：" + t.getMessage(),
+                    Toast.LENGTH_LONG).show();
+        }
     }
 
     /** 以 root 跑一条 shell 命令：返回 true 仅当 su 存在且命令退出码为 0。 */

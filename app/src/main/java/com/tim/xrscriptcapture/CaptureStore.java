@@ -840,6 +840,45 @@ public final class CaptureStore {
         }
     }
 
+    /** Lri3.call before-hook 调用（v2.0.9）：记 JS 层厂商 HTTP 调用意图
+     * （区分码 + 方法名 + 原始参数字符串）。只记调用，不等响应；响应仍由
+     * es1 抓。与 xs1.c 的 http 记录分开记（ri3_ 前缀），便于对照 JS 调了
+     * 什么、下游 xs1.c 有没有真的发出去。 */
+    public static void noteRi3Call(int discriminator, String methodName,
+                                   String argsText) {
+        if (!isWithinWindow()) {
+            return;
+        }
+        try {
+            StringBuilder sb = new StringBuilder();
+            sb.append("{\"discriminator\":").append(discriminator);
+            sb.append(",\"method\":\"").append(jsonEsc(methodName == null ? "" : methodName)).append("\"");
+            sb.append(",\"args\":\"").append(jsonEsc(argsText == null ? "" : argsText)).append("\"");
+            sb.append("}");
+            byte[] data = sb.toString().getBytes(StandardCharsets.UTF_8);
+            synchronized (CaptureStore.class) {
+                if (!hasCapacity(data.length + 512)) {
+                    onCapacityHit();
+                    return;
+                }
+                String md5 = md5Hex(data);
+                String safeMethod = (methodName == null || methodName.isEmpty())
+                        ? "ri3" : methodName.replaceAll("[^A-Za-z0-9._-]+", "_");
+                String fileName = "ri3_" + safeMethod + "_"
+                        + RPC_TS.format(new Date())
+                        + "_" + rpcSeq.incrementAndGet() + ".js";
+                byte[] indexBytes = buildIndexLineBytes("ri3.call",
+                        "ri3 " + methodName, data.length, md5, "http", fileName);
+                File file = new File(DIR, fileName);
+                dirBytes += data.length + indexBytes.length;
+                capacityWarned = false;
+                enqueueWrite(file, data, indexBytes);
+            }
+        } catch (Throwable t) {
+            HookEntry.log("noteRi3Call failed: " + t);
+        }
+    }
+
     /** 调用方已持有 CaptureStore.class 锁；只拼记录/算 md5/拼 index 行，
      * 返回 {文件, 内容字节, index 行字节}（容量满时返回 null），写盘由
      * 调用方在锁外丢进后台队列。status=-1 表示请求发出后没等到响应
@@ -1674,33 +1713,34 @@ public final class CaptureStore {
 
     // ---- Hook 点模型（v2.0.8，§4.2/§4.3） ----
     //
-    // 19 个点，分三级：Tier 1 核心 6 个、Tier 2 常用 9 个、Tier 3 备用 4 个。
-    // 默认开 15 个、关 4 个（Tier 3 全关）。顺序与 spec §4.2 的表一致，
+    // 20 个点，分三级：Tier 1 核心 7 个、Tier 2 常用 9 个、Tier 3 备用 4 个。
+    // 默认开 16 个、关 4 个（Tier 3 全关）。顺序与 spec §4.2 的表一致，
     // 所有点级数组都按此顺序对齐。
     public static final String[] HOOK_POINT_KEYS = {
             "nn4", "qj3", "qexec", "p01", "h25", "qce",
-            "ob", "mtop", "ii3", "xs1", "es1", "h5", "rj3",
+            "ob", "mtop", "ii3", "xs1", "es1", "ri3", "h5", "rj3",
             "m_ok", "m_ws", "m_api", "m_h5", "m_huc", "m_js"};
     /** 点级默认值：Tier 1/2 为 true，Tier 3（qexec/p01/h25/qce）为 false。 */
     public static final boolean[] HOOK_POINT_DEFAULTS = {
             true, true, false, false, false, false,
-            true, true, true, true, true, true, true,
+            true, true, true, true, true, true, true, true,
             true, true, true, true, true, true};
     /** 1=核心 / 2=常用 / 3=备用，与 HOOK_POINT_KEYS 对齐。 */
     public static final int[] HOOK_POINT_TIERS = {
             1, 2, 3, 3, 3, 3,
-            1, 1, 1, 1, 1, 2, 2,
+            1, 1, 1, 1, 1, 1, 2, 2,
             2, 2, 2, 2, 2, 2};
     /** 点所属大类 key（HOOK_KEYS 里的值），与 HOOK_POINT_KEYS 对齐。 */
     public static final String[] HOOK_POINT_CATEGORIES = {
             HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT,
-            HOOK_RPC, HOOK_MTOP, HOOK_XLIGHT, HOOK_HTTP, HOOK_HTTP, HOOK_H5, HOOK_TRIGGER,
+            HOOK_RPC, HOOK_MTOP, HOOK_XLIGHT, HOOK_HTTP, HOOK_HTTP, HOOK_HTTP, HOOK_H5, HOOK_TRIGGER,
             HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI};
     /** 显示名（spec §4.2 表的 hook 点列），供 UI 用。 */
     public static final String[] HOOK_POINT_NAMES = {
             "nn4.f", "qj3.getModuleBytecode", "QuickJS.execute", "p01.b",
             "h25.F / f14.H", "QuickJS compile / evaluate",
             "ob.F", "MtopService.syncRequestFastJson", "ii3.call", "xs1.c", "es1",
+            "ri3.call",
             "loadUrl / shouldInterceptRequest", "rj3.E",
             "OkHttp HTTP / WS", "Ariver WS JSAPI", "JSAPI 网络与子进程 RPC",
             "原生 H5 传输层", "HttpURLConnection", "页内 JS 注入"};
@@ -1717,6 +1757,7 @@ public final class CaptureStore {
             "xlight 插件调用（id=8），广告互动",
             "XR 的厂商 HTTP 请求（gamesapi2 等）：URL、方法、请求体、请求头",
             "厂商 HTTP 响应，与 xs1.c 配对",
+            "JS 厂商 HTTP 桥入口，Http.get/post/postForm 的原生入口；xs1.c 的上游，定性 JS 调没调 Http",
             "WebView 加载与拦截，只记 URL，不碰 body",
             "任务触发日志",
             "支付宝侧经 OkHttp 的流量，带请求/响应体",
@@ -1778,6 +1819,92 @@ public final class CaptureStore {
         synchronized (CaptureStore.class) {
             loadHooksLocked();
             return hookPoints.clone();
+        }
+    }
+
+    // ---- Hook 点诊断状态（v2.0.10，图形化诊断页用） ----
+    //
+    // hook 进程（支付宝内）维护每个点的实时状态，写 hook_status.json；
+    // UI 进程（抓取工具 App）读它渲染红/黄/绿/灰灯。
+    // 状态：0=灰（未启用，hooks.json 关了），1=绿（已装上，正常），
+    // 2=黄（装失败，重试中），3=红（重试跑完仍没装上，已断开）。
+    // 排序优先级：红 > 黄 > 绿 > 灰。
+    public static final int HOOK_STATE_GRAY = 0;
+    public static final int HOOK_STATE_GREEN = 1;
+    public static final int HOOK_STATE_YELLOW = 2;
+    public static final int HOOK_STATE_RED = 3;
+    public static final File HOOK_STATUS_FILE = new File(DIR, "hook_status.json");
+    /** 点 key → 状态（hook 进程内维护）。 */
+    private static final java.util.Map<String, int[]> hookPointStates =
+            new java.util.HashMap<>();
+    /** 点 key → 备注（hook 进程内维护，如 "hooked xs1.c"）。 */
+    private static final java.util.Map<String, String> hookPointDetails =
+            new java.util.HashMap<>();
+
+    /** hook 进程调用：更新某点的诊断状态并落盘（供 UI 读）。 */
+    public static void setHookPointState(String pointKey, int state, String detail) {
+        if (pointKey == null || pointKey.isEmpty()) {
+            return;
+        }
+        synchronized (CaptureStore.class) {
+            hookPointStates.put(pointKey, new int[]{state, (int) (System.currentTimeMillis() / 1000)});
+            hookPointDetails.put(pointKey, detail == null ? "" : detail);
+            writeHookStatusLocked();
+        }
+    }
+
+    /** 把内存里的点状态写成 hook_status.json（调用方持有锁）。 */
+    private static void writeHookStatusLocked() {
+        try {
+            ensureDir();
+            StringBuilder sb = new StringBuilder();
+            sb.append("{\"updated\":").append(System.currentTimeMillis());
+            sb.append(",\"points\":{");
+            boolean first = true;
+            for (int i = 0; i < HOOK_POINT_KEYS.length; i++) {
+                String key = HOOK_POINT_KEYS[i];
+                int[] st = hookPointStates.get(key);
+                int state = st == null ? HOOK_STATE_GRAY : st[0];
+                String detail = hookPointDetails.get(key);
+                if (detail == null) detail = "";
+                if (!first) sb.append(",");
+                first = false;
+                sb.append("\"").append(jsonEsc(key)).append("\":{\"state\":").append(state);
+                sb.append(",\"detail\":\"").append(jsonEsc(detail)).append("\"}");
+            }
+            sb.append("}}");
+            byte[] data = sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            java.io.FileOutputStream out = new java.io.FileOutputStream(HOOK_STATUS_FILE);
+            try {
+                out.write(data);
+            } finally {
+                out.close();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** UI 进程调用：读 hook_status.json 原文（不存在返回 ""）。 */
+    public static String readHookStatusJson() {
+        try {
+            if (!HOOK_STATUS_FILE.exists()) {
+                return "";
+            }
+            byte[] data = new byte[(int) HOOK_STATUS_FILE.length()];
+            java.io.FileInputStream in = new java.io.FileInputStream(HOOK_STATUS_FILE);
+            try {
+                int off = 0;
+                while (off < data.length) {
+                    int n = in.read(data, off, data.length - off);
+                    if (n < 0) break;
+                    off += n;
+                }
+            } finally {
+                in.close();
+            }
+            return new String(data, java.nio.charset.StandardCharsets.UTF_8);
+        } catch (Throwable ignored) {
+            return "";
         }
     }
 

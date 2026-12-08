@@ -138,6 +138,13 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
      * 构造，构造参数就是响应本身：(状态码, 响应体, 响应头 Map, Set-Cookie
      * List)。 */
     private static final String CLS_ES1 = "es1";
+    /** XR JS→原生 HTTP 桥 ri3.call（v2.0.9，见 hookRi3）：JS 的
+     * Http.get/post/postForm/exchange 的原生入口，a 字段是方法区分码
+     * （3=GET_ASSIST_LIST，4=postJson，5=put，6=postForm，7=post，
+     * 8=get，9=exchange）。xs1.c 是它的下游；microfun/hnyc 在分身
+     * 0 厂商包，xs1.c 已装却不触发，补 ri3.call 才能定性是 JS 没调
+     * Http 还是下游没走 xs1.c。方法签名 call(Object[])。 */
+    private static final String CLS_RI3 = "ri3";
     /** XR 脚本解密入口 nn4.f（v2.0.5，见 hookNn4）：模块路（h=25）与
      * 任务路（h=15）唯一的公共漏斗，解密后的完整字节码就是返回值。 */
     private static final String CLS_NN4 = "nn4";
@@ -153,7 +160,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
 
     private static final String[] TARGETS = {
             CLS_P01, CLS_QJ3, CLS_RJ3, CLS_QJS, CLS_H25, CLS_F14, CLS_OB, CLS_II3,
-            CLS_XS1, CLS_ES1, CLS_NN4,
+            CLS_XS1, CLS_ES1, CLS_RI3, CLS_NN4,
             // v2.0.8：gr 小程序 hook 的 30 个目标类（见 MiniProgramCaptureHook）
             "okhttp3.RealCall",
             "okhttp3.internal.connection.RealCall",
@@ -551,12 +558,37 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                     }
                     if (missing.length() > 0) {
                         log("still not loaded after retries: " + missing);
+                        // 诊断：重试跑完仍没装上的点就是红灯（已断开）。
+                        for (String name : TARGETS) {
+                            if (!hooked.contains(name)) {
+                                String cat = categoryForClass(name);
+                                if (cat != null && !CaptureStore.isHookEnabled(cat)) {
+                                    continue;
+                                }
+                                String point = pointForClass(name);
+                                if (point != null && !CaptureStore.isHookPointEnabled(point)) {
+                                    continue;
+                                }
+                                if (CLS_QJS.equals(name)
+                                        && !CaptureStore.isHookPointEnabled("qexec")
+                                        && !CaptureStore.isHookPointEnabled("qce")) {
+                                    continue;
+                                }
+                                if (point != null) {
+                                    CaptureStore.setHookPointState(point,
+                                            CaptureStore.HOOK_STATE_RED,
+                                            "not loaded after retries");
+                                }
+                            }
+                        }
                     } else {
                         log("all target classes hooked");
                     }
                     if (!mtopHooked) {
                         log("Mtop hook still not installed after retries "
                                 + "(MtopService not resolvable in this process)");
+                        CaptureStore.setHookPointState("mtop", CaptureStore.HOOK_STATE_RED,
+                                "not installed after retries");
                     }
                 } catch (Throwable ignored) {
                 }
@@ -582,7 +614,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         if (CLS_II3.equals(name)) {
             return CaptureStore.HOOK_XLIGHT;
         }
-        if (CLS_XS1.equals(name) || CLS_ES1.equals(name)) {
+        if (CLS_XS1.equals(name) || CLS_ES1.equals(name) || CLS_RI3.equals(name)) {
             return CaptureStore.HOOK_HTTP;
         }
         if (isWebViewClass(name) || NEBULA_WEBVIEW_CLIENT_CLASS.equals(name)) {
@@ -621,6 +653,9 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         }
         if (CLS_ES1.equals(name)) {
             return "es1";
+        }
+        if (CLS_RI3.equals(name)) {
+            return "ri3";
         }
         if (CLS_MTOP_SERVICE.equals(name)) {
             return "mtop";
@@ -661,8 +696,12 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                 // 点 h5）与 gr 页内 JS 注入（点 m_js）分别守门、分别装。
                 if (CaptureStore.isHookPointEnabled("h5")) {
                     hookWebViewClass(clazz);
+                    CaptureStore.setHookPointState("h5", CaptureStore.HOOK_STATE_GREEN,
+                            "hooked " + name);
                 } else {
                     log("hook skipped (disabled in hooks.json): " + name + " [h5]");
+                    CaptureStore.setHookPointState("h5", CaptureStore.HOOK_STATE_GRAY,
+                            "disabled in hooks.json");
                 }
                 if (CLS_ANDROID_WEBVIEW.equals(name)) {
                     hookMiniClass(clazz, "m_js");
@@ -676,6 +715,9 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             String point = pointForClass(name);
             if (point != null && !CaptureStore.isHookPointEnabled(point)) {
                 log("hook skipped (disabled in hooks.json): " + name + " [" + point + "]");
+                // 诊断：点关了就是灰灯（未启用）。
+                CaptureStore.setHookPointState(point, CaptureStore.HOOK_STATE_GRAY,
+                        "disabled in hooks.json");
                 return;
             }
             if (CLS_P01.equals(name)) {
@@ -698,12 +740,24 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                 hookXs1(clazz);
             } else if (CLS_ES1.equals(name)) {
                 hookEs1(clazz);
+            } else if (CLS_RI3.equals(name)) {
+                hookRi3(clazz);
             } else if (CLS_NN4.equals(name)) {
                 hookNn4(clazz);
             } else if (NEBULA_WEBVIEW_CLIENT_CLASS.equals(name)) {
                 hookClientClass(clazz);
             } else {
                 hooked.remove(name); // not a target; allow a later re-check
+            }
+            // 诊断：装上了就是绿灯；没装上（hook 方法内部失败已摘掉）就是黄灯（重试中）。
+            if (point != null) {
+                if (hooked.contains(name)) {
+                    CaptureStore.setHookPointState(point, CaptureStore.HOOK_STATE_GREEN,
+                            "hooked " + name);
+                } else {
+                    CaptureStore.setHookPointState(point, CaptureStore.HOOK_STATE_YELLOW,
+                            "install failed, retrying");
+                }
             }
         } catch (Throwable t) {
             log("hook install failed for " + name + ": " + t);
@@ -1146,6 +1200,71 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         } catch (Throwable t) {
             log("hook es1.<init> failed: " + t);
             hooked.remove(CLS_ES1);
+        }
+    }
+
+    /** ri3.call(Object[])（v2.0.9）：JS 的 Http.get/post/postForm/
+     * exchange 的原生入口。a 字段是方法区分码（反汇编 + h25_decode 实证：
+     * 3=GET_ASSIST_LIST，4=postJson，5=put，6=postForm，7=post，8=get，
+     * 9=exchange）。只记 before（JS 层调用意图：区分码 + 原始参数），
+     * 不等返回值；响应仍由 es1 抓。参数不强行解析（sb/bj3 构造器内部
+     * 才拆 objArr），原样字符串化后截断，URL/请求体肉眼可见即可。 */
+    private static void hookRi3(final Class<?> clazz) {
+        try {
+            XposedHelpers.findAndHookMethod(clazz, "call", Object[].class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                int disc = -1;
+                                try {
+                                    java.lang.reflect.Field f =
+                                            findField(param.thisObject.getClass(), "a");
+                                    Object v = f.get(param.thisObject);
+                                    if (v instanceof Number) {
+                                        disc = ((Number) v).intValue();
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                                String methodName;
+                                switch (disc) {
+                                    case 3: methodName = "GET_ASSIST_LIST"; break;
+                                    case 4: methodName = "postJson"; break;
+                                    case 5: methodName = "put"; break;
+                                    case 6: methodName = "postForm"; break;
+                                    case 7: methodName = "post"; break;
+                                    case 8: methodName = "get"; break;
+                                    case 9: methodName = "exchange"; break;
+                                    default: methodName = "id_" + disc; break;
+                                }
+                                Object[] args = (Object[]) param.args[0];
+                                StringBuilder sb = new StringBuilder();
+                                if (args != null) {
+                                    for (int i = 0; i < args.length; i++) {
+                                        if (i > 0) sb.append(" | ");
+                                        String s;
+                                        try {
+                                            s = String.valueOf(args[i]);
+                                        } catch (Throwable t) {
+                                            s = "<unprintable>";
+                                        }
+                                        if (s != null && s.length() > 2000) {
+                                            s = s.substring(0, 2000) + "…(truncated)";
+                                        }
+                                        sb.append("arg").append(i).append("=")
+                                                .append(s);
+                                    }
+                                }
+                                CaptureStore.noteRi3Call(disc, methodName,
+                                        sb.toString());
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            log("hooked ri3.call (JS vendor HTTP bridge capture)");
+        } catch (Throwable t) {
+            log("hook ri3.call failed: " + t);
+            hooked.remove(CLS_RI3);
         }
     }
 
