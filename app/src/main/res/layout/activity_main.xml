@@ -185,7 +185,8 @@
             android:visibility="gone" />
 
         <!-- Hook 点图形化诊断（v2.0.10）：红/黄/绿/灰灯，按红→黄→绿→灰排序；
-             绿灯闪烁表示正常，灰灯不闪表示未启用。随诊断一起展开/收起。 -->
+             绿灯闪烁表示正常，灰灯不闪表示未启用。随诊断一起展开/收起。
+             v2.0.12：点太多看不全，外面套 ScrollView（固定高 280dp），可下滑滚动。 -->
         <TextView
             android:id="@+id/hook_status_title"
             android:layout_width="match_parent"
@@ -196,12 +197,19 @@
             android:textStyle="bold"
             android:visibility="gone" />
 
-        <LinearLayout
-            android:id="@+id/hook_status_list"
+        <ScrollView
+            android:id="@+id/hook_status_scroll"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:visibility="gone" />
+            android:layout_height="280dp"
+            android:scrollbars="vertical"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:id="@+id/hook_status_list"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+        </ScrollView>
     </LinearLayout>
 
     <!-- 筛选栏：一行摘要，点开底部面板 -->

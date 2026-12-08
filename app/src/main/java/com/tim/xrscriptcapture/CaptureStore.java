@@ -874,6 +874,12 @@ public final class CaptureStore {
                 capacityWarned = false;
                 enqueueWrite(file, data, indexBytes);
             }
+            // v2.0.12 诊断：ri3 真抓到过一次就标绿（证明钩子在工作，不只看装没装上）。
+            // 只在状态变化时写一次文件，避免每次捕获都写盘。
+            int[] st = hookPointStates.get("ri3");
+            if (st == null || st[0] != HOOK_STATE_GREEN) {
+                setHookPointState("ri3", HOOK_STATE_GREEN, "captured ri3.call");
+            }
         } catch (Throwable t) {
             HookEntry.log("noteRi3Call failed: " + t);
         }

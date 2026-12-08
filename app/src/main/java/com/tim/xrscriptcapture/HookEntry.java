@@ -1139,63 +1139,57 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
     // 不会触发 v2.0.3 那种 CountDownLatch 死锁；Mtop 的后台线程安装
     // 方式不变（tryHookMtop 仍只在 scheduleRetry 里调）。
     private static void hookXs1(final Class<?> clazz) {
-        ClassLoader loader = clazz.getClassLoader();
-        final Class<?> c13Class;
-        final Class<?> dm0Class;
-        try {
-            c13Class = Class.forName(CLS_C13, false, loader);
-            dm0Class = Class.forName(CLS_DM0, false, loader);
-        } catch (Throwable t) {
-            log("hook xs1.c failed: cannot resolve c13/dm0: " + t);
-            hooked.remove(CLS_XS1); // 允许重试循环稍后再试
-            return;
-        }
-        try {
-            XposedHelpers.findAndHookMethod(clazz, "c", String.class, String.class,
-                    String.class, java.util.Map.class, java.util.Map.class,
-                    c13Class, dm0Class, new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            try {
-                                String url = (String) param.args[0];
-                                String method = (String) param.args[1];
-                                String body = (String) param.args[2];
-                                java.util.Map<?, ?> query =
-                                        (java.util.Map<?, ?>) param.args[3];
-                                java.util.Map<?, ?> headers =
-                                        (java.util.Map<?, ?>) param.args[4];
-                                CaptureStore.noteHttpRequest(url, method, body,
-                                        query, headers);
-                            } catch (Throwable ignored) {
-                            }
-                        }
-                    });
+        // v2.0.12: xs1 只有一个叫 c 的方法（jadx 第 111 行），用 hookAllMethodsByName
+        // 按名挂，不解析 c13/dm0 参数类。c13 是 XR 混淆后的 OkHttpClient，dm0 是
+        // Kotlin 协程 Continuation（挂起函数的回调/状态机），都不是 RealCall
+        //（RealCall 是 dm3）。旧写法 Class.forName(c13/dm0) 在 XR 类还没进类加载器
+        // 视野时抛 ClassNotFoundException，钩子装不上；按名挂则不依赖参数类加载。
+        int n = hookAllMethodsByName(clazz, "c", new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                try {
+                    String url = (String) param.args[0];
+                    String method = (String) param.args[1];
+                    String body = (String) param.args[2];
+                    java.util.Map<?, ?> query =
+                            (java.util.Map<?, ?>) param.args[3];
+                    java.util.Map<?, ?> headers =
+                            (java.util.Map<?, ?>) param.args[4];
+                    CaptureStore.noteHttpRequest(url, method, body,
+                            query, headers);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        if (n > 0) {
             log("hooked xs1.c (vendor HTTP request capture)");
-        } catch (Throwable t) {
-            log("hook xs1.c failed: " + t);
-            hooked.remove(CLS_XS1);
+        } else {
+            log("hook xs1.c failed: no method named c");
+            hooked.remove(CLS_XS1); // 允许重试循环稍后再试
         }
     }
 
     private static void hookEs1(final Class<?> clazz) {
+        // v2.0.12: es1 只有一个构造器（jadx 第 15 行，(int, String, Map, List)），
+        // 用 hookAllConstructors 按构造器挂，不按签名精确匹配，避免
+        // NoSuchMethodError（旧写法 findAndHookConstructor 精确签名对不上）。
         try {
-            XposedHelpers.findAndHookConstructor(clazz, int.class, String.class,
-                    java.util.Map.class, java.util.List.class, new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            try {
-                                int status = (Integer) param.args[0];
-                                String body = (String) param.args[1];
-                                java.util.Map<?, ?> headers =
-                                        (java.util.Map<?, ?>) param.args[2];
-                                java.util.List<?> setCookie =
-                                        (java.util.List<?>) param.args[3];
-                                CaptureStore.captureHttpResponse(status, body,
-                                        headers, setCookie);
-                            } catch (Throwable ignored) {
-                            }
-                        }
-                    });
+            XposedBridge.hookAllConstructors(clazz, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        int status = (Integer) param.args[0];
+                        String body = (String) param.args[1];
+                        java.util.Map<?, ?> headers =
+                                (java.util.Map<?, ?>) param.args[2];
+                        java.util.List<?> setCookie =
+                                (java.util.List<?>) param.args[3];
+                        CaptureStore.captureHttpResponse(status, body,
+                                headers, setCookie);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
             log("hooked es1.<init> (vendor HTTP response capture)");
         } catch (Throwable t) {
             log("hook es1.<init> failed: " + t);

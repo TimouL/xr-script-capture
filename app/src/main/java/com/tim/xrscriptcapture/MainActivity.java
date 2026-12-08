@@ -96,6 +96,7 @@ public class MainActivity extends Activity {
     /** Hook 点图形化诊断（v2.0.10）：标题 + 灯列表，随诊断一起展开/收起。 */
     private TextView hookStatusTitle;
     private android.widget.LinearLayout hookStatusList;
+    private android.widget.ScrollView hookStatusScroll;
     /** 绿灯闪烁动画（v2.0.10）：每次重绘先停掉旧的，避免泄漏与叠加。 */
     private final java.util.List<android.animation.ObjectAnimator> greenBlinkAnimators =
             new ArrayList<>();
@@ -284,6 +285,16 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // v2.0.12: 只留布局里的标题行，隐藏系统 ActionBar——否则 ActionBar 的
+        // “XR脚本抓取”和布局里的 TextView 标题叠在一起，两个应用名标题占地方。
+        // 隐藏后顶栏只剩一行：标题 + 重启支付宝 + 设置。
+        try {
+            android.app.ActionBar ab = getActionBar();
+            if (ab != null) {
+                ab.hide();
+            }
+        } catch (Throwable ignored) {
+        }
         setContentView(R.layout.activity_main);
 
         hintView = findViewById(R.id.hint);
@@ -317,6 +328,7 @@ public class MainActivity extends Activity {
         diagHint = findViewById(R.id.diag_hint);
         hookStatusTitle = findViewById(R.id.hook_status_title);
         hookStatusList = findViewById(R.id.hook_status_list);
+        hookStatusScroll = findViewById(R.id.hook_status_scroll);
         diagView.setVisibility(View.GONE);
         findViewById(R.id.status_card).setOnClickListener(new View.OnClickListener() {
             @Override
@@ -326,8 +338,8 @@ public class MainActivity extends Activity {
                 if (hookStatusTitle != null) {
                     hookStatusTitle.setVisibility(diagExpanded ? View.VISIBLE : View.GONE);
                 }
-                if (hookStatusList != null) {
-                    hookStatusList.setVisibility(diagExpanded ? View.VISIBLE : View.GONE);
+                if (hookStatusScroll != null) {
+                    hookStatusScroll.setVisibility(diagExpanded ? View.VISIBLE : View.GONE);
                 }
                 updateDiagHint();
             }
