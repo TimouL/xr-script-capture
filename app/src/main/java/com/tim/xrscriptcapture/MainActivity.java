@@ -98,7 +98,7 @@ public class MainActivity extends Activity {
     private android.widget.LinearLayout hookStatusList;
     private android.widget.ScrollView hookStatusScroll;
     /** 绿灯闪烁动画（v2.0.10）：每次重绘先停掉旧的，避免泄漏与叠加。 */
-    private final java.util.List<android.animation.ObjectAnimator> greenBlinkAnimators =
+    private final java.util.List<android.animation.ObjectAnimator> blinkAnimators =
             new ArrayList<>();
 
     /** 筛选栏（v2.0.7）：一行摘要，点开底部面板；面板里的选择先暂存，
@@ -464,13 +464,13 @@ public class MainActivity extends Activity {
         destroyed = true;
         loadGeneration++; // 让已在跑的后台加载回主线程时丢弃结果
         // 停掉绿灯闪烁动画，避免泄漏。
-        for (android.animation.ObjectAnimator a : greenBlinkAnimators) {
+        for (android.animation.ObjectAnimator a : blinkAnimators) {
             try {
                 a.cancel();
             } catch (Throwable ignored) {
             }
         }
-        greenBlinkAnimators.clear();
+        blinkAnimators.clear();
         super.onDestroy();
     }
 
@@ -892,21 +892,23 @@ public class MainActivity extends Activity {
         diagHint.setText(diagExpanded ? "点一下收起诊断" : "点一下展开诊断");
     }
 
-    /** Hook 点图形化诊断（v2.0.10）：读 hook_status.json，按红→黄→绿→灰
-     * 排序渲染。绿灯闪烁（alpha 动画），红/黄/灰常亮。文件不存在时只显示
-     * 一行提示（hook 进程还没写过状态，重启支付宝跑一轮 XR 任务后就有）。 */
+    /** Hook 点图形化诊断（v2.0.10，v2.0.13 改配色）：读 hook_status.json，
+     * 按红→黄→绿→灰→黑排序渲染。红/黄/绿/灰闪烁（alpha 动画），黑灯常亮。
+     * 黑 = 配置里未启用，灰 = 已启用但类还没加载（未加载）。
+     * 文件不存在时只显示一行提示（hook 进程还没写过状态，重启支付宝跑一轮
+     * XR 任务后就有）。 */
     private void renderHookStatus() {
         if (hookStatusList == null) {
             return;
         }
-        // 停掉上一轮的绿灯动画，避免叠加与泄漏。
-        for (android.animation.ObjectAnimator a : greenBlinkAnimators) {
+        // 停掉上一轮的闪烁动画，避免叠加与泄漏。
+        for (android.animation.ObjectAnimator a : blinkAnimators) {
             try {
                 a.cancel();
             } catch (Throwable ignored) {
             }
         }
-        greenBlinkAnimators.clear();
+        blinkAnimators.clear();
         hookStatusList.removeAllViews();
 
         String json = CaptureStore.readHookStatusJson();
@@ -937,7 +939,7 @@ public class MainActivity extends Activity {
                         detail = p.optString("detail", "");
                     }
                 }
-                // 没上报过的点按灰灯处理（未启用/未加载）。
+                // 没上报过的点按灰灯处理（已启用但类还没加载）。
                 items.add(new HookStatusItem(keys[i],
                         i < names.length ? names[i] : keys[i],
                         i < descs.length ? descs[i] : "",
@@ -952,16 +954,34 @@ public class MainActivity extends Activity {
             return;
         }
 
-        // 排序：红(3) → 黄(2) → 绿(1) → 灰(0)；同状态按点 key 顺序。
+        // 排序：红→黄→绿→灰→黑（黑排最后）；同状态按点 key 顺序。
+        // 优先级：红 4、黄 3、绿 2、灰 1、黑 0。
         java.util.Collections.sort(items, new java.util.Comparator<HookStatusItem>() {
             @Override
             public int compare(HookStatusItem a, HookStatusItem b) {
-                return Integer.compare(b.state, a.state);
+                return Integer.compare(hookStatePriority(b.state),
+                        hookStatePriority(a.state));
             }
         });
 
         for (HookStatusItem item : items) {
             hookStatusList.addView(buildHookStatusRow(item));
+        }
+    }
+
+    /** Hook 点排序优先级（v2.0.13）：红 4 → 黄 3 → 绿 2 → 灰 1 → 黑 0（黑排最后）。 */
+    private static int hookStatePriority(int state) {
+        switch (state) {
+            case CaptureStore.HOOK_STATE_RED:
+                return 4;
+            case CaptureStore.HOOK_STATE_YELLOW:
+                return 3;
+            case CaptureStore.HOOK_STATE_GREEN:
+                return 2;
+            case CaptureStore.HOOK_STATE_BLACK:
+                return 0;
+            default:
+                return 1;
         }
     }
 
@@ -998,23 +1018,27 @@ public class MainActivity extends Activity {
                 color = 0xFF2EA043;
                 tag = "正常";
                 break;
+            case CaptureStore.HOOK_STATE_BLACK:
+                color = 0xFF000000;
+                tag = "未启用";
+                break;
             default:
                 color = 0xFF9AA0A6;
-                tag = "未启用";
+                tag = "未加载";
                 break;
         }
         bg.setColor(color);
         dot.setBackground(bg);
         row.addView(dot);
 
-        // 绿灯闪烁：alpha 1 ↔ 0.35 循环。
-        if (item.state == CaptureStore.HOOK_STATE_GREEN) {
+        // v2.0.13：除黑灯外都闪烁（alpha 1 ↔ 0.35 循环）；黑灯常亮。
+        if (item.state != CaptureStore.HOOK_STATE_BLACK) {
             android.animation.ObjectAnimator anim =
                     android.animation.ObjectAnimator.ofFloat(dot, "alpha", 1f, 0.35f, 1f);
             anim.setDuration(1600);
             anim.setRepeatCount(android.animation.ValueAnimator.INFINITE);
             anim.start();
-            greenBlinkAnimators.add(anim);
+            blinkAnimators.add(anim);
         }
 
         // 名称 + 说明。

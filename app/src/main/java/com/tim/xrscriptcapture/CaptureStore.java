@@ -1839,6 +1839,9 @@ public final class CaptureStore {
     public static final int HOOK_STATE_GREEN = 1;
     public static final int HOOK_STATE_YELLOW = 2;
     public static final int HOOK_STATE_RED = 3;
+    // v2.0.13: 黑色 = 配置里未启用（hooks.json 关掉），排最后、不闪烁。
+    // 灰色 = 已启用但类还没加载（未加载），闪烁。
+    public static final int HOOK_STATE_BLACK = 4;
     public static final File HOOK_STATUS_FILE = new File(DIR, "hook_status.json");
     /** 点 key → 状态（hook 进程内维护）。 */
     private static final java.util.Map<String, int[]> hookPointStates =

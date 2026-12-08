@@ -700,7 +700,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                             "hooked " + name);
                 } else {
                     log("hook skipped (disabled in hooks.json): " + name + " [h5]");
-                    CaptureStore.setHookPointState("h5", CaptureStore.HOOK_STATE_GRAY,
+                    CaptureStore.setHookPointState("h5", CaptureStore.HOOK_STATE_BLACK,
                             "disabled in hooks.json");
                 }
                 if (CLS_ANDROID_WEBVIEW.equals(name)) {
@@ -715,8 +715,8 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             String point = pointForClass(name);
             if (point != null && !CaptureStore.isHookPointEnabled(point)) {
                 log("hook skipped (disabled in hooks.json): " + name + " [" + point + "]");
-                // 诊断：点关了就是灰灯（未启用）。
-                CaptureStore.setHookPointState(point, CaptureStore.HOOK_STATE_GRAY,
+                // 诊断：点关了就是黑灯（未启用），排最后、不闪烁。
+                CaptureStore.setHookPointState(point, CaptureStore.HOOK_STATE_BLACK,
                         "disabled in hooks.json");
                 return;
             }
