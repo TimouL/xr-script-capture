@@ -908,6 +908,12 @@ public class MainActivity extends Activity {
         addCategoryChip(null, "全部");
         if (kindCounts != null) {
             for (String kind : TYPE_ORDER) {
+                // .bin 是用户点名要常驻的筛选（重要）：不管当前有没有条目都显示，
+                // 其余分类仍按“有条目才显示”。
+                if ("bin".equals(kind)) {
+                    addCategoryChip(kind, categoryName(kind));
+                    continue;
+                }
                 Integer n = kindCounts.get(kind);
                 if (n == null || n.intValue() <= 0) {
                     continue;
@@ -917,13 +923,13 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 分类显示名（原预览稿的叫法）。 */
+    /** 分类显示名（原预览稿的叫法；用户点名：bin 就叫“.bin”）。 */
     private static String categoryName(String kind) {
         if ("js".equals(kind)) {
             return "脚本";
         }
         if ("bin".equals(kind)) {
-            return "字节码";
+            return ".bin";
         }
         if ("rpc".equals(kind)) {
             return "RPC";
