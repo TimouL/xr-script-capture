@@ -80,7 +80,9 @@ import java.util.Set;
 public class MainActivity extends Activity {
 
     private TextView hintView;
-    private TextView diagView;
+    /** 预览稿：一行状态条（点一下开诊断面板）；诊断文本存在 diagText 里。 */
+    private TextView statusStrip;
+    private String diagText = "";
     private ListView listView;
     /** 已加载的条目（累积；“加载更多”时追加；已按当前筛选查过库）。 */
     private final List<Entry> entries = new ArrayList<>();
@@ -91,20 +93,8 @@ public class MainActivity extends Activity {
     /** 删除进行中标志，防重入。 */
     private volatile boolean deleting;
 
-    /** 状态卡（v2.0.7）：总计/占用/最近/状态四格；点一下展开完整诊断。 */
-    private TextView statTotal;
-    private TextView statUsed;
-    private TextView statLast;
-    private TextView statState;
-    private TextView diagHint;
-    /** 诊断折叠：默认收起，点状态卡展开/收起完整诊断。 */
-    private boolean diagExpanded;
     /** 当前诊断文本对应的摘要（reload 里算出）。 */
     private String diagSummary;
-    /** Hook 点图形化诊断（v2.0.10）：标题 + 灯列表，随诊断一起展开/收起。 */
-    private TextView hookStatusTitle;
-    private android.widget.LinearLayout hookStatusList;
-    private android.widget.ScrollView hookStatusScroll;
     /** 绿灯闪烁动画（v2.0.10）：每次重绘先停掉旧的，避免泄漏与叠加。 */
     private final java.util.List<android.animation.ObjectAnimator> blinkAnimators =
             new ArrayList<>();
@@ -258,8 +248,6 @@ public class MainActivity extends Activity {
         }
 
         hintView = findViewById(R.id.hint);
-        diagView = findViewById(R.id.diag);
-        diagView.setMovementMethod(new android.text.method.ScrollingMovementMethod());
         listView = findViewById(R.id.list);
         Button refreshBtn = findViewById(R.id.btn_refresh);
         clearBtn = findViewById(R.id.btn_clear);
@@ -280,28 +268,12 @@ public class MainActivity extends Activity {
             }
         });
 
-        // 状态卡（v2.0.7）：点一下展开/收起完整诊断。
-        statTotal = findViewById(R.id.stat_total);
-        statUsed = findViewById(R.id.stat_used);
-        statLast = findViewById(R.id.stat_last);
-        statState = findViewById(R.id.stat_state);
-        diagHint = findViewById(R.id.diag_hint);
-        hookStatusTitle = findViewById(R.id.hook_status_title);
-        hookStatusList = findViewById(R.id.hook_status_list);
-        hookStatusScroll = findViewById(R.id.hook_status_scroll);
-        diagView.setVisibility(View.GONE);
-        findViewById(R.id.status_card).setOnClickListener(new View.OnClickListener() {
+        // 预览稿：一行状态条，点一下开诊断面板（诊断 + Hook 灯在面板里，不 inline 展开）。
+        statusStrip = findViewById(R.id.status_strip);
+        statusStrip.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                diagExpanded = !diagExpanded;
-                diagView.setVisibility(diagExpanded ? View.VISIBLE : View.GONE);
-                if (hookStatusTitle != null) {
-                    hookStatusTitle.setVisibility(diagExpanded ? View.VISIBLE : View.GONE);
-                }
-                if (hookStatusScroll != null) {
-                    hookStatusScroll.setVisibility(diagExpanded ? View.VISIBLE : View.GONE);
-                }
-                updateDiagHint();
+                showDiagnosticsDialog();
             }
         });
 
@@ -630,8 +602,8 @@ public class MainActivity extends Activity {
         // 加载期间：已有列表保留；首次加载（列表为空）显示“加载中…”。
         if (entries.isEmpty() && adapter != null) {
             adapter.notifyDataSetChanged();
-            if (statTotal != null) {
-                statTotal.setText("加载中…");
+            if (statusStrip != null) {
+                statusStrip.setText("加载中…");
             }
         }
         final String indexName = currentIndexName;
@@ -704,10 +676,8 @@ public class MainActivity extends Activity {
                                         + "重启支付宝、跑一轮 XR 任务后再点刷新。";
                             }
                         }
-                        diagView.setText(diag);
-                        // Hook 点图形化诊断（v2.0.10）：随每次刷新重绘。
-                        renderHookStatus();
-                        // 诊断摘要（v2.0.6）：只看一行就知道正常与否，详情点状态卡展开。
+                        diagText = diag;
+                        // 诊断摘要（v2.0.6）：只看一行就知道正常与否，详情点状态条开面板。
                         if (!res.dirExists) {
                             diagSummary = "不正常（抓取目录不存在）";
                         } else if (noStatus) {
@@ -717,8 +687,7 @@ public class MainActivity extends Activity {
                         } else {
                             diagSummary = "不正常（未见已装 hook）";
                         }
-                        updateStatusState();
-                        updateDiagHint();
+                        updateStatusStrip();
                     }
                 });
             }
@@ -811,7 +780,7 @@ public class MainActivity extends Activity {
                 btnLoadMore.setVisibility(View.GONE);
             }
         }
-        updateStats();
+        updateStatusStrip();
         buildKindChips();
     }
 
@@ -869,14 +838,18 @@ public class MainActivity extends Activity {
     /** 状态卡（v2.0.7）：总计 / 占用 / 最近三格；状态格在 reload 末尾
      * 由 updateStatusState 单独填。占用取数据库缓存，不再每轮扫目录。
      * 顶部统计第二行：HTTP N 与小程序 N（kind=minihttp 单独计数，全索引口径）。 */
-    private void updateStats() {
-        String last = entries.isEmpty() ? "—" : displayTime(entries.get(0));
+    /** 预览稿：一行状态条（不是统计卡）。内容：已加载/共 N 条 · 占用 · 状态。
+     * 占用还没算出来时显示“计算中…”。 */
+    private void updateStatusStrip() {
+        if (statusStrip == null) {
+            return;
+        }
         String total = entries.size() < totalMatching
                 ? "已加载 " + entries.size() + " / 共 " + totalMatching + " 条"
                 : totalMatching + " 条";
-        statTotal.setText(total + "\nHTTP " + httpCount + " · 小程序 " + miniHttpCount);
-        statUsed.setText(cachedDirBytes < 0 ? "—" : formatSize(cachedDirBytes));
-        statLast.setText(last);
+        String used = cachedDirBytes < 0 ? "计算中…" : formatSize(cachedDirBytes);
+        String state = diagSummary == null ? "—" : diagSummary;
+        statusStrip.setText(total + " · " + used + " · " + state);
     }
 
     /** 类型 chips（v2.0.18）：ChipGroup 单选，点一下按该类型过滤（再点取消）。
@@ -1095,8 +1068,10 @@ public class MainActivity extends Activity {
             TextView sub = row.findViewById(R.id.entry_sub);
             badge.setText(e.kind == null || e.kind.isEmpty() ? "file" : e.kind);
             badge.setBackgroundColor(kindColor(e.kind));
-            title.setText((e.file == null || e.file.isEmpty()) ? e.name : e.file);
-            sub.setText(e.hook + " · " + e.kind + " · " + formatSize(e.size)
+            // 预览稿：接口名当标题（e.name，如“ri3 post”），文件名退到详情里。
+            title.setText((e.name == null || e.name.isEmpty()) ? e.file : e.name);
+            String filePart = (e.file == null || e.file.isEmpty()) ? "" : e.file + " · ";
+            sub.setText(filePart + e.hook + " · " + e.kind + " · " + formatSize(e.size)
                     + " · " + displayTime(e));
             return row;
         }
@@ -1125,35 +1100,69 @@ public class MainActivity extends Activity {
         return 0xFF757575;
     }
 
-    /** 状态格：正常为绿字，不正常为红字；摘要由 reload 末尾算出。 */
-    private void updateStatusState() {
-        if (statState == null) {
-            return;
-        }
-        String state = diagSummary == null ? "—" : diagSummary;
-        statState.setText(state);
-        if ("正常".equals(state)) {
-            statState.setTextColor(0xFF1A9E54);
-        } else {
-            statState.setTextColor(0xFFB00020);
-        }
-    }
+    /** 预览稿：点一行状态条开诊断面板（诊断文本 + Hook 灯在面板里，不 inline 展开）。
+     * 面板是 AlertDialog + ScrollView：上半是诊断文本（等宽），下半是 Hook 点灯列表。
+     * 关面板时停掉灯的闪烁动画，避免泄漏。 */
+    private void showDiagnosticsDialog() {
+        android.widget.LinearLayout content =
+                new android.widget.LinearLayout(this);
+        content.setOrientation(android.widget.LinearLayout.VERTICAL);
+        int pad = (int) (16 * getResources().getDisplayMetrics().density);
+        content.setPadding(pad, pad, pad, pad);
 
-    /** 状态卡下的提示行：展开/收起诊断。 */
-    private void updateDiagHint() {
-        if (diagHint == null) {
-            return;
-        }
-        diagHint.setText(diagExpanded ? "点一下收起诊断" : "点一下展开诊断");
+        TextView diag = new TextView(this);
+        diag.setText(diagText == null || diagText.isEmpty() ? "暂无诊断信息。" : diagText);
+        diag.setTextSize(12);
+        diag.setTypeface(android.graphics.Typeface.MONOSPACE);
+        content.addView(diag);
+
+        TextView hookTitle = new TextView(this);
+        hookTitle.setText("Hook 点");
+        hookTitle.setTextSize(12);
+        hookTitle.setTypeface(null, android.graphics.Typeface.BOLD);
+        hookTitle.setPadding(0, pad / 2, 0, pad / 4);
+        content.addView(hookTitle);
+
+        android.widget.LinearLayout hookList =
+                new android.widget.LinearLayout(this);
+        hookList.setOrientation(android.widget.LinearLayout.VERTICAL);
+        content.addView(hookList);
+        renderHookStatus(hookList);
+
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.addView(content);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("诊断")
+                .setView(scroll)
+                .setPositiveButton("关闭", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface d, int which) {
+                        d.dismiss();
+                    }
+                })
+                .setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
+                    @Override
+                    public void onDismiss(android.content.DialogInterface d) {
+                        for (android.animation.ObjectAnimator a : blinkAnimators) {
+                            try {
+                                a.cancel();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        blinkAnimators.clear();
+                    }
+                })
+                .show();
     }
 
     /** Hook 点图形化诊断（v2.0.10，v2.0.13 改配色）：读 hook_status.json，
-     * 按红→黄→绿→灰→黑排序渲染。红/黄/绿/灰闪烁（alpha 动画），黑灯常亮。
+     * 按红→黄→绿→灰→黑排序渲染进给定的容器（诊断面板里的灯列表）。
+     * 红/黄/绿/灰闪烁（alpha 动画），黑灯常亮。
      * 黑 = 配置里未启用，灰 = 已启用但类还没加载（未加载）。
      * 文件不存在时只显示一行提示（hook 进程还没写过状态，重启支付宝跑一轮
      * XR 任务后就有）。 */
-    private void renderHookStatus() {
-        if (hookStatusList == null) {
+    private void renderHookStatus(android.widget.LinearLayout target) {
+        if (target == null) {
             return;
         }
         // 停掉上一轮的闪烁动画，避免叠加与泄漏。
@@ -1164,7 +1173,7 @@ public class MainActivity extends Activity {
             }
         }
         blinkAnimators.clear();
-        hookStatusList.removeAllViews();
+        target.removeAllViews();
 
         String json = CaptureStore.readHookStatusJson();
         if (json == null || json.isEmpty()) {
@@ -1172,7 +1181,7 @@ public class MainActivity extends Activity {
             hint.setText("暂无 Hook 点状态：重启支付宝、跑一轮 XR 任务后再点刷新。");
             hint.setTextSize(12);
             hint.setTextColor(0xFF888888);
-            hookStatusList.addView(hint);
+            target.addView(hint);
             return;
         }
 
@@ -1205,7 +1214,7 @@ public class MainActivity extends Activity {
             hint.setText("Hook 点状态解析失败：" + t.getMessage());
             hint.setTextSize(12);
             hint.setTextColor(0xFFB00020);
-            hookStatusList.addView(hint);
+            target.addView(hint);
             return;
         }
 
@@ -1220,7 +1229,7 @@ public class MainActivity extends Activity {
         });
 
         for (HookStatusItem item : items) {
-            hookStatusList.addView(buildHookStatusRow(item));
+            target.addView(buildHookStatusRow(item));
         }
     }
 

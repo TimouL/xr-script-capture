@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- v2.0.18：主页列表卡片行（类型徽标 + 文件名 + hook·类型·大小·时间）。
+<!-- v2.0.18：主页列表卡片行（类型徽标 + 接口名 + 文件名·hook·类型·大小·时间）。
+     预览稿：接口名当标题，文件名退到详情里。
      MaterialCardView（圆角 12dp），不再是 Holo 的 dialog_holo_light_frame。 -->
 <com.google.android.material.card.MaterialCardView xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
