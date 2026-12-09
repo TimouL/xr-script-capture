@@ -77,6 +77,7 @@ public class SettingsActivity extends Activity {
     private EditText capacityInput;
     private Switch unlimitedSwitch;
     private TextView capacityHint;
+    private android.widget.ProgressBar capacityBar;
     private int capacityMb;
     private boolean unlimited;
     /** refreshSchedUi 里 setChecked 会触发监听，用它防递归保存。 */
@@ -88,7 +89,7 @@ public class SettingsActivity extends Activity {
     private Switch uploadSwitch;
     private EditText uploadRepoInput;
     private EditText uploadTokenInput;
-    private Button uploadTestBtn;
+    private TextView uploadTestBtn;
     private TextView uploadTestResult;
     private TextView uploadLast;
     private boolean uploadUiUpdating;
@@ -100,6 +101,8 @@ public class SettingsActivity extends Activity {
     private TextView rescanResult;
     private TextView updateCurrent;
     private TextView updateLatest;
+    private TextView updateHasNew;
+    private TextView updatePublished;
     private Switch updateLaunchSwitch;
     private TextView updateStatus;
     private TextView updateNotes;
@@ -143,6 +146,7 @@ public class SettingsActivity extends Activity {
         capacityInput = findViewById(R.id.capacity_input);
         unlimitedSwitch = findViewById(R.id.unlimited_switch);
         capacityHint = findViewById(R.id.capacity_hint);
+        capacityBar = findViewById(R.id.capacity_bar);
         unlimitedSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
@@ -233,6 +237,7 @@ public class SettingsActivity extends Activity {
         proxyAddressInput = findViewById(R.id.proxy_address);
         uploadUiUpdating = true;
         try {
+            setSwitchGreen(uploadSwitch);
             uploadSwitch.setChecked(RepoUploader.isUploadEnabled());
             String repo = RepoUploader.getRepo();
             uploadRepoInput.setText(repo == null || repo.trim().isEmpty()
@@ -243,6 +248,7 @@ public class SettingsActivity extends Activity {
             }
             // 代理设置（v2.0.10）：开关默认关；地址默认 127.0.0.1:7890；
             // 开关关时地址框置灰不可点、原值保留。
+            setSwitchGreen(proxySwitch);
             proxySwitch.setChecked(RepoUploader.isProxyEnabled());
             String proxyAddr = RepoUploader.getProxyAddress();
             proxyAddressInput.setText(proxyAddr == null || proxyAddr.trim().isEmpty()
@@ -340,11 +346,14 @@ public class SettingsActivity extends Activity {
         // v2.0.18：应用更新——当前版本 / 已知最新版 / 启动检查开关 / 手动重查。
         updateCurrent = findViewById(R.id.update_current);
         updateLatest = findViewById(R.id.update_latest);
+        updateHasNew = findViewById(R.id.update_has_new);
+        updatePublished = findViewById(R.id.update_published);
         updateLaunchSwitch = findViewById(R.id.update_launch_switch);
         updateStatus = findViewById(R.id.update_status);
         updateNotes = findViewById(R.id.update_notes);
         updateOpenBtn = findViewById(R.id.btn_update_open);
         updateCurrent.setText("当前版本：v" + BuildConfig.VERSION_NAME);
+        setSwitchGreen(updateLaunchSwitch);
         refreshUpdateUi();
         updateLaunchSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
@@ -379,16 +388,35 @@ public class SettingsActivity extends Activity {
         });
     }
 
-    /** 应用更新区：已知最新版（上次查到的）+ 启动检查开关状态。 */
+    /** 应用更新区：已知最新版（上次查到的）+ 启动检查开关状态。
+     * 预览稿：有新版时标题带红字“· 有新版”，最新版标红。 */
     private void refreshUpdateUi() {
         String latest = AppUpdateChecker.getLastKnownLatest(this);
-        updateLatest.setText("最新版本：" + (latest == null || latest.isEmpty()
-                ? "未检查" : "v" + latest));
+        setVersionLine(latest);
         updateLaunchSwitch.setChecked(AppUpdateChecker.isCheckOnLaunchEnabled(this));
         boolean hasUpdate = latest != null && !latest.isEmpty()
                 && AppUpdateChecker.compareVersions(latest, BuildConfig.VERSION_NAME) > 0;
+        if (updateHasNew != null) {
+            updateHasNew.setVisibility(hasUpdate ? View.VISIBLE : View.GONE);
+        }
         updateOpenBtn.setVisibility(hasUpdate && latestReleaseUrl != null
                 ? View.VISIBLE : View.GONE);
+    }
+
+    /** 版本行：最新版标红（预览稿“当前版本 v2.0.17 · 最新版本 v2.0.18”）。 */
+    private void setVersionLine(String latestVersion) {
+        String prefix = "当前版本 v" + BuildConfig.VERSION_NAME + " · 最新版本 ";
+        if (latestVersion == null || latestVersion.isEmpty()) {
+            updateLatest.setText(prefix + "未检查");
+            return;
+        }
+        String full = prefix + "v" + latestVersion;
+        android.text.SpannableString span =
+                new android.text.SpannableString(full);
+        span.setSpan(new android.text.style.ForegroundColorSpan(0xFFD32F2F),
+                prefix.length(), full.length(),
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        updateLatest.setText(span);
     }
 
     /** 设置页手动检查更新：三种结果都显示在状态行；有新版时显示说明和查看按钮。 */
@@ -404,6 +432,10 @@ public class SettingsActivity extends Activity {
                             case FOUND:
                                 updateStatus.setText("发现新版 v" + result.latestVersion);
                                 latestReleaseUrl = result.releaseUrl;
+                                setVersionLine(result.latestVersion);
+                                if (updateHasNew != null) {
+                                    updateHasNew.setVisibility(View.VISIBLE);
+                                }
                                 String notes = result.releaseNotes == null
                                         ? "" : result.releaseNotes;
                                 if (notes.length() > 2000) {
@@ -956,8 +988,17 @@ public class SettingsActivity extends Activity {
             long used = cachedDirBytes;
             String usedText = used < 0 ? "计算中…" : formatSize(used);
             String capText = unlimited ? "不限制" : capacityMb + "MB";
+            // 预览稿：用量进度条 + “已用 X / 上限 Y（Z%）”。
+            int pct = 0;
+            if (!unlimited && used >= 0 && capacityMb > 0) {
+                pct = (int) Math.min(100,
+                        used * 100L / (capacityMb * 1024L * 1024L));
+            }
+            if (capacityBar != null) {
+                capacityBar.setProgress(unlimited ? 0 : pct);
+            }
             capacityHint.setText("已用 " + usedText + " / 上限 " + capText
-                    + (unlimited ? "" : "（超了会停写，清空后恢复）"));
+                    + (unlimited || used < 0 ? "" : "（" + pct + "%）"));
         } finally {
             schedUiUpdating = false;
         }

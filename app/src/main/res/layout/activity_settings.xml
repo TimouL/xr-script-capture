@@ -241,159 +241,173 @@
                 android:text="不限制" />
         </LinearLayout>
 
+        <!-- 预览稿：用量进度条（浅蓝填充）在“已用”文字上面。 -->
+        <ProgressBar
+            android:id="@+id/capacity_bar"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent"
+            android:layout_height="6dp"
+            android:layout_marginTop="8dp"
+            android:max="100"
+            android:progress="0"
+            android:progressDrawable="@drawable/capacity_bar" />
+
         <TextView
             android:id="@+id/capacity_hint"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
+            android:layout_marginTop="6dp"
             android:text="已用 — / 上限 500MB"
-            android:textSize="12sp" />
+            android:textSize="12sp"
+            android:textColor="#666666" />
 
+        <!-- 预览稿：GitHub 同步——标题 + 副标题；标签在上、值在下；开关在右边（绿）；
+             测试连接是居中蓝字链接。 -->
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
-            android:text="自动上传"
-            android:textSize="15sp"
-            android:textStyle="bold" />
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:orientation="horizontal"
-            android:gravity="center_vertical">
-
-            <Switch
-                android:id="@+id/upload_switch"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="自动上传新 bin 到仓库" />
-        </LinearLayout>
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:orientation="horizontal"
-            android:gravity="center_vertical">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="仓库" />
-
-            <EditText
-                android:id="@+id/upload_repo"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="6dp"
-                android:layout_weight="1"
-                android:hint="owner/repo"
-                android:inputType="text"
-                android:text="TimouL/xr-reverse-research"
-                android:textSize="14sp" />
-        </LinearLayout>
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:orientation="horizontal"
-            android:gravity="center_vertical">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="Token" />
-
-            <EditText
-                android:id="@+id/upload_token"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="6dp"
-                android:layout_weight="1"
-                android:hint="细粒度 PAT（仅 contents:write）"
-                android:inputType="textPassword"
-                android:textSize="14sp" />
-        </LinearLayout>
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:orientation="horizontal"
-            android:gravity="center_vertical">
-
-            <Switch
-                android:id="@+id/proxy_switch"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="走代理访问 GitHub" />
-        </LinearLayout>
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:orientation="horizontal"
-            android:gravity="center_vertical">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="代理" />
-
-            <EditText
-                android:id="@+id/proxy_address"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="6dp"
-                android:layout_weight="1"
-                android:hint="127.0.0.1:7890（可带 http:// 前缀）"
-                android:inputType="text"
-                android:text="127.0.0.1:7890"
-                android:textSize="14sp" />
-        </LinearLayout>
+            android:text="GitHub 同步"
+            android:textSize="16sp"
+            android:textStyle="bold"
+            android:textColor="#212121" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
-            android:text="代理开时上传与测试连接都走该地址；地址无效时按直连处理"
-            android:textSize="12sp" />
+            android:text="新 .bin 自动传到仓库 · 上传跑在支付宝进程里，设置页只是填配置"
+            android:textSize="13sp"
+            android:textColor="#666666" />
 
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
+            android:layout_marginTop="8dp"
             android:orientation="horizontal"
             android:gravity="center_vertical">
 
-            <Button
-                android:id="@+id/upload_test"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="测试连接"
-                android:textSize="13sp" />
-
             <TextView
-                android:id="@+id/upload_test_result"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_marginStart="8dp"
                 android:layout_weight="1"
-                android:text=""
-                android:textSize="12sp" />
+                android:text="自动上传"
+                android:textSize="14sp"
+                android:textColor="#212121" />
+
+            <Switch
+                android:id="@+id/upload_switch"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content" />
         </LinearLayout>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="仓库（owner/repo）"
+            android:textSize="13sp"
+            android:textColor="#666666" />
+
+        <EditText
+            android:id="@+id/upload_repo"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:paddingStart="12dp"
+            android:hint="owner/repo"
+            android:inputType="text"
+            android:text="TimouL/xr-reverse-research"
+            android:textSize="15sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="Token（只放请求头，不记日志）"
+            android:textSize="13sp"
+            android:textColor="#666666" />
+
+        <EditText
+            android:id="@+id/upload_token"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:paddingStart="12dp"
+            android:hint="细粒度 PAT（仅 contents:write）"
+            android:inputType="textPassword"
+            android:textSize="15sp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="走代理"
+                android:textSize="14sp"
+                android:textColor="#212121" />
+
+            <Switch
+                android:id="@+id/proxy_switch"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content" />
+        </LinearLayout>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="代理地址"
+            android:textSize="13sp"
+            android:textColor="#666666" />
+
+        <EditText
+            android:id="@+id/proxy_address"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:paddingStart="12dp"
+            android:hint="127.0.0.1:7890（可带 http:// 前缀）"
+            android:inputType="text"
+            android:text="127.0.0.1:7890"
+            android:textSize="15sp" />
+
+        <TextView
+            android:id="@+id/upload_test"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:gravity="center"
+            android:paddingTop="8dp"
+            android:paddingBottom="8dp"
+            android:text="测试连接"
+            android:textSize="14sp"
+            android:textColor="#1565C0"
+            android:clickable="true"
+            android:focusable="true" />
+
+        <TextView
+            android:id="@+id/upload_test_result"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:text=""
+            android:textSize="12sp" />
 
         <TextView
             android:id="@+id/upload_last"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
+            android:layout_marginTop="4dp"
             android:text="上次上传：尚未上传"
-            android:textSize="12sp" />
+            android:textSize="12sp"
+            android:textColor="#666666" />
 
         <TextView
             android:layout_width="match_parent"
@@ -435,19 +449,47 @@
                 android:textSize="12sp" />
         </LinearLayout>
 
-        <TextView
+        <!-- 预览稿：应用更新——标题带红字“· 有新版”；版本行最新版标红；
+             发布信息一行；启动时检查开关在右边。 -->
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
-            android:text="应用更新"
-            android:textSize="15sp"
-            android:textStyle="bold" />
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="应用更新"
+                android:textSize="16sp"
+                android:textStyle="bold"
+                android:textColor="#212121" />
+
+            <TextView
+                android:id="@+id/update_has_new"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:text="· 有新版"
+                android:textSize="14sp"
+                android:textColor="#D32F2F"
+                android:visibility="gone" />
+        </LinearLayout>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:text="启动时自动检查一次；检查走上面同一个代理"
+            android:textSize="13sp"
+            android:textColor="#666666" />
 
         <TextView
             android:id="@+id/update_current"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
+            android:layout_marginTop="8dp"
             android:text="当前版本：v2.0.18"
             android:textSize="13sp" />
 
@@ -459,18 +501,43 @@
             android:text="最新版本：未检查"
             android:textSize="13sp" />
 
-        <LinearLayout
+        <TextView
+            android:id="@+id/update_notes"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
+            android:text=""
+            android:textSize="12sp"
+            android:textColor="#666666" />
+
+        <TextView
+            android:id="@+id/update_published"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:text=""
+            android:textSize="12sp"
+            android:textColor="#666666" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
             android:orientation="horizontal"
             android:gravity="center_vertical">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="启动时检查更新"
+                android:textSize="14sp"
+                android:textColor="#212121" />
 
             <Switch
                 android:id="@+id/update_launch_switch"
                 android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="启动时检查更新" />
+                android:layout_height="wrap_content" />
         </LinearLayout>
 
         <LinearLayout
@@ -496,15 +563,6 @@
                 android:text=""
                 android:textSize="12sp" />
         </LinearLayout>
-
-        <TextView
-            android:id="@+id/update_notes"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:text=""
-            android:textSize="12sp"
-            android:textColor="#666666" />
 
         <Button
             android:id="@+id/btn_update_open"

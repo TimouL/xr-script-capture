@@ -92,7 +92,7 @@ public class MainActivity extends Activity {
 
     private EntryListAdapter adapter;
     /** “清空”按钮：删除放后台跑，删除中禁用防重入（P1-5）。 */
-    private Button clearBtn;
+    private TextView clearBtn;
     /** 删除进行中标志，防重入。 */
     private volatile boolean deleting;
 
@@ -166,7 +166,8 @@ public class MainActivity extends Activity {
     /** 分类筛选行（LinearLayout 横向，单选；原预览稿的 全部/脚本/字节码/RPC/Mtop）。 */
     private android.widget.LinearLayout kindChipRow;
     /** “加载更多”固定按钮（列表下方，不跟列表一起滚）。 */
-    private Button btnLoadMore;
+    private TextView btnLoadMore;
+    private TextView loadMoreCountView;
     /** 版本角标与新版横幅（onCreate 里绑定）。 */
     private TextView versionChip;
     /** 新版横幅（v2.0.18：布局里是 LinearLayout + banner_bg，只调 View 的方法）。 */
@@ -251,7 +252,7 @@ public class MainActivity extends Activity {
 
         hintView = findViewById(R.id.hint);
         listView = findViewById(R.id.list);
-        Button refreshBtn = findViewById(R.id.btn_refresh);
+        TextView refreshBtn = findViewById(R.id.btn_refresh);
         clearBtn = findViewById(R.id.btn_clear);
         Button permBtn = findViewById(R.id.btn_perm);
 
@@ -284,8 +285,9 @@ public class MainActivity extends Activity {
 
         // v2.0.18：旧的筛选栏已删（筛选只走搜索 + 类型 chips），这里不再绑
         // filter_bar；绑了会空指针（布局里已没有这个 id）。
-        // v2.0.18：“加载更多”是列表下方的固定按钮（不跟列表一起滚）。
+        // 预览稿：“加载更多”是蓝色文字链接（不跟列表一起滚），下面一行已加载数。
         btnLoadMore = findViewById(R.id.btn_load_more);
+        loadMoreCountView = findViewById(R.id.load_more_count);
         btnLoadMore.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -775,14 +777,22 @@ public class MainActivity extends Activity {
         if (adapter != null) {
             adapter.notifyDataSetChanged();
         }
-        // “加载更多”固定按钮：还有没加载的才显示，并写清已加载/总数。
+        // 预览稿：加载更多是蓝色文字链接，下面一行“已加载 N / 共 M 条”。
         if (btnLoadMore != null) {
             if (entries.size() < totalMatching) {
                 btnLoadMore.setVisibility(View.VISIBLE);
-                btnLoadMore.setText("▼ 加载更多（已加载 " + entries.size()
-                        + " / 共 " + totalMatching + " 条）");
+                btnLoadMore.setText("加载更多");
             } else {
                 btnLoadMore.setVisibility(View.GONE);
+            }
+        }
+        if (loadMoreCountView != null) {
+            if (entries.size() < totalMatching) {
+                loadMoreCountView.setVisibility(View.VISIBLE);
+                loadMoreCountView.setText("已加载 " + entries.size()
+                        + " / 共 " + totalMatching + " 条");
+            } else {
+                loadMoreCountView.setVisibility(View.GONE);
             }
         }
         updateStatusStrip();
@@ -1152,7 +1162,7 @@ public class MainActivity extends Activity {
             TextView badge = row.findViewById(R.id.entry_badge);
             TextView title = row.findViewById(R.id.entry_title);
             TextView sub = row.findViewById(R.id.entry_sub);
-            badge.setText(e.kind == null || e.kind.isEmpty() ? "file" : e.kind);
+            badge.setText(categoryName(e.kind));
             // 预览稿：徽标是浅底 + 类型色文字（不是深底白字）。
             badge.setTextColor(kindColor(e.kind));
             android.graphics.drawable.GradientDrawable badgeBg =
@@ -1172,7 +1182,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 类型徽标文字配色。 */
+    /** 类型徽标文字配色（按原预览稿：HTTP 绿、小程序青）。 */
     private static int kindColor(String kind) {
         if ("js".equals(kind)) {
             return 0xFF2E7D32;
@@ -1183,8 +1193,11 @@ public class MainActivity extends Activity {
         if ("rpc".equals(kind) || "mtop".equals(kind)) {
             return 0xFF1565C0;
         }
-        if ("http".equals(kind) || "minihttp".equals(kind)) {
-            return 0xFFEF6C00;
+        if ("http".equals(kind)) {
+            return 0xFF2E7D32;
+        }
+        if ("minihttp".equals(kind)) {
+            return 0xFF00838F;
         }
         if ("trigger".equals(kind) || "xlight".equals(kind) || "h5".equals(kind)) {
             return 0xFF00838F;
@@ -1206,8 +1219,11 @@ public class MainActivity extends Activity {
         if ("rpc".equals(kind) || "mtop".equals(kind)) {
             return 0xFFDBEAFE;
         }
-        if ("http".equals(kind) || "minihttp".equals(kind)) {
-            return 0xFFFFF3E0;
+        if ("http".equals(kind)) {
+            return 0xFFE8F5E9;
+        }
+        if ("minihttp".equals(kind)) {
+            return 0xFFE0F2F1;
         }
         if ("trigger".equals(kind) || "xlight".equals(kind) || "h5".equals(kind)) {
             return 0xFFE0F2F1;

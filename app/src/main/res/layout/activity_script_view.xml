@@ -189,6 +189,42 @@
         android:ellipsize="middle" />
 
     <!-- 正文：等宽 + 行号（行号开关在代码里控制，默认开）。 -->
+    <!-- 预览稿：.bin 文件多一行——“已解码 .dis.txt · 解码查看 / 查看原始 hex”
+         两个按钮，点解码直接在本页打开反汇编，不用来回跳。只在 .bin 时显示。 -->
+    <LinearLayout
+        android:id="@+id/bin_action_row"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/bin_decode_status"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="未解码"
+            android:textSize="12sp"
+            android:textColor="#666666" />
+
+        <Button
+            android:id="@+id/btn_bin_decode"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="解码查看"
+            android:textSize="13sp" />
+
+        <Button
+            android:id="@+id/btn_bin_hex"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:text="查看原始 hex"
+            android:textSize="13sp" />
+    </LinearLayout>
+
     <ScrollView
         android:layout_width="match_parent"
         android:layout_height="0dp"

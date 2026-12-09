@@ -60,6 +60,14 @@ private TextView prevMatchView;
 private TextView nextMatchView;
 private TextView formatBtn;
 private TextView rawBtn;
+/** .bin 操作行：解码状态 + 解码查看 / 查看原始 hex（只在 .bin 时显示）。 */
+private android.view.View binActionRow;
+private TextView binDecodeStatusView;
+/** .bin 的 hex 文本（解码后可切回来）；解码出的反汇编文本。 */
+private String binHexText = null;
+private String binDisText = null;
+/** 当前 .bin 文件（解码用）。 */
+private java.io.File binFile = null;
 /** 当前是否格式化显示（默认开，预览稿的“格式化”选中）。 */
 private boolean formattedOn = true;
 /** 当前显示的文本（可能带行号）；搜索在它上面做。 */
@@ -91,6 +99,20 @@ finish();
 kindBadgeView = findViewById(R.id.kind_badge);
 fileNameView = findViewById(R.id.file_name);
 bottomHintView = findViewById(R.id.bottom_hint);
+binActionRow = findViewById(R.id.bin_action_row);
+binDecodeStatusView = findViewById(R.id.bin_decode_status);
+findViewById(R.id.btn_bin_decode).setOnClickListener(new View.OnClickListener() {
+    @Override
+    public void onClick(View v) {
+        decodeBinInViewer();
+    }
+});
+findViewById(R.id.btn_bin_hex).setOnClickListener(new View.OnClickListener() {
+    @Override
+    public void onClick(View v) {
+        showBinHex();
+    }
+});
 formatBtn = findViewById(R.id.btn_format);
 rawBtn = findViewById(R.id.btn_raw);
 formatBtn.setOnClickListener(new View.OnClickListener() {
@@ -225,6 +247,14 @@ fullText = "\n"
 + "大小：" + data.length + " 字节，仅展示前 "
 + Math.min(data.length, HEX_SHOW) + " 字节的 hex：\n\n"
 + hexDump(data, HEX_SHOW);
+binHexText = fullText;
+binFile = file;
+// 预览稿：.bin 多一行解码操作（解码查看 / 查看原始 hex）。
+binActionRow.setVisibility(View.VISIBLE);
+java.io.File disFile = new java.io.File(file.getParentFile(),
+file.getName() + ".dis.txt");
+binDecodeStatusView.setText(disFile.exists()
+? "已解码 .dis.txt" : "未解码");
 truncated = false;
 applyDisplayText();
 loadFullBtn.setVisibility(View.GONE);
@@ -754,6 +784,86 @@ out.write(buf, 0, n);
 }
 }
 return out.toByteArray();
+}
+
+/** 预览稿：.bin 点“解码查看”——在本页直接打开反汇编，不用来回跳。
+ * 已有 .dis.txt 就直接读，没有就现解并写一份（与主页解码同一套逻辑）。 */
+private void decodeBinInViewer() {
+if (binFile == null) {
+return;
+}
+if (binDisText != null) {
+fullText = binDisText;
+truncated = false;
+applyDisplayText();
+return;
+}
+final java.io.File disFile = new java.io.File(binFile.getParentFile(),
+binFile.getName() + ".dis.txt");
+binDecodeStatusView.setText("正在解码…");
+new Thread(new Runnable() {
+@Override
+public void run() {
+try {
+String text;
+if (disFile.exists()) {
+text = new String(readFully(disFile),
+java.nio.charset.StandardCharsets.UTF_8);
+} else {
+byte[] data = readFully(binFile);
+try (java.io.InputStream op =
+getAssets().open("quickjs-opcode.h")) {
+text = QbcDisassembler.disassemble(data, op,
+"QuickJS bytecode disassembly - "
++ binFile.getName());
+}
+try (java.io.OutputStreamWriter w =
+new java.io.OutputStreamWriter(
+new java.io.FileOutputStream(disFile),
+java.nio.charset.StandardCharsets.UTF_8)) {
+w.write(text);
+}
+}
+final String disText = text;
+runOnUiThread(new Runnable() {
+@Override
+public void run() {
+if (destroyed) {
+return;
+}
+binDisText = disText;
+binDecodeStatusView.setText("已解码 .dis.txt");
+fullText = disText;
+truncated = false;
+applyDisplayText();
+}
+});
+} catch (final Exception e) {
+runOnUiThread(new Runnable() {
+@Override
+public void run() {
+if (destroyed) {
+return;
+}
+binDecodeStatusView.setText("解码失败");
+android.widget.Toast.makeText(ScriptViewActivity.this,
+"解码失败：" + e.getMessage(),
+android.widget.Toast.LENGTH_LONG).show();
+}
+});
+}
+}
+}, "XRScriptCapture-viewer-decode").start();
+}
+
+/** .bin 点“查看原始 hex”——切回 hex 展示。 */
+private void showBinHex() {
+if (binHexText == null) {
+return;
+}
+fullText = binHexText;
+truncated = false;
+applyDisplayText();
 }
 
 private static String hexDump(byte[] data, int max) {
