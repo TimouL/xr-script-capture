@@ -176,7 +176,9 @@ public class MainActivity extends Activity {
     private Button btnLoadMore;
     /** 版本角标与新版横幅（onCreate 里绑定）。 */
     private TextView versionChip;
-    private LinearLayout updateBanner;
+    /** 新版横幅（v2.0.18：布局里是 MaterialCardView，只调 View 的方法，
+     * 字段用 View，别写成 LinearLayout，否则强转闪退）。 */
+    private View updateBanner;
     private TextView updateBannerText;
     /** 有新版时置 true（横幅与角标用）；最新版信息。 */
     private boolean hasUpdate;
