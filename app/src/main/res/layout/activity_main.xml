@@ -1,16 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- v2.0.18：主页按预览稿还原（Material 组件）。
-     预览稿主页只有：顶栏、更新横幅、一行状态条、搜索框、横滑类型 chips、
-     卡片列表、固定“加载更多”、底栏。
-     预览里没有顶部的统计卡片：状态缩成一行（点一下开诊断面板），诊断和
-     Hook 灯不 inline 展开；类型 chips 是横向滚动单行，不折行。
-     旧的筛选栏（filter_bar）和底部筛选面板已删：筛选只走搜索 + 类型 chips。
-     “加载更多”是列表下方的固定按钮，不跟列表一起滚。 -->
+<!-- v2.0.18：主页按原预览稿 1:1（2026-12-09 22:40 用户发的原预览截图）。
+     浅灰底（#F5F5F5）；搜索是浅灰圆角药丸无描边；状态是一条白底圆角条
+     （绿点 + 条数·占用·最新时间，右边“正常 ›”，点一下开诊断面板）；
+     快捷筛选是分类文字（全部/脚本/字节码/RPC/Mtop），只有选中的有浅蓝
+     药丸底，其他是纯文字，横向滚动不折行；列表是平铺行（不是卡片），
+     浅蓝底蓝字徽标 + 接口名 + 时间·大小·内容片段，右边有 ›；
+     版本角标是粉底红字药丸，新版横幅是粉底红边框。
+     顶上的“主页/查看脚本/设置”页签只是预览稿里方便切换看的，不做到 App 里。 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
+    android:background="#F5F5F5"
     android:padding="12dp">
 
     <!-- 顶栏：标题 + 版本角标 + 重启支付宝 + 设置 -->
@@ -27,18 +29,24 @@
             android:layout_weight="1"
             android:text="XR脚本抓取"
             android:textSize="19sp"
-            android:textStyle="bold" />
+            android:textStyle="bold"
+            android:textColor="#212121" />
 
-        <!-- v2.0.18：版本角标（平时灰字当前版本；有新版时红字“· 有新版”）。
+        <!-- 预览稿：版本角标是粉底红字药丸（平时只显示版本；有新版时红字“· 有新版”）。
              点一下：有新版时弹新版说明，没新版时手动检查一次。 -->
         <TextView
             android:id="@+id/version_chip"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginEnd="4dp"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:paddingTop="4dp"
+            android:paddingBottom="4dp"
+            android:background="@drawable/version_chip_bg"
             android:text="v2.0.18"
             android:textSize="12sp"
-            android:textColor="#888888"
+            android:textColor="#D32F2F"
             android:clickable="true"
             android:focusable="true" />
 
@@ -51,8 +59,7 @@
             android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="重启支付宝" />
 
-        <!-- v2.0.18：设置按钮是无边框 ImageButton（齿轮图标），之前是原生
-             Button 套 Material 按钮底色，实机上是个灰方块。 -->
+        <!-- 设置按钮是无边框 ImageButton（齿轮图标）。 -->
         <ImageButton
             android:id="@+id/btn_settings"
             android:layout_width="48dp"
@@ -63,15 +70,13 @@
             android:contentDescription="设置" />
     </LinearLayout>
 
-    <!-- v2.0.18：新版横幅（有新版时才显示，点一下看更新说明）。 -->
-    <com.google.android.material.card.MaterialCardView
+    <!-- 预览稿：新版横幅（粉底红边框，有新版时才显示，点一下看更新说明）。 -->
+    <LinearLayout
         android:id="@+id/update_banner"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
-        app:cardBackgroundColor="#FDECEA"
-        app:cardCornerRadius="12dp"
-        app:cardElevation="0dp"
+        android:background="@drawable/banner_bg"
         android:clickable="true"
         android:focusable="true"
         android:visibility="gone">
@@ -80,11 +85,11 @@
             android:id="@+id/update_banner_text"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:padding="10dp"
+            android:padding="12dp"
             android:text="发现新版，点此查看更新"
             android:textSize="14sp"
-            android:textColor="#B00020" />
-    </com.google.android.material.card.MaterialCardView>
+            android:textColor="#212121" />
+    </LinearLayout>
 
     <TextView
         android:id="@+id/hint"
@@ -103,57 +108,92 @@
         android:text="去授权"
         android:visibility="gone" />
 
-    <!-- 预览稿：一行状态条（不是卡片），点一下开诊断面板（诊断 + Hook 灯在面板里）。
-         内容例：已加载 100 / 共 24704 条 · 75.42 MB · 正常 -->
-    <TextView
+    <!-- 预览稿：搜索框是浅灰圆角药丸（无描边），放大镜 + 占位文字。 -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:layout_marginTop="8dp"
+        android:background="@drawable/search_pill_bg"
+        android:gravity="center_vertical"
+        android:paddingStart="14dp"
+        android:paddingEnd="14dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="⌕"
+            android:textSize="18sp"
+            android:textColor="#9E9E9E" />
+
+        <EditText
+            android:id="@+id/search_input"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:layout_marginStart="8dp"
+            android:background="@android:color/transparent"
+            android:hint="搜索接口 / 文件名 / 标签…"
+            android:textColorHint="#9E9E9E"
+            android:textSize="14sp"
+            android:singleLine="true" />
+    </LinearLayout>
+
+    <!-- 预览稿：一行状态条是白底圆角条，绿点 + 条数·占用·最新时间，右边“正常 ›”。
+         点一下开诊断面板（诊断 + Hook 灯在面板里）。 -->
+    <LinearLayout
         android:id="@+id/status_strip"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
-        android:paddingTop="2dp"
-        android:paddingBottom="2dp"
-        android:text="—"
-        android:textSize="13sp"
-        android:textColor="#666666"
-        android:singleLine="true"
-        android:ellipsize="end"
+        android:background="@drawable/status_bar_bg"
+        android:gravity="center_vertical"
+        android:padding="12dp"
         android:clickable="true"
-        android:focusable="true"
-        android:background="?attr/selectableItemBackground" />
+        android:focusable="true">
 
-    <!-- v2.0.18：搜索框（描边样式，按名字/hook/文件名子串过滤，输完 300ms 后重查）。 -->
-    <com.google.android.material.textfield.TextInputLayout
-        android:id="@+id/search_box"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox"
-        app:hintEnabled="false">
-
-        <com.google.android.material.textfield.TextInputEditText
-            android:id="@+id/search_input"
-            android:layout_width="match_parent"
+        <TextView
+            android:id="@+id/status_dot"
+            android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:hint="搜索名字 / hook / 文件名…"
-            android:textSize="14sp"
-            android:singleLine="true" />
-    </com.google.android.material.textfield.TextInputLayout>
+            android:text="●"
+            android:textSize="12sp"
+            android:textColor="#1A9E54" />
 
-    <!-- 预览稿：快捷筛选 chips 横向滚动单行，不折行（ChipGroup 外套 HorizontalScrollView）。
-         单选；点一下按该类型过滤，再点取消。 -->
+        <TextView
+            android:id="@+id/status_strip_text"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:layout_marginStart="8dp"
+            android:text="—"
+            android:textSize="14sp"
+            android:textColor="#212121"
+            android:singleLine="true"
+            android:ellipsize="end" />
+
+        <TextView
+            android:id="@+id/status_strip_state"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:text="正常 ›"
+            android:textSize="14sp"
+            android:textColor="#757575" />
+    </LinearLayout>
+
+    <!-- 预览稿：快捷筛选是分类文字（全部/脚本/字节码/RPC/Mtop），只有选中的
+         有浅蓝药丸底，其他是纯文字；横向滚动单行，不折行。 -->
     <HorizontalScrollView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
         android:scrollbars="none">
 
-        <com.google.android.material.chip.ChipGroup
+        <LinearLayout
             android:id="@+id/kind_chip_row"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            app:singleLine="true"
-            app:singleSelection="true"
-            app:selectionRequired="false" />
+            android:orientation="horizontal" />
     </HorizontalScrollView>
 
     <ListView
@@ -161,9 +201,10 @@
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_marginTop="8dp"
-        android:layout_weight="1" />
+        android:layout_weight="1"
+        android:background="#FFFFFF" />
 
-    <!-- v2.0.18：加载更多（固定按钮，不跟列表一起滚；还有更多才显示）。 -->
+    <!-- 加载更多（固定按钮，不跟列表一起滚；还有更多才显示）。 -->
     <com.google.android.material.button.MaterialButton
         android:id="@+id/btn_load_more"
         android:layout_width="match_parent"

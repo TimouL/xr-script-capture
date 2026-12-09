@@ -80,8 +80,11 @@ import java.util.Set;
 public class MainActivity extends Activity {
 
     private TextView hintView;
-    /** 预览稿：一行状态条（点一下开诊断面板）；诊断文本存在 diagText 里。 */
-    private TextView statusStrip;
+    /** 预览稿：一行状态条是白底圆角条（点一下开诊断面板）；诊断文本存在 diagText 里。 */
+    private android.view.View statusStrip;
+    private TextView statusStripText;
+    private TextView statusStripState;
+    private TextView statusDot;
     private String diagText = "";
     private ListView listView;
     /** 已加载的条目（累积；“加载更多”时追加；已按当前筛选查过库）。 */
@@ -158,16 +161,15 @@ public class MainActivity extends Activity {
     /** 正在 reload（加载更多时若 reload 在跑则不追加）。 */
     private boolean loading;
 
-    /** 搜索框与类型 chips（onCreate 里绑定）。 */
+    /** 搜索框与分类筛选（onCreate 里绑定）。 */
     private EditText searchInput;
-    /** 类型 chips（ChipGroup，单选）。 */
-    private com.google.android.material.chip.ChipGroup kindChipRow;
+    /** 分类筛选行（LinearLayout 横向，单选；原预览稿的 全部/脚本/字节码/RPC/Mtop）。 */
+    private android.widget.LinearLayout kindChipRow;
     /** “加载更多”固定按钮（列表下方，不跟列表一起滚）。 */
     private Button btnLoadMore;
     /** 版本角标与新版横幅（onCreate 里绑定）。 */
     private TextView versionChip;
-    /** 新版横幅（v2.0.18：布局里是 MaterialCardView，只调 View 的方法，
-     * 字段用 View，别写成 LinearLayout，否则强转闪退）。 */
+    /** 新版横幅（v2.0.18：布局里是 LinearLayout + banner_bg，只调 View 的方法）。 */
     private View updateBanner;
     private TextView updateBannerText;
     /** 有新版时置 true（横幅与角标用）；最新版信息。 */
@@ -268,8 +270,11 @@ public class MainActivity extends Activity {
             }
         });
 
-        // 预览稿：一行状态条，点一下开诊断面板（诊断 + Hook 灯在面板里，不 inline 展开）。
+        // 预览稿：一行状态条是白底圆角条，点一下开诊断面板（诊断 + Hook 灯在面板里，不 inline 展开）。
         statusStrip = findViewById(R.id.status_strip);
+        statusStripText = findViewById(R.id.status_strip_text);
+        statusStripState = findViewById(R.id.status_strip_state);
+        statusDot = findViewById(R.id.status_dot);
         statusStrip.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -602,8 +607,8 @@ public class MainActivity extends Activity {
         // 加载期间：已有列表保留；首次加载（列表为空）显示“加载中…”。
         if (entries.isEmpty() && adapter != null) {
             adapter.notifyDataSetChanged();
-            if (statusStrip != null) {
-                statusStrip.setText("加载中…");
+            if (statusStripText != null) {
+                statusStripText.setText("加载中…");
             }
         }
         final String indexName = currentIndexName;
@@ -835,71 +840,152 @@ public class MainActivity extends Activity {
                 .show();
     }
 
-    /** 状态卡（v2.0.7）：总计 / 占用 / 最近三格；状态格在 reload 末尾
-     * 由 updateStatusState 单独填。占用取数据库缓存，不再每轮扫目录。
-     * 顶部统计第二行：HTTP N 与小程序 N（kind=minihttp 单独计数，全索引口径）。 */
-    /** 预览稿：一行状态条（不是统计卡）。内容：已加载/共 N 条 · 占用 · 状态。
+    /** 预览稿：一行状态条是白底圆角条。内容：绿点 + “N 条 · 占用 · 最新 HH:MM”
+     *（数字加粗），右边“正常 ›”/“不正常 ›”；绿点正常绿、不正常红。
      * 占用还没算出来时显示“计算中…”。 */
     private void updateStatusStrip() {
-        if (statusStrip == null) {
+        if (statusStripText == null) {
             return;
         }
-        String total = entries.size() < totalMatching
-                ? "已加载 " + entries.size() + " / 共 " + totalMatching + " 条"
-                : totalMatching + " 条";
+        String totalNum = entries.size() < totalMatching
+                ? "已加载 " + entries.size() + " / 共 " + totalMatching
+                : String.valueOf(totalMatching);
         String used = cachedDirBytes < 0 ? "计算中…" : formatSize(cachedDirBytes);
-        String state = diagSummary == null ? "—" : diagSummary;
-        statusStrip.setText(total + " · " + used + " · " + state);
+        String last = entries.isEmpty() ? "—" : displayTime(entries.get(0));
+        // 最新时间只取 HH:MM（预览稿是“最新 19:00”）。
+        if (last.length() >= 16) {
+            last = last.substring(11, 16);
+        }
+        String text = totalNum + " 条 · " + used + " · 最新 " + last;
+        android.text.SpannableString span =
+                new android.text.SpannableString(text);
+        // 数字加粗：条数、占用、最新时间三段。
+        boldSpan(span, text, totalNum);
+        boldSpan(span, text, used);
+        boldSpan(span, text, last);
+        statusStripText.setText(span);
+        boolean ok = "正常".equals(diagSummary);
+        if (statusStripState != null) {
+            statusStripState.setText(ok ? "正常 ›" : (diagSummary == null ? "—" : "不正常 ›"));
+        }
+        if (statusDot != null) {
+            statusDot.setTextColor(ok ? 0xFF1A9E54 : 0xFFB00020);
+        }
     }
 
-    /** 类型 chips（v2.0.18）：ChipGroup 单选，点一下按该类型过滤（再点取消）。
-     * 数字是该类型在当前索引下的条数；条数为 0 的类型不显示。
-     * 用 Material Chip（圆角药丸样式，选中带勾），不再是手涂色的 Button。 */
+    /** 把 text 里第一次出现的 piece 加粗。 */
+    private static void boldSpan(android.text.SpannableString span, String text, String piece) {
+        if (piece == null || piece.isEmpty()) {
+            return;
+        }
+        int i = text.indexOf(piece);
+        if (i < 0) {
+            return;
+        }
+        span.setSpan(new android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
+                i, i + piece.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+    }
+
+    /** 预览稿：快捷筛选是分类文字（全部/脚本/字节码/RPC/Mtop/HTTP/小程序…），
+     * 只有选中的有浅蓝药丸底，其他是纯文字；横向滚动单行，不折行。
+     * 单选：点一下按该分类过滤，再点取消（回到全部）。
+     * 条数为 0 的分类不显示；“全部”恒显示。 */
     private void buildKindChips() {
         if (kindChipRow == null) {
             return;
         }
         kindChipRow.removeAllViews();
-        if (kindCounts == null || kindCounts.isEmpty()) {
-            return;
-        }
-        for (String kind : TYPE_ORDER) {
-            Integer n = kindCounts.get(kind);
-            if (n == null || n.intValue() <= 0) {
-                continue;
-            }
-            final String k = kind;
-            com.google.android.material.chip.Chip chip =
-                    new com.google.android.material.chip.Chip(this);
-            chip.setText(kind + " " + n.intValue());
-            chip.setCheckable(true);
-            chip.setChecked(selType.size() == 1 && selType.contains(k));
-            chip.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    if (selType.size() == 1 && selType.contains(k)) {
-                        selType.clear();
-                    } else {
-                        selType.clear();
-                        selType.add(k);
-                    }
-                    reload();
+        addCategoryChip(null, "全部");
+        if (kindCounts != null) {
+            for (String kind : TYPE_ORDER) {
+                Integer n = kindCounts.get(kind);
+                if (n == null || n.intValue() <= 0) {
+                    continue;
                 }
-            });
-            kindChipRow.addView(chip);
+                addCategoryChip(kind, categoryName(kind));
+            }
         }
     }
 
-    /** 版本角标：平时只显示当前版本；有新版时追加红字“· 有新版”。 */
+    /** 分类显示名（原预览稿的叫法）。 */
+    private static String categoryName(String kind) {
+        if ("js".equals(kind)) {
+            return "脚本";
+        }
+        if ("bin".equals(kind)) {
+            return "字节码";
+        }
+        if ("rpc".equals(kind)) {
+            return "RPC";
+        }
+        if ("mtop".equals(kind)) {
+            return "Mtop";
+        }
+        if ("http".equals(kind)) {
+            return "HTTP";
+        }
+        if ("minihttp".equals(kind)) {
+            return "小程序";
+        }
+        return kind;
+    }
+
+    /** 一个分类文字：选中（kind==null 表全部且未选类型，或 selType 只有该 kind）
+     * 时浅蓝药丸底 + 深色字，否则透明底 + 深灰字。 */
+    private void addCategoryChip(final String kind, String label) {
+        final TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextSize(14);
+        int padH = (int) (14 * getResources().getDisplayMetrics().density);
+        int padV = (int) (7 * getResources().getDisplayMetrics().density);
+        tv.setPadding(padH, padV, padH, padV);
+        boolean selected = kind == null ? selType.isEmpty()
+                : (selType.size() == 1 && selType.contains(kind));
+        if (selected) {
+            tv.setBackgroundResource(R.drawable.chip_selected_bg);
+            tv.setTextColor(0xFF212121);
+            tv.setTypeface(null, android.graphics.Typeface.BOLD);
+        } else {
+            tv.setBackgroundResource(0);
+            tv.setTextColor(0xFF616161);
+        }
+        android.widget.LinearLayout.LayoutParams lp =
+                new android.widget.LinearLayout.LayoutParams(
+                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                        android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+        int margin = (int) (4 * getResources().getDisplayMetrics().density);
+        lp.setMargins(margin, 0, margin, 0);
+        tv.setLayoutParams(lp);
+        tv.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (kind == null) {
+                    selType.clear();
+                } else if (selType.size() == 1 && selType.contains(kind)) {
+                    selType.clear();
+                } else {
+                    selType.clear();
+                    selType.add(kind);
+                }
+                reload();
+            }
+        });
+        kindChipRow.addView(tv);
+    }
+
+    /** 预览稿：版本角标是粉底红字药丸。有新版时显示“vX.Y.Z · 有新版”，
+     * 粉底红字；没新版时只显示当前版本，灰字透明底。 */
     private void updateVersionChip() {
         if (versionChip == null) {
             return;
         }
         String text = "v" + BuildConfig.VERSION_NAME;
         if (hasUpdate && latestVersion != null && !latestVersion.isEmpty()) {
-            text += " · 有新版 v" + latestVersion;
-            versionChip.setTextColor(0xFFB00020);
+            text += " · 有新版";
+            versionChip.setBackgroundResource(R.drawable.version_chip_bg);
+            versionChip.setTextColor(0xFFD32F2F);
         } else {
+            versionChip.setBackgroundResource(0);
             versionChip.setTextColor(0xFF888888);
         }
         versionChip.setText(text);
@@ -1067,17 +1153,26 @@ public class MainActivity extends Activity {
             TextView title = row.findViewById(R.id.entry_title);
             TextView sub = row.findViewById(R.id.entry_sub);
             badge.setText(e.kind == null || e.kind.isEmpty() ? "file" : e.kind);
-            badge.setBackgroundColor(kindColor(e.kind));
+            // 预览稿：徽标是浅底 + 类型色文字（不是深底白字）。
+            badge.setTextColor(kindColor(e.kind));
+            android.graphics.drawable.GradientDrawable badgeBg =
+                    new android.graphics.drawable.GradientDrawable();
+            badgeBg.setColor(kindBgColor(e.kind));
+            badgeBg.setCornerRadius(4 * getResources().getDisplayMetrics().density);
+            badge.setBackground(badgeBg);
             // 预览稿：接口名当标题（e.name，如“ri3 post”），文件名退到详情里。
             title.setText((e.name == null || e.name.isEmpty()) ? e.file : e.name);
-            String filePart = (e.file == null || e.file.isEmpty()) ? "" : e.file + " · ";
-            sub.setText(filePart + e.hook + " · " + e.kind + " · " + formatSize(e.size)
-                    + " · " + displayTime(e));
+            // 预览稿副标题：时间（HH:MM:SS）· 大小 · hook。
+            String t = displayTime(e);
+            if (t.length() >= 19) {
+                t = t.substring(11, 19);
+            }
+            sub.setText(t + " · " + formatSize(e.size) + " · " + e.hook);
             return row;
         }
     }
 
-    /** 类型徽标配色。 */
+    /** 类型徽标文字配色。 */
     private static int kindColor(String kind) {
         if ("js".equals(kind)) {
             return 0xFF2E7D32;
@@ -1098,6 +1193,29 @@ public class MainActivity extends Activity {
             return 0xFF5D4037;
         }
         return 0xFF757575;
+    }
+
+    /** 类型徽标浅底配色（与 kindColor 配对，预览稿的浅蓝底蓝字）。 */
+    private static int kindBgColor(String kind) {
+        if ("js".equals(kind)) {
+            return 0xFFE8F5E9;
+        }
+        if ("bin".equals(kind)) {
+            return 0xFFF3E5F5;
+        }
+        if ("rpc".equals(kind) || "mtop".equals(kind)) {
+            return 0xFFDBEAFE;
+        }
+        if ("http".equals(kind) || "minihttp".equals(kind)) {
+            return 0xFFFFF3E0;
+        }
+        if ("trigger".equals(kind) || "xlight".equals(kind) || "h5".equals(kind)) {
+            return 0xFFE0F2F1;
+        }
+        if ("dis".equals(kind)) {
+            return 0xFFEFEBE9;
+        }
+        return 0xFFF5F5F5;
     }
 
     /** 预览稿：点一行状态条开诊断面板（诊断文本 + Hook 灯在面板里，不 inline 展开）。

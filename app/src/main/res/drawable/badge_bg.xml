@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 预览稿：类型徽标是浅蓝底蓝字（不是深蓝实底白字），小圆角。 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="#DBEAFE" />
+    <corners android:radius="4dp" />
+</shape>

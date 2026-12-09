@@ -1,22 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- v2.0.18：主页列表卡片行（类型徽标 + 接口名 + 文件名·hook·类型·大小·时间）。
-     预览稿：接口名当标题，文件名退到详情里。
-     MaterialCardView（圆角 12dp），不再是 Holo 的 dialog_holo_light_frame。 -->
-<com.google.android.material.card.MaterialCardView xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:app="http://schemas.android.com/apk/res-auto"
+<!-- v2.0.18：主页列表行按原预览稿 1:1——平铺行（不是卡片），浅蓝底蓝字徽标
+     + 接口名标题 + 时间·大小·内容片段副标题，右边有 ›。
+     行与行之间用 1dp 浅灰分隔线。 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:layout_marginTop="6dp"
-    android:layout_marginStart="2dp"
-    android:layout_marginEnd="2dp"
-    app:cardCornerRadius="12dp"
-    app:cardElevation="1dp">
+    android:orientation="vertical"
+    android:background="#FFFFFF">
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="horizontal"
-        android:padding="10dp"
+        android:paddingStart="12dp"
+        android:paddingEnd="12dp"
+        android:paddingTop="10dp"
+        android:paddingBottom="10dp"
         android:gravity="center_vertical">
 
         <TextView
@@ -24,12 +23,13 @@
             android:layout_width="52dp"
             android:layout_height="wrap_content"
             android:gravity="center"
-            android:padding="4dp"
-            android:text="js"
+            android:paddingTop="4dp"
+            android:paddingBottom="4dp"
+            android:background="@drawable/badge_bg"
+            android:text="rpc"
             android:textSize="11sp"
             android:textStyle="bold"
-            android:textColor="#FFFFFF"
-            android:background="#2E7D32" />
+            android:textColor="#1565C0" />
 
         <LinearLayout
             android:layout_width="0dp"
@@ -44,6 +44,7 @@
                 android:layout_height="wrap_content"
                 android:textSize="14sp"
                 android:textStyle="bold"
+                android:textColor="#212121"
                 android:singleLine="true"
                 android:ellipsize="middle" />
 
@@ -58,6 +59,20 @@
                 android:ellipsize="end" />
         </LinearLayout>
 
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:text="›"
+            android:textSize="18sp"
+            android:textColor="#BDBDBD" />
+
     </LinearLayout>
 
-</com.google.android.material.card.MaterialCardView>
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:layout_marginStart="12dp"
+        android:background="#F0F0F0" />
+
+</LinearLayout>
