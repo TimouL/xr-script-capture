@@ -1,101 +1,219 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- v2.0.18：脚本查看器——标题 + 元数据行 + 工具栏（复制/搜索/行号）+ 正文。 -->
+<!-- v2.0.18：脚本查看器按原预览稿 1:1（2026-12-09 22:50 用户发的原预览截图）。
+     顶栏：返回 ‹ + 接口名标题 + 类型徽标（浅蓝底蓝字药丸）+ 复制图标；
+     搜索是浅灰圆角药丸（放大镜 + “在内容里查找…”）；
+     元数据行：时间 · 大小 · MD5 8 位 · 内容片段；
+     格式化/原始切换：选中才有浅蓝药丸底；
+     文件名一行；正文等宽 + 行号；底部“本条只有 1 行，已是全文”。 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
+    android:background="#F5F5F5"
     android:padding="12dp">
 
-    <TextView
-        android:id="@+id/title"
+    <!-- 顶栏：返回 + 标题 + 类型徽标 + 复制图标 -->
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:textSize="14sp"
-        android:textStyle="bold" />
+        android:orientation="horizontal"
+        android:gravity="center_vertical">
 
-    <!-- 元数据：大小 / 时间 / 类型（.bin 时还有 hex 说明）。 -->
+        <TextView
+            android:id="@+id/btn_back"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="‹"
+            android:textSize="24sp"
+            android:textColor="#212121"
+            android:paddingEnd="8dp"
+            android:clickable="true"
+            android:focusable="true" />
+
+        <TextView
+            android:id="@+id/title"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:textSize="16sp"
+            android:textStyle="bold"
+            android:textColor="#212121"
+            android:singleLine="true"
+            android:ellipsize="middle" />
+
+        <TextView
+            android:id="@+id/kind_badge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:paddingTop="4dp"
+            android:paddingBottom="4dp"
+            android:background="@drawable/badge_bg"
+            android:text="rpc"
+            android:textSize="11sp"
+            android:textStyle="bold"
+            android:textColor="#1565C0" />
+
+        <TextView
+            android:id="@+id/btn_copy"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="12dp"
+            android:text="⧉"
+            android:textSize="20sp"
+            android:textColor="#212121"
+            android:clickable="true"
+            android:focusable="true" />
+    </LinearLayout>
+
+    <!-- 预览稿：搜索是浅灰圆角药丸（放大镜 + “在内容里查找…”）。 -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:layout_marginTop="8dp"
+        android:background="@drawable/search_pill_bg"
+        android:gravity="center_vertical"
+        android:paddingStart="14dp"
+        android:paddingEnd="14dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="⌕"
+            android:textSize="18sp"
+            android:textColor="#9E9E9E" />
+
+        <EditText
+            android:id="@+id/search_input"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:layout_marginStart="8dp"
+            android:background="@android:color/transparent"
+            android:hint="在内容里查找…"
+            android:textColorHint="#9E9E9E"
+            android:textSize="14sp"
+            android:singleLine="true" />
+
+        <!-- 搜索时显示命中数 + 上一个/下一个（平时隐藏）。 -->
+        <TextView
+            android:id="@+id/match_info"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:text=""
+            android:textSize="12sp"
+            android:textColor="#1565C0"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/btn_prev_match"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="4dp"
+            android:text="↑"
+            android:textSize="16sp"
+            android:textColor="#1565C0"
+            android:clickable="true"
+            android:focusable="true"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/btn_next_match"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="4dp"
+            android:text="↓"
+            android:textSize="16sp"
+            android:textColor="#1565C0"
+            android:clickable="true"
+            android:focusable="true"
+            android:visibility="gone" />
+    </LinearLayout>
+
+    <!-- 元数据行：时间 · 大小 · MD5 8 位 · 内容片段。 -->
     <TextView
         android:id="@+id/meta"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="4dp"
-        android:textSize="12sp"
-        android:textColor="#666666" />
+        android:layout_marginTop="8dp"
+        android:textSize="13sp"
+        android:textColor="#212121" />
 
-    <!-- 工具栏：复制全文 | 搜索框 + 上一个/下一个 + 匹配数 | 行号开关 -->
+    <!-- 格式化/原始切换：选中才有浅蓝药丸底，其他纯文字。 -->
     <LinearLayout
-        android:layout_width="match_parent"
+        android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
         android:orientation="horizontal"
         android:gravity="center_vertical">
 
-        <Button
-            android:id="@+id/btn_copy"
+        <TextView
+            android:id="@+id/btn_format"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="复制"
-            android:textSize="13sp" />
+            android:text="格式化"
+            android:textSize="14sp"
+            android:paddingStart="14dp"
+            android:paddingEnd="14dp"
+            android:paddingTop="7dp"
+            android:paddingBottom="7dp"
+            android:clickable="true"
+            android:focusable="true" />
 
-        <EditText
-            android:id="@+id/search_input"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:layout_marginStart="8dp"
-            android:hint="搜索…"
-            android:textSize="13sp"
-            android:singleLine="true" />
-
-        <Button
-            android:id="@+id/btn_prev_match"
+        <TextView
+            android:id="@+id/btn_raw"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
-            android:text="▲"
-            android:textSize="13sp" />
-
-        <Button
-            android:id="@+id/btn_next_match"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
-            android:text="▼"
-            android:textSize="13sp" />
-
-        <Button
-            android:id="@+id/btn_line_numbers"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
-            android:text="行号"
-            android:textSize="13sp" />
+            android:text="原始"
+            android:textSize="14sp"
+            android:paddingStart="14dp"
+            android:paddingEnd="14dp"
+            android:paddingTop="7dp"
+            android:paddingBottom="7dp"
+            android:clickable="true"
+            android:focusable="true" />
     </LinearLayout>
 
+    <!-- 文件名（一行，中间省略）。 -->
     <TextView
-        android:id="@+id/match_info"
+        android:id="@+id/file_name"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="2dp"
-        android:textSize="12sp"
-        android:textColor="#666666" />
+        android:layout_marginTop="6dp"
+        android:textSize="13sp"
+        android:textColor="#666666"
+        android:singleLine="true"
+        android:ellipsize="middle" />
 
+    <!-- 正文：等宽 + 行号（行号开关在代码里控制，默认开）。 -->
     <ScrollView
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_marginTop="8dp"
-        android:layout_weight="1">
+        android:layout_weight="1"
+        android:background="#FFFFFF">
 
-        <HorizontalScrollView
+        <TextView
+            android:id="@+id/body"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content">
-
-            <TextView
-                android:id="@+id/body"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:textSize="13sp" />
-        </HorizontalScrollView>
+            android:layout_height="wrap_content"
+            android:padding="10dp"
+            android:textSize="13sp"
+            android:fontFamily="monospace" />
     </ScrollView>
+
+    <!-- 底部提示：单行文件时“本条只有 1 行，已是全文”；截断时显示加载全文。 -->
+    <TextView
+        android:id="@+id/bottom_hint"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:gravity="center"
+        android:textSize="12sp"
+        android:textColor="#888888"
+        android:visibility="gone" />
 
 </LinearLayout>

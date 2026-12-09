@@ -18,10 +18,8 @@ import android.widget.TextView;
 import android.widget.TimePicker;
 import android.widget.Toast;
 
-import androidx.cardview.widget.CardView;
-
-/** 设置页（v2.0.8）：Hook 配置成分层配置页——大类卡片（MaterialCardView，
- * 圆角 12dp）下面展开 19 个 hook 点，每点一行 SwitchMaterial 开关 +
+/** 设置页（v2.0.8）：Hook 配置成分层配置页——大类分组（平铺，不是卡片）
+ * 下面展开 hook 点，每点一行开关 +
  * hook 名（等宽字体）+ 分级徽章 + 用途说明；顶部 3 个预设（全部开启 /
  * 只抓脚本 / 全部关闭）+ 汇总行“已开启 X / 19 个 hook 点”。卡片与行由
  * CaptureStore.HOOK_POINT_* 表驱动；开关改动实时保存到 hooks.json
@@ -186,6 +184,13 @@ public class SettingsActivity extends Activity {
         hookSummary = findViewById(R.id.hook_summary);
         pointEnabled = CaptureStore.readHookPointSettings();
         buildHookCards();
+        // 预览稿：顶栏返回 ‹ 回主页。
+        findViewById(R.id.btn_back).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                finish();
+            }
+        });
         findViewById(R.id.preset_all).setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -457,9 +462,8 @@ public class SettingsActivity extends Activity {
 
     // ---------- Hook 配置页：建卡片 ----------
 
-    /** 按 HOOK_POINT_* 表建大类卡片：每个大类一张 MaterialCardView（圆角
-     * 12dp，带阴影），卡片头是大类名 + “n/m 开”计数 + 展开/收起箭头，
-     * 下面是该大类的 hook 点行；默认全部展开。 */
+    /** 按 HOOK_POINT_* 表建大类分组（预览稿：平铺分组，不是卡片；组头是
+     * 大类名 + “n/m 开 ›”，点开/收起；默认全部展开）。 */
     private void buildHookCards() {
         LinearLayout container = findViewById(R.id.hook_cards);
         container.removeAllViews();
@@ -476,7 +480,7 @@ public class SettingsActivity extends Activity {
             categoryOfPoint[i] = cat;
             if (!catOrder.contains(cat)) {
                 catOrder.add(cat);
-                // 已知大类用中文名；未知大类直接用 key 作卡片名，不丢信息。
+                // 已知大类用中文名；未知大类直接用 key 作分组名，不丢信息。
                 catNames.add(cat >= 0 && cat < CATEGORY_NAMES.length
                         ? CATEGORY_NAMES[cat]
                         : CaptureStore.HOOK_POINT_CATEGORIES[i]);
@@ -494,21 +498,16 @@ public class SettingsActivity extends Activity {
         for (int c = 0; c < catOrder.size(); c++) {
             final int catIdx = c;
             int cat = catOrder.get(c);
-            CardView card = new CardView(this);
-            LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+            // 平铺分组：没有卡片背景/阴影，直接是一块区域。
+            LinearLayout group = new LinearLayout(this);
+            group.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout.LayoutParams groupLp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT);
-            cardLp.topMargin = dp(8);
-            card.setLayoutParams(cardLp);
-            card.setRadius(dp(12));
-            card.setCardElevation(dp(4));
-            card.setUseCompatPadding(true);
+            groupLp.topMargin = dp(12);
+            group.setLayoutParams(groupLp);
 
-            LinearLayout cardBody = new LinearLayout(this);
-            cardBody.setOrientation(LinearLayout.VERTICAL);
-            cardBody.setPadding(dp(12), dp(8), dp(12), dp(8));
-
-            // 卡片头：大类名（加粗）+ “n/m 开”计数 + 展开/收起箭头。
+            // 组头：大类名（加粗）+ “n/m 开 ›”。
             LinearLayout header = new LinearLayout(this);
             header.setOrientation(LinearLayout.HORIZONTAL);
             header.setGravity(Gravity.CENTER_VERTICAL);
@@ -521,19 +520,16 @@ public class SettingsActivity extends Activity {
                     0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
             header.addView(nameView, nameLp);
             TextView countView = new TextView(this);
-            countView.setTextSize(12);
+            countView.setTextSize(13);
             countView.setTextColor(0xFF757575);
-            LinearLayout.LayoutParams countLp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT);
-            countLp.rightMargin = dp(8);
-            header.addView(countView, countLp);
+            header.addView(countView);
+            categoryCountViews[c] = countView;
+            // 箭头与计数合在一起由 refreshCategoryExpanded 填“n/m 开 ›/⌄”。
             TextView arrowView = new TextView(this);
-            arrowView.setText("▼");
+            arrowView.setText("");
             arrowView.setTextSize(13);
             arrowView.setTextColor(0xFF757575);
             header.addView(arrowView);
-            categoryCountViews[c] = countView;
             categoryArrowViews[c] = arrowView;
 
             // 该大类的 hook 点行。
@@ -562,10 +558,9 @@ public class SettingsActivity extends Activity {
                     refreshCategoryExpanded(catIdx);
                 }
             });
-            cardBody.addView(header);
-            cardBody.addView(pointList);
-            card.addView(cardBody);
-            container.addView(card);
+            group.addView(header);
+            group.addView(pointList);
+            container.addView(group);
         }
     }
 
@@ -577,8 +572,16 @@ public class SettingsActivity extends Activity {
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(0, dp(6), 0, dp(6));
 
+        LinearLayout middle = new LinearLayout(this);
+        middle.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams middleLp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        row.addView(middle, middleLp);
+
+        // 预览稿：开关在右边，开时是绿色（不是默认的蓝/灰）。
         Switch sw = new Switch(this);
         sw.setChecked(idx < pointEnabled.length && pointEnabled[idx]);
+        setSwitchGreen(sw);
         sw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
@@ -592,14 +595,11 @@ public class SettingsActivity extends Activity {
             }
         });
         pointSwitches[idx] = sw;
-        row.addView(sw);
-
-        LinearLayout middle = new LinearLayout(this);
-        middle.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams middleLp = new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        middleLp.leftMargin = dp(12);
-        row.addView(middle, middleLp);
+        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        swLp.leftMargin = dp(12);
+        row.addView(sw, swLp);
 
         // 第一行：hook 名（等宽）+ 分级徽章。
         LinearLayout line1 = new LinearLayout(this);
@@ -621,7 +621,7 @@ public class SettingsActivity extends Activity {
         badgeLp.leftMargin = dp(8);
         if (tier == TIER_CORE) {
             badge.setBackgroundResource(R.drawable.badge_tier_core);
-            badge.setTextColor(0xFFFFFFFF);
+            badge.setTextColor(0xFF1565C0);
         } else if (tier == TIER_COMMON) {
             badge.setBackgroundResource(R.drawable.badge_tier_common);
             badge.setTextColor(resolveAccentColor());
@@ -645,7 +645,20 @@ public class SettingsActivity extends Activity {
     private void refreshCategoryExpanded(int catIdx) {
         categoryPointLists[catIdx].setVisibility(
                 categoryExpanded[catIdx] ? View.VISIBLE : View.GONE);
-        categoryArrowViews[catIdx].setText(categoryExpanded[catIdx] ? "▼" : "▶");
+        // 预览稿：组头统一是“n/m 开 ›”（› 是可点开的提示，不随展开态变）。
+        categoryArrowViews[catIdx].setText("›");
+    }
+
+    /** 预览稿：开关开时是绿色（不是默认蓝/灰）。 */
+    private static void setSwitchGreen(Switch sw) {
+        int[][] states = new int[][]{
+                new int[]{android.R.attr.state_checked},
+                new int[]{-android.R.attr.state_checked},
+        };
+        int[] thumbColors = new int[]{0xFF1A9E54, 0xFFFAFAFA};
+        int[] trackColors = new int[]{0xFF66BB8A, 0xFFBDBDBD};
+        sw.setThumbTintList(new android.content.res.ColorStateList(states, thumbColors));
+        sw.setTrackTintList(new android.content.res.ColorStateList(states, trackColors));
     }
 
     /** Hook 开关 UI：开关状态 + 汇总行“已开启 X / 19 个 hook 点” +
@@ -669,8 +682,9 @@ public class SettingsActivity extends Activity {
             }
             if (hookSummary != null) {
                 hookSummary.setText("已开启 " + on + " / "
-                        + n + " 个 hook 点");
+                        + n + " 个 hook 点 · 重启支付宝后生效");
             }
+            updatePresetButtons();
             for (int c = 0; c < categoryCountViews.length; c++) {
                 int total = 0;
                 int enabled = 0;
@@ -690,6 +704,52 @@ public class SettingsActivity extends Activity {
             }
         } finally {
             hookUiUpdating = false;
+        }
+    }
+
+    /** 预设分段药丸：当前开关状态与哪个预设一致，就把哪个标成浅蓝药丸底。
+     * 全部开→全部开启；仅脚本类开→只抓脚本；全关→全部关闭；都不一致则都不选中。 */
+    private void updatePresetButtons() {
+        int n = CaptureStore.HOOK_POINT_KEYS.length;
+        boolean allOn = true;
+        boolean allOff = true;
+        boolean scriptOnly = true;
+        for (int i = 0; i < n; i++) {
+            boolean on = i < pointEnabled.length && pointEnabled[i];
+            if (on) {
+                allOff = false;
+            } else {
+                allOn = false;
+            }
+            boolean inScript = false;
+            for (String key : SCRIPT_ONLY_KEYS) {
+                if (key.equals(CaptureStore.HOOK_POINT_KEYS[i])) {
+                    inScript = true;
+                    break;
+                }
+            }
+            if (on != inScript) {
+                scriptOnly = false;
+            }
+        }
+        stylePresetButton(R.id.preset_all, allOn);
+        stylePresetButton(R.id.preset_script, scriptOnly && !allOn && !allOff);
+        stylePresetButton(R.id.preset_none, allOff);
+    }
+
+    private void stylePresetButton(int id, boolean selected) {
+        TextView tv = findViewById(id);
+        if (tv == null) {
+            return;
+        }
+        if (selected) {
+            tv.setBackgroundResource(R.drawable.chip_selected_bg);
+            tv.setTextColor(0xFF212121);
+            tv.setTypeface(null, android.graphics.Typeface.BOLD);
+        } else {
+            tv.setBackgroundResource(0);
+            tv.setTextColor(0xFF616161);
+            tv.setTypeface(null, android.graphics.Typeface.NORMAL);
         }
     }
 

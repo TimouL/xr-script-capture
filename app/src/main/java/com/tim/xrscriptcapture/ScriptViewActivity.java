@@ -49,15 +49,23 @@ private Button loadFullBtn;
 private String fullText;
 /** Activity 已销毁（后台回调的 guard）。 */
 private volatile boolean destroyed;
-/** v2.0.18：元数据行、搜索框、匹配信息、行号开关。 */
+/** v2.0.18：元数据行、搜索框、匹配信息、格式化切换、文件名、底部提示。 */
 private TextView metaView;
+private TextView kindBadgeView;
+private TextView fileNameView;
+private TextView bottomHintView;
 private EditText searchInput;
 private TextView matchInfoView;
-private Button lineNumBtn;
+private TextView prevMatchView;
+private TextView nextMatchView;
+private TextView formatBtn;
+private TextView rawBtn;
+/** 当前是否格式化显示（默认开，预览稿的“格式化”选中）。 */
+private boolean formattedOn = true;
 /** 当前显示的文本（可能带行号）；搜索在它上面做。 */
 private String displayedText = "";
-/** 是否显示行号。 */
-private boolean lineNumbersOn;
+/** 行号：预览稿默认显示行号，不再提供开关。 */
+private boolean lineNumbersOn = true;
 /** 搜索匹配的起始偏移（按 displayedText 计）；当前是第几个。 */
 private final List<Integer> matchOffsets = new ArrayList<>();
 private int currentMatch = -1;
@@ -73,11 +81,38 @@ TextView titleView = findViewById(R.id.title);
 bodyView = findViewById(R.id.body);
 bodyView.setTypeface(Typeface.MONOSPACE);
 
-// v2.0.18：元数据行 + 工具栏（复制 / 搜索 / 上一个下一个 / 行号）。
+// 预览稿：顶栏返回 ‹ + 标题 + 类型徽标 + 复制图标；搜索是浅灰药丸。
+findViewById(R.id.btn_back).setOnClickListener(new View.OnClickListener() {
+@Override
+public void onClick(View v) {
+finish();
+}
+});
+kindBadgeView = findViewById(R.id.kind_badge);
+fileNameView = findViewById(R.id.file_name);
+bottomHintView = findViewById(R.id.bottom_hint);
+formatBtn = findViewById(R.id.btn_format);
+rawBtn = findViewById(R.id.btn_raw);
+formatBtn.setOnClickListener(new View.OnClickListener() {
+@Override
+public void onClick(View v) {
+setFormatted(true);
+}
+});
+rawBtn.setOnClickListener(new View.OnClickListener() {
+@Override
+public void onClick(View v) {
+setFormatted(false);
+}
+});
+updateFormatToggle();
+
+// v2.0.18：元数据行 + 工具栏（复制 / 搜索 / 上一个下一个）。
 metaView = findViewById(R.id.meta);
 searchInput = findViewById(R.id.search_input);
 matchInfoView = findViewById(R.id.match_info);
-lineNumBtn = findViewById(R.id.btn_line_numbers);
+prevMatchView = findViewById(R.id.btn_prev_match);
+nextMatchView = findViewById(R.id.btn_next_match);
 findViewById(R.id.btn_copy).setOnClickListener(new View.OnClickListener() {
 @Override
 public void onClick(View v) {
@@ -98,24 +133,16 @@ public void afterTextChanged(Editable s) {
 doSearch(s.toString());
 }
 });
-findViewById(R.id.btn_prev_match).setOnClickListener(new View.OnClickListener() {
+prevMatchView.setOnClickListener(new View.OnClickListener() {
 @Override
 public void onClick(View v) {
 moveMatch(-1);
 }
 });
-findViewById(R.id.btn_next_match).setOnClickListener(new View.OnClickListener() {
+nextMatchView.setOnClickListener(new View.OnClickListener() {
 @Override
 public void onClick(View v) {
 moveMatch(1);
-}
-});
-lineNumBtn.setOnClickListener(new View.OnClickListener() {
-@Override
-public void onClick(View v) {
-lineNumbersOn = !lineNumbersOn;
-lineNumBtn.setBackgroundColor(lineNumbersOn ? 0xFF1565C0 : 0x00000000);
-applyDisplayText();
 }
 });
 
@@ -140,6 +167,10 @@ String text = getIntent().getStringExtra("text");
 if (text != null) {
 fullText = text;
 truncated = false;
+kindBadgeView.setText("FILE");
+kindBadgeView.setTextColor(0xFF757575);
+kindBadgeView.setVisibility(View.VISIBLE);
+fileNameView.setText("");
 updateMeta("index 记录", -1, 0);
 applyDisplayText();
 return;
@@ -157,6 +188,16 @@ return;
 final boolean isBin = path.endsWith(".bin");
 bodyView.setText("加载中…");
 final File file = f;
+// 预览稿：顶栏类型徽标（浅蓝底蓝字药丸，大写）+ 文件名一行。
+String kind = kindOf(path);
+kindBadgeView.setText(kind.toUpperCase(java.util.Locale.US));
+kindBadgeView.setTextColor(kindColor(kind));
+android.graphics.drawable.GradientDrawable badgeBg =
+        new android.graphics.drawable.GradientDrawable();
+badgeBg.setColor(kindBgColor(kind));
+badgeBg.setCornerRadius(4 * getResources().getDisplayMetrics().density);
+kindBadgeView.setBackground(badgeBg);
+fileNameView.setText(file.getName());
 updateMeta(kindOf(path), file.length(), file.lastModified());
 new Thread(new Runnable() {
 @Override
@@ -192,6 +233,8 @@ fullText = decoded;
 truncated = first.truncated;
 applyDisplayText();
 loadFullBtn.setVisibility(first.truncated ? View.VISIBLE : View.GONE);
+// 预览稿元数据：补 MD5 8 位与内容片段。
+updateMetaDetail(md5First8(data), extractSnippet(decoded));
 }
 }
 });
@@ -224,13 +267,16 @@ loadFullBtn.setVisibility(View.GONE);
 }
 }
 
-/** v2.0.18：把 fullText（或首屏）按行号开关拼成 displayedText，显示到
- * bodyView；截断时末尾加提示行；再按当前搜索词重新高亮。 */
+/** v2.0.18：把 fullText（或首屏）按格式化开关与行号拼成 displayedText，
+ * 显示到 bodyView；截断时末尾加提示行；再按当前搜索词重新高亮。 */
 private void applyDisplayText() {
 if (fullText == null) {
 return;
 }
 String base = truncated ? firstScreen(fullText).text : fullText;
+if (formattedOn) {
+base = prettyJson(base);
+}
 if (lineNumbersOn) {
 base = addLineNumbers(base);
 }
@@ -241,7 +287,29 @@ base += "\n\n……（已截断，只显示前 " + fs.shownLines + " 行，共 "
 }
 displayedText = base;
 bodyView.setText(displayedText);
+updateBottomHint();
 doSearch(searchInput == null ? "" : searchInput.getText().toString());
+}
+
+/** 底部提示：未截断且只有 1 行时显示“本条只有 1 行，已是全文”。 */
+private void updateBottomHint() {
+if (bottomHintView == null) {
+return;
+}
+if (!truncated && fullText != null) {
+int lines = 1;
+for (int i = 0; i < fullText.length(); i++) {
+if (fullText.charAt(i) == '\n') {
+lines++;
+}
+}
+if (lines <= 1) {
+bottomHintView.setText("本条只有 1 行，已是全文");
+bottomHintView.setVisibility(View.VISIBLE);
+return;
+}
+}
+bottomHintView.setVisibility(View.GONE);
 }
 
 /** 每行前加“行号 | ”（右对齐，宽度按总行数定）。 */
@@ -295,7 +363,10 @@ Toast.LENGTH_SHORT).show();
 private void doSearch(String query) {
 matchOffsets.clear();
 currentMatch = -1;
-if (query == null || query.isEmpty()) {
+// 预览稿：命中数与上下箭头只在有搜索词时出现。
+boolean searching = query != null && !query.isEmpty();
+setMatchControlsVisible(searching);
+if (!searching) {
 if (matchInfoView != null) {
 matchInfoView.setText("");
 }
@@ -325,6 +396,20 @@ currentMatch = 0;
 highlightMatches(query);
 }
 
+/** 搜索控件（命中数 + 上一个/下一个）只在有搜索词时显示。 */
+private void setMatchControlsVisible(boolean visible) {
+int v = visible ? View.VISIBLE : View.GONE;
+if (matchInfoView != null) {
+matchInfoView.setVisibility(v);
+}
+if (prevMatchView != null) {
+prevMatchView.setVisibility(v);
+}
+if (nextMatchView != null) {
+nextMatchView.setVisibility(v);
+}
+}
+
 /** 高亮全部匹配，当前匹配用橙色，滚动到当前匹配所在行。 */
 private void highlightMatches(String query) {
 if (matchOffsets.isEmpty() || currentMatch < 0) {
@@ -339,8 +424,7 @@ sp.setSpan(new BackgroundColorSpan(color), s, e,
 android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
 }
 bodyView.setText(sp);
-matchInfoView.setText("第 " + (currentMatch + 1) + " / " + matchOffsets.size()
-+ " 个");
+matchInfoView.setText((currentMatch + 1) + " / " + matchOffsets.size());
 scrollToMatch(matchOffsets.get(currentMatch));
 }
 
@@ -377,21 +461,197 @@ if (parent != null) {
 }
 
 /** v2.0.18：元数据行——类型 / 大小 / 修改时间（index 记录没有文件时只显示类型）。 */
+/** 预览稿元数据行：时间（HH:MM:SS）· 大小 · MD5 8 位 · 内容片段。
+ * MD5 与片段要等文件读完才有，先填时间与大小，读完再补（updateMetaDetail）。 */
+private String metaBase = "";
+private String metaDetail = "";
+
 private void updateMeta(String kind, long size, long lastModified) {
 if (metaView == null) {
 return;
 }
 StringBuilder sb = new StringBuilder();
-sb.append("类型：").append(kind);
-if (size >= 0) {
-sb.append(" · 大小：").append(formatSize(size));
-}
 if (lastModified > 0) {
 java.text.SimpleDateFormat f = new java.text.SimpleDateFormat(
-"yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault());
-sb.append(" · 修改：").append(f.format(new java.util.Date(lastModified)));
+"HH:mm:ss", java.util.Locale.getDefault());
+sb.append(f.format(new java.util.Date(lastModified)));
 }
-metaView.setText(sb.toString());
+if (size >= 0) {
+if (sb.length() > 0) {
+sb.append(" · ");
+}
+sb.append(formatSize(size));
+}
+metaBase = sb.toString();
+refreshMeta();
+}
+
+/** 文件读完后补 MD5 8 位与内容片段（主线程调）。 */
+private void updateMetaDetail(String md5, String snippet) {
+StringBuilder sb = new StringBuilder();
+if (md5 != null && !md5.isEmpty()) {
+sb.append("MD5 8 位 ").append(md5);
+}
+if (snippet != null && !snippet.isEmpty()) {
+if (sb.length() > 0) {
+sb.append(" · ");
+}
+sb.append(snippet);
+}
+metaDetail = sb.toString();
+refreshMeta();
+}
+
+private void refreshMeta() {
+if (metaView == null) {
+return;
+}
+String text = metaBase;
+if (!metaDetail.isEmpty()) {
+text += " · " + metaDetail;
+}
+metaView.setText(text);
+}
+
+/** MD5 前 8 位十六进制（小写）。 */
+private static String md5First8(byte[] data) {
+try {
+java.security.MessageDigest md = java.security.MessageDigest.getInstance("MD5");
+byte[] d = md.digest(data);
+StringBuilder sb = new StringBuilder();
+for (int i = 0; i < 4; i++) {
+sb.append(String.format(java.util.Locale.US, "%02x", d[i] & 0xff));
+}
+return sb.toString();
+} catch (Exception e) {
+return "";
+}
+}
+
+/** 内容片段：优先取响应里的 memo（农场/森林 RPC 回包的提示语），
+ * 没有 memo 就取首个非空行，截到 20 字。 */
+private static String extractSnippet(String text) {
+if (text == null) {
+return "";
+}
+int memo = text.indexOf("\"memo\"");
+if (memo >= 0) {
+int colon = text.indexOf(':', memo + 6);
+int q1 = colon >= 0 ? text.indexOf('"', colon + 1) : -1;
+int q2 = q1 >= 0 ? text.indexOf('"', q1 + 1) : -1;
+if (q1 >= 0 && q2 > q1) {
+String m = text.substring(q1 + 1, q2);
+if (!m.isEmpty()) {
+return m.length() > 20 ? m.substring(0, 20) + "…" : m;
+}
+}
+}
+for (String line : text.split("\n")) {
+String t = line.trim();
+if (!t.isEmpty()) {
+t = t.replaceAll("^[{\\[\" ]+|[,}\\]\" ]+$", "");
+if (!t.isEmpty()) {
+return t.length() > 20 ? t.substring(0, 20) + "…" : t;
+}
+}
+}
+return "";
+}
+
+/** 格式化切换：格式化（选中浅蓝药丸底）/ 原始。 */
+private void setFormatted(boolean on) {
+if (formattedOn == on) {
+return;
+}
+formattedOn = on;
+updateFormatToggle();
+applyDisplayText();
+}
+
+private void updateFormatToggle() {
+if (formatBtn == null || rawBtn == null) {
+return;
+}
+if (formattedOn) {
+formatBtn.setBackgroundResource(R.drawable.chip_selected_bg);
+formatBtn.setTextColor(0xFF212121);
+formatBtn.setTypeface(null, android.graphics.Typeface.BOLD);
+rawBtn.setBackgroundResource(0);
+rawBtn.setTextColor(0xFF616161);
+rawBtn.setTypeface(null, android.graphics.Typeface.NORMAL);
+} else {
+rawBtn.setBackgroundResource(R.drawable.chip_selected_bg);
+rawBtn.setTextColor(0xFF212121);
+rawBtn.setTypeface(null, android.graphics.Typeface.BOLD);
+formatBtn.setBackgroundResource(0);
+formatBtn.setTextColor(0xFF616161);
+formatBtn.setTypeface(null, android.graphics.Typeface.NORMAL);
+}
+}
+
+/** JSON 美化（2 空格缩进）；不是 JSON 或解析失败时返回原文。 */
+private static String prettyJson(String text) {
+if (text == null) {
+return "";
+}
+String t = text.trim();
+try {
+if (t.startsWith("{")) {
+return new org.json.JSONObject(t).toString(2);
+}
+if (t.startsWith("[")) {
+return new org.json.JSONArray(t).toString(2);
+}
+} catch (Exception e) {
+// 不是 JSON，按原文显示。
+}
+return text;
+}
+
+/** 类型徽标文字配色（与主页 kindColor 一致）。 */
+private static int kindColor(String kind) {
+if ("js".equals(kind)) {
+return 0xFF2E7D32;
+}
+if ("bin".equals(kind)) {
+return 0xFF6A1B9A;
+}
+if ("rpc".equals(kind) || "mtop".equals(kind)) {
+return 0xFF1565C0;
+}
+if ("http".equals(kind) || "minihttp".equals(kind)) {
+return 0xFFEF6C00;
+}
+if ("trigger".equals(kind) || "xlight".equals(kind) || "h5".equals(kind)) {
+return 0xFF00838F;
+}
+if ("dis".equals(kind)) {
+return 0xFF5D4037;
+}
+return 0xFF757575;
+}
+
+/** 类型徽标浅底配色（与主页 kindBgColor 一致）。 */
+private static int kindBgColor(String kind) {
+if ("js".equals(kind)) {
+return 0xFFE8F5E9;
+}
+if ("bin".equals(kind)) {
+return 0xFFF3E5F5;
+}
+if ("rpc".equals(kind) || "mtop".equals(kind)) {
+return 0xFFDBEAFE;
+}
+if ("http".equals(kind) || "minihttp".equals(kind)) {
+return 0xFFFFF3E0;
+}
+if ("trigger".equals(kind) || "xlight".equals(kind) || "h5".equals(kind)) {
+return 0xFFE0F2F1;
+}
+if ("dis".equals(kind)) {
+return 0xFFEFEBE9;
+}
+return 0xFFF5F5F5;
 }
 
 /** 按文件名后缀定类型（与主页 kind 口径一致）。 */
