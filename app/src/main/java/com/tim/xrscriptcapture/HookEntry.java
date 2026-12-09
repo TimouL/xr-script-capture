@@ -160,7 +160,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
 
     private static final String[] TARGETS = {
             CLS_P01, CLS_QJ3, CLS_RJ3, CLS_QJS, CLS_H25, CLS_F14, CLS_OB, CLS_II3,
-            CLS_XS1, CLS_ES1, CLS_RI3, CLS_NN4,
+            CLS_XS1, CLS_ES1, CLS_RI3, CLS_NN4, CLS_MTOP_SERVICE,
             // v2.0.8：gr 小程序 hook 的 30 个目标类（见 MiniProgramCaptureHook）
             "okhttp3.RealCall",
             "okhttp3.internal.connection.RealCall",
@@ -766,6 +766,8 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                 hookRi3(clazz);
             } else if (CLS_NN4.equals(name)) {
                 hookNn4(clazz);
+            } else if (CLS_MTOP_SERVICE.equals(name)) {
+                hookMtopClass(clazz);
             } else if (NEBULA_WEBVIEW_CLIENT_CLASS.equals(name)) {
                 hookClientClass(clazz);
             } else {
@@ -1432,8 +1434,6 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         }
         try {
             final Class<?> jsonCls = Class.forName(CLS_FASTJSON_OBJECT, false, loader);
-            final java.lang.reflect.Method getString =
-                    jsonCls.getMethod("getString", String.class);
             // syncRequestFastJson 声明在 MtopService 接口上，实现类
             // MtopServiceImpl 并不重写它；按实现类名找方法会报 NoSuchMethodError。
             // 直接拿反射到的 Method 对象挂。按名+单参沿父类链找（mod 的
@@ -1446,34 +1446,73 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                         + svc.getClass().getName());
                 return;
             }
-            XposedBridge.hookMethod(syncMethod,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            try {
-                                Object map = param.args[0];
-                                if (map == null) {
-                                    return;
-                                }
-                                String api = (String) getString.invoke(map, "apiName");
-                                if (api == null || !CaptureStore.isMtopApiWanted(api)) {
-                                    return;
-                                }
-                                String dataText = (String) getString.invoke(map, "dataText");
-                                String resp = mtopResultToString(param.getResult());
-                                CaptureStore.captureMtop("Mtop.syncRequestFastJson",
-                                        api, dataText, resp);
-                            } catch (Throwable ignored) {
-                            }
-                        }
-                    });
-            mtopHooked = true;
-            CaptureStore.setHookPointState("mtop", CaptureStore.HOOK_STATE_GREEN,
-                    "hooked MtopService.syncRequestFastJson");
-            log("hooked MtopService.syncRequestFastJson");
+            installMtopHook(syncMethod, jsonCls);
         } catch (Throwable t) {
             log("hook Mtop failed (will retry): " + t);
         }
+    }
+
+    /** 懒加载入口：MtopService 类一加载就挂 syncRequestFastJson（v2.0.23）。
+     * 接口上声明的方法按名找得到，直接挂反射到的 Method 对象。只挂接口方法，
+     * 不置 mtopHooked——实际跑的可能是父类里的方法，接口 hook 未必触发，
+     * 实例解析那条重试仍要跑，挂上实现方法才置旗。两条路挂的是不同的
+     * Method 对象，一次调用只走其中一个，不会重复抓。 */
+    private static void hookMtopClass(Class<?> clazz) {
+        if (!CaptureStore.isHookEnabled(CaptureStore.HOOK_MTOP)) {
+            return;
+        }
+        try {
+            final Class<?> jsonCls = Class.forName(CLS_FASTJSON_OBJECT, false,
+                    clazz.getClassLoader());
+            final java.lang.reflect.Method syncMethod =
+                    findSingleArgMethod(clazz, "syncRequestFastJson");
+            if (syncMethod == null) {
+                return;
+            }
+            final java.lang.reflect.Method getString =
+                    jsonCls.getMethod("getString", String.class);
+            XposedBridge.hookMethod(syncMethod, newMtopHookCallback(getString));
+            log("hooked MtopService.syncRequestFastJson (class-load)");
+        } catch (Throwable t) {
+            log("hook Mtop (class-load) failed, fallback to resolver: " + t);
+        }
+    }
+
+    /** mtop after-hook 回调：只记 XR 的 4 个 Mtop API 家族，其余放过。 */
+    private static XC_MethodHook newMtopHookCallback(final java.lang.reflect.Method getString) {
+        return new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                try {
+                    Object map = param.args[0];
+                    if (map == null) {
+                        return;
+                    }
+                    String api = (String) getString.invoke(map, "apiName");
+                    if (api == null || !CaptureStore.isMtopApiWanted(api)) {
+                        return;
+                    }
+                    String dataText = (String) getString.invoke(map, "dataText");
+                    String resp = mtopResultToString(param.getResult());
+                    CaptureStore.captureMtop("Mtop.syncRequestFastJson",
+                            api, dataText, resp);
+                } catch (Throwable ignored) {
+                }
+            }
+        };
+    }
+
+    /** 在反射到的 syncRequestFastJson 方法上挂 after-hook，置绿灯。实例解析
+     * 重试那条路用（tryHookMtop）。 */
+    private static void installMtopHook(final java.lang.reflect.Method syncMethod,
+                                        final Class<?> jsonCls) throws Throwable {
+        final java.lang.reflect.Method getString =
+                jsonCls.getMethod("getString", String.class);
+        XposedBridge.hookMethod(syncMethod, newMtopHookCallback(getString));
+        mtopHooked = true;
+        CaptureStore.setHookPointState("mtop", CaptureStore.HOOK_STATE_GREEN,
+                "hooked MtopService.syncRequestFastJson");
+        log("hooked MtopService.syncRequestFastJson");
     }
 
     /** syncRequestFastJson 的返回值是 Pair（first/second）或字符串；取不到时转字符串。 */
