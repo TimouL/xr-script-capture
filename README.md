@@ -203,3 +203,23 @@ scope_level、closure 标志 1 字节、debug 带行号不带源码）；BC 标�
 ## 构建
 
 推送到 `main` 即触发 GitHub Actions（JDK 17 + Gradle 8.7），产物为 debug APK。
+
+**不要用本地手工 aapt2 链出包（2026-12-09 教训）。** 本机 Gradle daemon
+起不来（内存不足），曾改走 javac + aapt2 + d8 手工链，结果连出三处缺口，
+都在实机上才暴露：
+
+1. 库的 `R` 类没生成：aapt2 链接只编了应用自己的资源，cardview /
+   material / appcompat 的 `R` 类没进包。`CardView` 一构造就
+   `NoClassDefFoundError: androidx.cardview.R$attr`，点设置直接闪退。
+2. assets 没打进包：`assets/quickjs-opcode.h` 和 `assets/xposed_init`
+   都不在 APK 里。`.bin` 解码一开始就失败（读不到操作码表）；更严重的是
+   `xposed_init` 缺失会让模块在支付宝重启后无法加载。
+3. Material + AppCompat 资源合并不了：两个库都有同名 `SearchView`
+   styleable，`--auto-add-overlay` 合并冲突；不用 overlay 也冲突。
+   库资源的包隔离只有 AGP 处理得了，手工 aapt2 链拼不出来。
+
+所以出包只走 CI。本地只做 `javac` 编译检查（Java 语法/API 对不对），
+布局和资源合并由 CI 的 Gradle 验证。换 Material 组件时注意：布局里
+改了控件类型，Java 里对应的字段类型要一起改（例如横幅从 `LinearLayout`
+改成 `MaterialCardView` 后，字段仍写 `LinearLayout` 会在启动时
+`ClassCastException` 闪退）。
