@@ -1350,6 +1350,26 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
     // getInstance() 内部等框架初始化的 CountDownLatch，主线程调它就是死锁
     // （白屏，v2.0.2 已证实）。即使在后台线程，getInstance() 也可能永久
     // park，所以解析全程走带 10 秒超时的 worker 线程，超时就放弃这次尝试。
+    /** 沿父类链找一个单参方法（按名匹配，不按精确签名）。MtopService 的方法常
+     * 声明在接口或父类上，实现类不重写，精确签名查找不到。 */
+    private static java.lang.reflect.Method findSingleArgMethod(Class<?> clazz, String name) {
+        Class<?> current = clazz;
+        while (current != null) {
+            for (java.lang.reflect.Method m : current.getDeclaredMethods()) {
+                if (m.getName().equals(name) && m.getParameterTypes().length == 1) {
+                    return m;
+                }
+            }
+            current = current.getSuperclass();
+        }
+        for (java.lang.reflect.Method m : clazz.getMethods()) {
+            if (m.getName().equals(name) && m.getParameterTypes().length == 1) {
+                return m;
+            }
+        }
+        return null;
+    }
+
     private static synchronized void tryHookMtop(final ClassLoader loader) {
         if (mtopHooked || loader == null || !isHostProcess()) {
             return;
@@ -1416,9 +1436,16 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                     jsonCls.getMethod("getString", String.class);
             // syncRequestFastJson 声明在 MtopService 接口上，实现类
             // MtopServiceImpl 并不重写它；按实现类名找方法会报 NoSuchMethodError。
-            // 直接拿反射到的 Method 对象挂，不经过类名查找。
+            // 直接拿反射到的 Method 对象挂。按名+单参沿父类链找（mod 的
+            // XHelpers.findMethodBestMatch 同款做法），不按精确签名找——
+            // 参数的 JSONObject 来自哪个类加载器不定，精确签名匹配不到。
             final java.lang.reflect.Method syncMethod =
-                    svc.getClass().getMethod("syncRequestFastJson", jsonCls);
+                    findSingleArgMethod(svc.getClass(), "syncRequestFastJson");
+            if (syncMethod == null) {
+                log("hook Mtop failed (will retry): syncRequestFastJson not found on "
+                        + svc.getClass().getName());
+                return;
+            }
             XposedBridge.hookMethod(syncMethod,
                     new XC_MethodHook() {
                         @Override
