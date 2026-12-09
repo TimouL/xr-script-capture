@@ -413,19 +413,7 @@ public class MainActivity extends Activity {
         clearBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                new AlertDialog.Builder(MainActivity.this)
-                        .setTitle("清空全部抓取")
-                        .setMessage("将删除 XRScriptCapture 目录下的所有脚本和索引，确定吗？")
-                        .setPositiveButton("删除", new android.content.DialogInterface.OnClickListener() {
-                            @Override
-                            public void onClick(android.content.DialogInterface d, int which) {
-                                // P1-5：deleteAll() 自己放后台跑，删完回主线程 reload()，
-                                // 这里不再紧接着调 reload()。
-                                deleteAll();
-                            }
-                        })
-                        .setNegativeButton("取消", null)
-                        .show();
+                showClearDialog();
             }
         });
         permBtn.setOnClickListener(new View.OnClickListener() {
@@ -1634,6 +1622,159 @@ public class MainActivity extends Activity {
      * (b) 初始加载只从索引尾部（最新）读前 2,000 条（loadAll 时全读），
      * 尾部倒序读入天然 newest-first；HTTP/小程序计数按全索引行计
      * （截断时也不少算）。 */
+    /** 清空对话框：分类与快捷筛选同一套动态生成（TYPE_ORDER + kindCounts，.bin 常驻），勾选要删的类型，默认全选。 */
+    private void showClearDialog() {
+        final List<String> kinds = new ArrayList<>();
+        final List<String> labels = new ArrayList<>();
+        if (kindCounts != null) {
+            for (String kind : TYPE_ORDER) {
+                // 与 buildKindChips 同一套规则：.bin 不管有没有条目都显示，其余有条目才显示。
+                if (!"bin".equals(kind)) {
+                    Integer n = kindCounts.get(kind);
+                    if (n == null || n.intValue() <= 0) {
+                        continue;
+                    }
+                }
+                kinds.add(kind);
+                labels.add(labelForClear(kind));
+            }
+        }
+        if (kinds.isEmpty()) {
+            Toast.makeText(this, "没有可清空的抓取", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final boolean[] checked = new boolean[kinds.size()];
+        for (int i = 0; i < checked.length; i++) {
+            checked[i] = true; // 默认全选：一点“删除”就是全部清空，和原来行为一致。
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("清空抓取")
+                .setMultiChoiceItems(labels.toArray(new String[0]), checked,
+                        new android.content.DialogInterface.OnMultiChoiceClickListener() {
+                            @Override
+                            public void onClick(android.content.DialogInterface d, int which, boolean isChecked) {
+                                checked[which] = isChecked;
+                            }
+                        })
+                .setPositiveButton("删除", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface d, int which) {
+                        Set<String> selected = new HashSet<>();
+                        for (int i = 0; i < kinds.size(); i++) {
+                            if (checked[i]) {
+                                selected.add(kinds.get(i));
+                            }
+                        }
+                        if (selected.isEmpty()) {
+                            Toast.makeText(MainActivity.this, "未选择任何类型", Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        // P1-5：deleteByKinds()/deleteAll() 自己放后台跑，删完回主线程 reload()，
+                        // 这里不再紧接着调 reload()。
+                        deleteByKinds(selected);
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private String labelForClear(String kind) {
+        Integer n = kindCounts != null ? kindCounts.get(kind) : null;
+        String name = categoryName(kind);
+        return n == null ? name : name + "（" + n.intValue() + " 条）";
+    }
+
+    /** 清空时不动的文件：配置/状态/索引（与 CaptureIndexDb.SKIP_NAMES 一致，另加归档索引）。 */
+    private static boolean isClearPreserved(String name) {
+        return "status.log".equals(name)
+                || "capture_settings.json".equals(name)
+                || "hooks.json".equals(name)
+                || "hook_status.json".equals(name)
+                || "upload_settings.json".equals(name)
+                || "index.jsonl".equals(name)
+                || (name.startsWith("index-") && name.endsWith(".jsonl"));
+    }
+
+    /** 按 kind 清空：只删勾选类型的文件与索引行；全选时走原来的整库清空。 */
+    private void deleteByKinds(final Set<String> kinds) {
+        if (deleting) {
+            return;
+        }
+        // 全选（勾了对话框里所有分类）= 整库清空，和原来“清空全部抓取”一致。
+        boolean allSelected = kindCounts != null;
+        if (allSelected) {
+            for (String kind : TYPE_ORDER) {
+                if ("bin".equals(kind)) {
+                    if (!kinds.contains(kind)) {
+                        allSelected = false;
+                        break;
+                    }
+                    continue;
+                }
+                Integer n = kindCounts.get(kind);
+                if (n != null && n.intValue() > 0 && !kinds.contains(kind)) {
+                    allSelected = false;
+                    break;
+                }
+            }
+        }
+        if (allSelected) {
+            deleteAll();
+            return;
+        }
+        deleting = true;
+        if (clearBtn != null) {
+            clearBtn.setEnabled(false);
+        }
+        Toast.makeText(this, "正在清空…", Toast.LENGTH_SHORT).show();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                File dir = CaptureStore.DIR;
+                // 1. 库里该 kind 的行：拿文件名，删行。
+                List<String> dbFiles = new ArrayList<>();
+                if (indexDb != null) {
+                    dbFiles = indexDb.deleteByKinds(currentIndexName, kinds);
+                }
+                Set<String> toDelete = new HashSet<>(dbFiles);
+                // 2. 兜底：磁盘上有、库里没有的文件，按文件名 kind 补删。
+                File[] files = dir.listFiles();
+                if (files != null) {
+                    for (File f : files) {
+                        String name = f.getName();
+                        if (isClearPreserved(name) || toDelete.contains(name)) {
+                            continue;
+                        }
+                        if (kinds.contains(CaptureIndexDb.kindForFile(name))) {
+                            toDelete.add(name);
+                        }
+                    }
+                    for (String name : toDelete) {
+                        new File(dir, name).delete();
+                    }
+                }
+                // 3. 对账：清掉残留的过期行，重算目录占用。
+                if (indexDb != null) {
+                    indexDb.rescanDirectory(dir);
+                }
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        deleting = false;
+                        if (clearBtn != null) {
+                            clearBtn.setEnabled(true);
+                        }
+                        if (destroyed) {
+                            return;
+                        }
+                        Toast.makeText(MainActivity.this, "已清空", Toast.LENGTH_SHORT).show();
+                        reload();
+                    }
+                });
+            }
+        }, "XRScriptCapture-delete-kinds").start();
+    }
+
     /** P1-5：deleteAll() 放后台线程跑，删完回主线程 reload()；
      * 删除中禁用“清空”按钮防重入，删完恢复。 */
     private void deleteAll() {
@@ -1654,7 +1795,9 @@ public class MainActivity extends Activity {
                     for (File f : files) {
                         if (f.getName().equals("status.log")
                                 || f.getName().equals("capture_settings.json")
-                                || f.getName().equals("hooks.json")) {
+                                || f.getName().equals("hooks.json")
+                                || f.getName().equals("hook_status.json")
+                                || f.getName().equals("upload_settings.json")) {
                             continue; // 保留诊断日志与设置；清空只删抓取记录
                         }
                         f.delete();

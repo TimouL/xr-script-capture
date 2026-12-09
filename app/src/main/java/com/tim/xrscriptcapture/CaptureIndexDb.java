@@ -513,6 +513,52 @@ public class CaptureIndexDb extends SQLiteOpenHelper {
         }
     }
 
+    /**
+     * 按 kind 删索引行：删掉指定索引下、kind 在给定集合里的行，
+     * 返回被删行的文件名（调用方再删磁盘文件）。没有匹配行返回空列表。
+     */
+    public List<String> deleteByKinds(String indexFile, Set<String> kinds) {
+        List<String> files = new ArrayList<>();
+        if (kinds == null || kinds.isEmpty()) {
+            return files;
+        }
+        StringBuilder where = new StringBuilder(COL_INDEX_FILE + "=? AND " + COL_KIND + " IN (");
+        List<String> args = new ArrayList<>();
+        args.add(indexFile);
+        boolean first = true;
+        for (String k : kinds) {
+            if (!first) {
+                where.append(',');
+            }
+            first = false;
+            where.append('?');
+            args.add(k);
+        }
+        where.append(')');
+        String[] argArr = args.toArray(new String[0]);
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            Cursor c = db.query(TABLE_ENTRIES, new String[]{COL_FILE},
+                    where.toString(), argArr, null, null, null);
+            try {
+                while (c.moveToNext()) {
+                    String f = c.getString(0);
+                    if (f != null && !f.isEmpty()) {
+                        files.add(f);
+                    }
+                }
+            } finally {
+                c.close();
+            }
+            db.delete(TABLE_ENTRIES, where.toString(), argArr);
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+        return files;
+    }
+
     private static boolean isSkipFile(String name) {
         for (String s : SKIP_NAMES) {
             if (s.equals(name)) {
