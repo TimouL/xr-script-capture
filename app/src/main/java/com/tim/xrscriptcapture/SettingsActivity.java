@@ -178,7 +178,8 @@ public class SettingsActivity extends Activity {
                 return false;
             }
         });
-        cachedDirBytes = dirTotalBytes(CaptureStore.DIR);
+        cachedDirBytes = -1;
+        refreshDirBytesAsync();
         refreshSchedUi();
 
         // Hook 配置页：大类卡片 + 19 个点行，由 HOOK_POINT_* 表驱动。
@@ -425,10 +426,33 @@ public class SettingsActivity extends Activity {
     protected void onResume() {
         super.onResume();
         // P0-3：目录占用只在这里算一次；P1-4：点条数放后台线程算（mtime 缓存）。
-        cachedDirBytes = dirTotalBytes(CaptureStore.DIR);
+        // v2.0.18：目录占用也放后台算——24,704 个文件逐个 stat，在主线程
+        // 同步算会卡死 5 秒以上，系统判 ANR（设置页看着像闪退）。算完再
+        // 回主线程刷新显示，算的时候显示“计算中…”。
+        refreshDirBytesAsync();
         refreshSchedUi();
         refreshUploadLast();
         refreshHookCountsAsync();
+    }
+
+    /** 目录占用放后台线程算（见 onResume 注释）；算完回主线程刷新显示。 */
+    private void refreshDirBytesAsync() {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final long bytes = dirTotalBytes(CaptureStore.DIR);
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isFinishing()) {
+                            return;
+                        }
+                        cachedDirBytes = bytes;
+                        refreshSchedUi();
+                    }
+                });
+            }
+        }, "XRScriptCapture-dir-bytes").start();
     }
 
     // ---------- Hook 配置页：建卡片 ----------
@@ -868,9 +892,11 @@ public class SettingsActivity extends Activity {
             unlimitedSwitch.setChecked(unlimited);
             capacityInput.setEnabled(!unlimited);
             // P0-3：用 onResume 时算好的缓存值，不在这里重扫目录。
+            // v2.0.18：cachedDirBytes < 0 表示后台还在算，显示“计算中…”。
             long used = cachedDirBytes;
+            String usedText = used < 0 ? "计算中…" : formatSize(used);
             String capText = unlimited ? "不限制" : capacityMb + "MB";
-            capacityHint.setText("已用 " + formatSize(used) + " / 上限 " + capText
+            capacityHint.setText("已用 " + usedText + " / 上限 " + capText
                     + (unlimited ? "" : "（超了会停写，清空后恢复）"));
         } finally {
             schedUiUpdating = false;
