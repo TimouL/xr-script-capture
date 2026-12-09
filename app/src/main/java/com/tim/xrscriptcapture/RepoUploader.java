@@ -653,7 +653,9 @@ public final class RepoUploader {
         return (HttpURLConnection) new URL(url).openConnection();
     }
 
-    private static HttpURLConnection openGet(String url, String token) throws Exception {
+    /** 建 GET 连接（v2.0.18：应用更新检查复用同一套代理/请求头/超时）。
+     * token 为空时不带 Authorization（公开库的 Release 不需要 token）。 */
+    static HttpURLConnection openGet(String url, String token) throws Exception {
         HttpURLConnection conn = openHttp(url);
         conn.setRequestMethod("GET");
         conn.setConnectTimeout(CONNECT_TIMEOUT_MS);

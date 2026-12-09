@@ -98,6 +98,16 @@ public class SettingsActivity extends Activity {
     private Switch proxySwitch;
     private EditText proxyAddressInput;
 
+    /** v2.0.18：目录维护（重新扫描）+ 应用更新区。 */
+    private TextView rescanResult;
+    private TextView updateCurrent;
+    private TextView updateLatest;
+    private Switch updateLaunchSwitch;
+    private TextView updateStatus;
+    private TextView updateNotes;
+    private Button updateOpenBtn;
+    private String latestReleaseUrl;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -293,6 +303,122 @@ public class SettingsActivity extends Activity {
             }
         });
         refreshUploadLast();
+
+        // v2.0.18：目录维护——手动对账（数据库索引 vs 抓取目录）。
+        rescanResult = findViewById(R.id.rescan_result);
+        findViewById(R.id.btn_rescan).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                rescanResult.setText("正在扫描…");
+                new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        final String result = CaptureIndexDb.getInstance(SettingsActivity.this)
+                                .rescanDirectory(CaptureStore.DIR);
+                        runOnUiThread(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (result == null) {
+                                    rescanResult.setText("扫描失败：目录不可用");
+                                } else {
+                                    rescanResult.setText("已对账：新增 " + result.split("/")[0]
+                                            + " 条，清理 " + result.split("/")[1] + " 条");
+                                }
+                            }
+                        });
+                    }
+                }, "XRScriptCapture-rescan").start();
+            }
+        });
+
+        // v2.0.18：应用更新——当前版本 / 已知最新版 / 启动检查开关 / 手动重查。
+        updateCurrent = findViewById(R.id.update_current);
+        updateLatest = findViewById(R.id.update_latest);
+        updateLaunchSwitch = findViewById(R.id.update_launch_switch);
+        updateStatus = findViewById(R.id.update_status);
+        updateNotes = findViewById(R.id.update_notes);
+        updateOpenBtn = findViewById(R.id.btn_update_open);
+        updateCurrent.setText("当前版本：v" + BuildConfig.VERSION_NAME);
+        refreshUpdateUi();
+        updateLaunchSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                AppUpdateChecker.setCheckOnLaunchEnabled(SettingsActivity.this, isChecked);
+                Toast.makeText(SettingsActivity.this, isChecked
+                        ? "已开启：启动时检查更新" : "已关闭：启动时不检查更新",
+                        Toast.LENGTH_SHORT).show();
+            }
+        });
+        findViewById(R.id.btn_update_check).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                checkUpdateInSettings();
+            }
+        });
+        updateOpenBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (latestReleaseUrl != null && !latestReleaseUrl.isEmpty()) {
+                    try {
+                        startActivity(new android.content.Intent(
+                                android.content.Intent.ACTION_VIEW,
+                                android.net.Uri.parse(latestReleaseUrl)));
+                    } catch (Exception e) {
+                        Toast.makeText(SettingsActivity.this,
+                                "无法打开浏览器：" + latestReleaseUrl,
+                                Toast.LENGTH_LONG).show();
+                    }
+                }
+            }
+        });
+    }
+
+    /** 应用更新区：已知最新版（上次查到的）+ 启动检查开关状态。 */
+    private void refreshUpdateUi() {
+        String latest = AppUpdateChecker.getLastKnownLatest(this);
+        updateLatest.setText("最新版本：" + (latest == null || latest.isEmpty()
+                ? "未检查" : "v" + latest));
+        updateLaunchSwitch.setChecked(AppUpdateChecker.isCheckOnLaunchEnabled(this));
+        boolean hasUpdate = latest != null && !latest.isEmpty()
+                && AppUpdateChecker.compareVersions(latest, BuildConfig.VERSION_NAME) > 0;
+        updateOpenBtn.setVisibility(hasUpdate && latestReleaseUrl != null
+                ? View.VISIBLE : View.GONE);
+    }
+
+    /** 设置页手动检查更新：三种结果都显示在状态行；有新版时显示说明和查看按钮。 */
+    private void checkUpdateInSettings() {
+        updateStatus.setText("正在检查…");
+        AppUpdateChecker.checkUpdateWithResult(this, new AppUpdateChecker.UpdateCheckCallback() {
+            @Override
+            public void onResult(final AppUpdateChecker.Result result) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        switch (result.status) {
+                            case FOUND:
+                                updateStatus.setText("发现新版 v" + result.latestVersion);
+                                latestReleaseUrl = result.releaseUrl;
+                                String notes = result.releaseNotes == null
+                                        ? "" : result.releaseNotes;
+                                if (notes.length() > 2000) {
+                                    notes = notes.substring(0, 2000) + "……";
+                                }
+                                updateNotes.setText(notes);
+                                updateOpenBtn.setVisibility(View.VISIBLE);
+                                break;
+                            case UP_TO_DATE:
+                                updateStatus.setText("已是最新版");
+                                break;
+                            case FAILED:
+                            default:
+                                updateStatus.setText("检查失败，请稍后再试");
+                                break;
+                        }
+                        refreshUpdateUi();
+                    }
+                });
+            }
+        });
     }
 
     @Override

@@ -1,13 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- v2.0.7 全面重构：主界面只留顶栏、状态卡、筛选栏、列表、底栏；
-     筛选收到点开的底部面板里，设置（Hook/预设/定时/容量）收到单独的设置页。 -->
+<!-- v2.0.18：主页用 Material 组件（预览样式）。
+     之前是原生控件 + Holo 的 dialog_holo_light_frame，看起来老、跟预览对不上。
+     状态卡/列表项用 MaterialCardView，类型筛选是 ChipGroup，搜索是
+     TextInputLayout（描边），底栏和“加载更多”是 MaterialButton。
+     旧的筛选栏（filter_bar）和底部筛选面板已删：筛选只走搜索 + 类型 chips。
+     “加载更多”是列表下方的固定按钮，不跟列表一起滚。 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
     android:padding="12dp">
 
-    <!-- 顶栏：标题 + 重启支付宝 + 设置 -->
+    <!-- 顶栏：标题 + 版本角标 + 重启支付宝 + 设置 -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -23,12 +28,26 @@
             android:textSize="19sp"
             android:textStyle="bold" />
 
+        <!-- v2.0.18：版本角标（平时灰字当前版本；有新版时红字“· 有新版”）。
+             点一下：有新版时弹新版说明，没新版时手动检查一次。 -->
+        <TextView
+            android:id="@+id/version_chip"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="4dp"
+            android:text="v2.0.18"
+            android:textSize="12sp"
+            android:textColor="#888888"
+            android:clickable="true"
+            android:focusable="true" />
+
         <ImageButton
             android:id="@+id/btn_restart_alipay"
             android:layout_width="48dp"
             android:layout_height="48dp"
-            android:src="@drawable/ic_restart"
-            android:background="?android:attr/selectableItemBackgroundBorderless"
+            android:layout_gravity="center_vertical"
+            android:src="@drawable/ic_power"
+            android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="重启支付宝" />
 
         <Button
@@ -39,6 +58,29 @@
             android:text="⚙"
             android:textSize="18sp" />
     </LinearLayout>
+
+    <!-- v2.0.18：新版横幅（有新版时才显示，点一下看更新说明）。 -->
+    <com.google.android.material.card.MaterialCardView
+        android:id="@+id/update_banner"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        app:cardBackgroundColor="#FDECEA"
+        app:cardCornerRadius="12dp"
+        app:cardElevation="0dp"
+        android:clickable="true"
+        android:focusable="true"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/update_banner_text"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:padding="10dp"
+            android:text="发现新版，点此查看更新"
+            android:textSize="14sp"
+            android:textColor="#B00020" />
+    </com.google.android.material.card.MaterialCardView>
 
     <TextView
         android:id="@+id/hint"
@@ -58,197 +100,194 @@
         android:visibility="gone" />
 
     <!-- 状态卡：总计/占用/最近/状态四格；点一下展开完整诊断 -->
-    <LinearLayout
+    <com.google.android.material.card.MaterialCardView
         android:id="@+id/status_card"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
-        android:orientation="vertical"
-        android:padding="10dp"
+        app:cardCornerRadius="12dp"
+        app:cardElevation="2dp"
         android:clickable="true"
-        android:focusable="true"
-        android:background="@android:drawable/dialog_holo_light_frame">
+        android:focusable="true">
 
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:orientation="horizontal">
+            android:orientation="vertical"
+            android:padding="12dp">
 
             <LinearLayout
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:orientation="vertical">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="总计"
-                    android:textSize="12sp" />
-
-                <TextView
-                    android:id="@+id/stat_total"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="—"
-                    android:textSize="15sp"
-                    android:textStyle="bold" />
-            </LinearLayout>
-
-            <LinearLayout
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:orientation="vertical">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="占用"
-                    android:textSize="12sp" />
-
-                <TextView
-                    android:id="@+id/stat_used"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="—"
-                    android:textSize="15sp"
-                    android:textStyle="bold" />
-            </LinearLayout>
-        </LinearLayout>
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:orientation="horizontal">
-
-            <LinearLayout
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:orientation="vertical">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="最近"
-                    android:textSize="12sp" />
-
-                <TextView
-                    android:id="@+id/stat_last"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="—"
-                    android:textSize="15sp"
-                    android:textStyle="bold" />
-            </LinearLayout>
-
-            <LinearLayout
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:orientation="vertical">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="状态"
-                    android:textSize="12sp" />
-
-                <TextView
-                    android:id="@+id/stat_state"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="—"
-                    android:textSize="15sp"
-                    android:textStyle="bold" />
-            </LinearLayout>
-        </LinearLayout>
-
-        <TextView
-            android:id="@+id/diag_hint"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:text="点一下展开诊断"
-            android:textSize="12sp" />
-
-        <TextView
-            android:id="@+id/diag"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:maxHeight="180dp"
-            android:scrollbars="vertical"
-            android:textSize="12sp"
-            android:typeface="monospace"
-            android:visibility="gone" />
-
-        <!-- Hook 点图形化诊断（v2.0.10，v2.0.13 改配色）：红断开/黄重试中/绿正常/
-             灰未加载/黑未启用，按红→黄→绿→灰→黑排序（黑排最后）；除黑灯外都闪烁，
-             黑灯常亮。随诊断一起展开/收起。
-             v2.0.12：点太多看不全，外面套 ScrollView（固定高 280dp），可下滑滚动。 -->
-        <TextView
-            android:id="@+id/hook_status_title"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="Hook 点"
-            android:textSize="12sp"
-            android:textStyle="bold"
-            android:visibility="gone" />
-
-        <ScrollView
-            android:id="@+id/hook_status_scroll"
-            android:layout_width="match_parent"
-            android:layout_height="280dp"
-            android:scrollbars="vertical"
-            android:visibility="gone">
-
-            <LinearLayout
-                android:id="@+id/hook_status_list"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="vertical" />
-        </ScrollView>
-    </LinearLayout>
+                android:orientation="horizontal">
 
-    <!-- 筛选栏：一行摘要，点开底部面板 -->
-    <LinearLayout
-        android:id="@+id/filter_bar"
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="总计"
+                        android:textSize="12sp" />
+
+                    <TextView
+                        android:id="@+id/stat_total"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="—"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="占用"
+                        android:textSize="12sp" />
+
+                    <TextView
+                        android:id="@+id/stat_used"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="—"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="最近"
+                        android:textSize="12sp" />
+
+                    <TextView
+                        android:id="@+id/stat_last"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="—"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="状态"
+                        android:textSize="12sp" />
+
+                    <TextView
+                        android:id="@+id/stat_state"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="—"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/diag_hint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="点一下展开诊断"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/diag"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:maxHeight="180dp"
+                android:scrollbars="vertical"
+                android:textSize="12sp"
+                android:typeface="monospace"
+                android:visibility="gone" />
+
+            <!-- Hook 点图形化诊断（v2.0.10，v2.0.13 改配色）：红断开/黄重试中/绿正常/
+                 灰未加载/黑未启用，按红→黄→绿→灰→黑排序（黑排最后）；除黑灯外都闪烁，
+                 黑灯常亮。随诊断一起展开/收起。
+                 v2.0.12：点太多看不全，外面套 ScrollView（固定高 280dp），可下滑滚动。 -->
+            <TextView
+                android:id="@+id/hook_status_title"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="Hook 点"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
+            <ScrollView
+                android:id="@+id/hook_status_scroll"
+                android:layout_width="match_parent"
+                android:layout_height="280dp"
+                android:scrollbars="vertical"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:id="@+id/hook_status_list"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical" />
+            </ScrollView>
+        </LinearLayout>
+    </com.google.android.material.card.MaterialCardView>
+
+    <!-- v2.0.18：搜索框（描边样式，按名字/hook/文件名子串过滤，输完 300ms 后重查）。 -->
+    <com.google.android.material.textfield.TextInputLayout
+        android:id="@+id/search_box"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
-        android:orientation="horizontal"
-        android:padding="10dp"
-        android:clickable="true"
-        android:focusable="true"
-        android:background="@android:drawable/dialog_holo_light_frame"
-        android:gravity="center_vertical">
+        style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox"
+        app:hintEnabled="false">
 
-        <TextView
-            android:layout_width="wrap_content"
+        <com.google.android.material.textfield.TextInputEditText
+            android:id="@+id/search_input"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="筛选"
-            android:textSize="14sp" />
+            android:hint="搜索名字 / hook / 文件名…"
+            android:textSize="14sp"
+            android:singleLine="true" />
+    </com.google.android.material.textfield.TextInputLayout>
 
-        <TextView
-            android:id="@+id/filter_summary"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:layout_marginStart="8dp"
-            android:gravity="end"
-            android:text="未筛选"
-            android:textSize="13sp" />
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text=" ›"
-            android:textSize="14sp" />
-    </LinearLayout>
+    <!-- v2.0.18：类型 chips（ChipGroup，单选；点一下按该类型过滤，再点取消）。 -->
+    <com.google.android.material.chip.ChipGroup
+        android:id="@+id/kind_chip_row"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        app:singleSelection="true"
+        app:selectionRequired="false" />
 
     <ListView
         android:id="@+id/list"
@@ -257,7 +296,18 @@
         android:layout_marginTop="8dp"
         android:layout_weight="1" />
 
-    <!-- 底栏：刷新 / 清空 / 翻页 -->
+    <!-- v2.0.18：加载更多（固定按钮，不跟列表一起滚；还有更多才显示）。 -->
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/btn_load_more"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:text="▼ 加载更多"
+        android:textSize="13sp"
+        style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+        android:visibility="gone" />
+
+    <!-- 底栏：刷新 / 历史归档 / 清空 -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -265,46 +315,34 @@
         android:orientation="horizontal"
         android:gravity="center_vertical">
 
-        <Button
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/btn_refresh"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:text="刷新"
-            android:textSize="13sp" />
+            android:textSize="13sp"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton" />
 
-        <Button
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btn_archive"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:layout_marginStart="4dp"
+            android:layout_marginEnd="4dp"
+            android:text="历史归档"
+            android:textSize="13sp"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton" />
+
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/btn_clear"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:text="清空"
-            android:textSize="13sp" />
-
-        <Button
-            android:id="@+id/btn_prev_page"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="上一页"
-            android:textSize="13sp" />
-
-        <TextView
-            android:id="@+id/page_info"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="2"
-            android:gravity="center"
-            android:text="第 1 / 1 页"
-            android:textSize="13sp" />
-
-        <Button
-            android:id="@+id/btn_next_page"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="下一页"
-            android:textSize="13sp" />
+            android:textSize="13sp"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton" />
     </LinearLayout>
 
 </LinearLayout>

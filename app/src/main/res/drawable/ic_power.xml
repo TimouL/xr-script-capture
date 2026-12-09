@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v2.0.18：电源符号（重启支付宝按钮用）。旧的 ↻ 容易被当成“刷新”，
+     电源符号 ⏻ 更贴合“重启支付宝”的意思。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 顶部竖线 -->
+    <path
+        android:pathData="M12,2.5 L12,9.5"
+        android:strokeColor="#000000"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round" />
+    <!-- 下方大圆弧（顶部留缺口，竖线从缺口穿过）：
+         从左上 (7.5,8.5) 到右上 (16.5,8.5)，圆心在弦下方，画成开口朝上的 ∪。
+         sweep 必须是 0（逆时针绕底部）；sweep=1 会鼓到上面去，图标视觉重心
+         上偏（2026-12-09 实机反馈：重启图标向上偏）。 -->
+    <path
+        android:pathData="M7.5,8.5 A7.5,7.5 0 1,0 16.5,8.5"
+        android:strokeColor="#000000"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

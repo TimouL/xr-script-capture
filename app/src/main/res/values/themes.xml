@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v2.0.18：Material 主题。之前用的是系统 Theme.Material.Light，布局里又
+     一个 Material 组件都没用，全是原生控件 + Holo 时代的 dialog_holo_light_frame
+     背景，所以实机看起来老、跟设计预览对不上。
+     改成 MaterialComponents 主题后，卡片/Chips/按钮/搜索框都用 Material
+     组件，样式才跟预览一致。CI（Gradle）编包时 material 库的资源和 R 类
+     由 AGP 自动处理；本地手工 aapt2 链编不出库 R 类，不要再用它出包。 -->
+<resources>
+    <style name="Theme.XRScriptCapture" parent="Theme.MaterialComponents.Light.NoActionBar">
+        <item name="colorPrimary">#1976D2</item>
+        <item name="colorPrimaryVariant">#1565C0</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondary">#1976D2</item>
+        <item name="colorAccent">#1976D2</item>
+        <item name="android:windowBackground">#F5F5F5</item>
+    </style>
+</resources>

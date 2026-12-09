@@ -5,12 +5,16 @@
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
+    <!-- v2.0.18：App 自身进程要联网（GitHub 同步测试、应用更新检查）必须有 INTERNET
+         权限。此前缺它，设置页“测试连接”在 App 进程里直连/代理都连不上，只报
+         “失败（网络错误）”；而真正上传跑在支付宝进程（自带联网权限），不受影响。 -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:allowBackup="true"
         android:icon="@android:drawable/ic_menu_view"
         android:label="XR脚本抓取"
-        android:theme="@android:style/Theme.Material.Light">
+        android:theme="@style/Theme.XRScriptCapture">
         <meta-data
             android:name="xposedmodule"
             android:value="true" />
