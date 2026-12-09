@@ -1414,7 +1414,12 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             final Class<?> jsonCls = Class.forName(CLS_FASTJSON_OBJECT, false, loader);
             final java.lang.reflect.Method getString =
                     jsonCls.getMethod("getString", String.class);
-            XposedHelpers.findAndHookMethod(svc.getClass(), "syncRequestFastJson", jsonCls,
+            // syncRequestFastJson 声明在 MtopService 接口上，实现类
+            // MtopServiceImpl 并不重写它；按实现类名找方法会报 NoSuchMethodError。
+            // 直接拿反射到的 Method 对象挂，不经过类名查找。
+            final java.lang.reflect.Method syncMethod =
+                    svc.getClass().getMethod("syncRequestFastJson", jsonCls);
+            XposedBridge.hookMethod(syncMethod,
                     new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
