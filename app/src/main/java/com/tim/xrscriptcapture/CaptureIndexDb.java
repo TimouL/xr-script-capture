@@ -70,7 +70,8 @@ public class CaptureIndexDb extends SQLiteOpenHelper {
 
     /** 抓取目录里不是抓取内容的文件（与旧 scanDir 的跳过名单一致）。 */
     private static final String[] SKIP_NAMES = {
-            "index.jsonl", "status.log", "capture_settings.json", "hooks.json"
+            "index.jsonl", "status.log", "capture_settings.json", "hooks.json",
+            "hook_status.json", "upload_settings.json"
     };
 
     private static volatile CaptureIndexDb instance;
@@ -430,14 +431,14 @@ public class CaptureIndexDb extends SQLiteOpenHelper {
         int added = 0;
         db.beginTransaction();
         try {
-            // 删文件已不存在的行（全索引口径）。
+            // 删文件已不存在的行，以及现在属于跳过名单的行（全索引口径）。
             Cursor c = db.query(TABLE_ENTRIES,
                     new String[]{COL_FILE, COL_INDEX_FILE}, null, null, null, null, null);
             try {
                 while (c.moveToNext()) {
                     String file = c.getString(0);
                     String indexFile = c.getString(1);
-                    if (file != null && !onDisk.contains(file)) {
+                    if (file != null && (!onDisk.contains(file) || isSkipFile(file))) {
                         removed += db.delete(TABLE_ENTRIES,
                                 COL_FILE + "=? AND " + COL_INDEX_FILE + "=?",
                                 new String[]{file, indexFile});
