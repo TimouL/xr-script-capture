@@ -254,6 +254,11 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         return host;
     }
 
+    /** True only for the main Alipay process (cmdline exactly the package name). */
+    private static boolean isMainProcess() {
+        return HOST_PKG.equals(readCmdline());
+    }
+
     private static String readCmdline() {
         try {
             java.io.FileInputStream fis = new java.io.FileInputStream("/proc/self/cmdline");
@@ -599,6 +604,13 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                                 + "(MtopService not resolvable in this process)");
                         CaptureStore.setHookPointState("mtop", CaptureStore.HOOK_STATE_RED,
                                 "not installed after retries");
+                    }
+                    // mtop 没装上时继续每 60 秒重试，直到装上。框架 ready 的时间不定，
+                    // 之前 4 次（220 秒）就放弃，导致主进程里也一直灰灯；现在不设上限，
+                    // 装上即停（60 秒睡一次，后台线程，开销可忽略）。
+                    while (!mtopHooked) {
+                        Thread.sleep(60000);
+                        tryHookMtop(cl);
                     }
                 } catch (Throwable ignored) {
                 }
@@ -1342,6 +1354,11 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         if (mtopHooked || loader == null || !isHostProcess()) {
             return;
         }
+        // MtopService 只在主进程里有；子进程（:push/:tools/…）里 getInstance()
+        // 要么卡死要么返回空，白试。之前不分进程都试，重试几次就放弃，导致一直灰灯。
+        if (!isMainProcess()) {
+            return;
+        }
         // v2.0.6：Mtop 类别在 hooks.json 里关掉时不装（只记一次，避免重试循环刷屏）。
         if (!CaptureStore.isHookEnabled(CaptureStore.HOOK_MTOP)) {
             if (!mtopDisabledLogged) {
@@ -1350,6 +1367,8 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             }
             return;
         }
+        CaptureStore.setHookPointState("mtop", CaptureStore.HOOK_STATE_YELLOW,
+                "resolving MtopService");
         final Object[] svcBox = new Object[1];
         Thread resolver = new Thread(new Runnable() {
             @Override
@@ -1386,6 +1405,9 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         }
         Object svc = svcBox[0];
         if (svc == null) {
+            // 之前这里静默返回，重试几次没日志，根本不知道是 getInstance 空还是
+            // findServiceByInterface 空。记一行，下次重试能看到。
+            log("hook Mtop: MtopService resolved null, will retry");
             return;
         }
         try {
@@ -1414,6 +1436,8 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                         }
                     });
             mtopHooked = true;
+            CaptureStore.setHookPointState("mtop", CaptureStore.HOOK_STATE_GREEN,
+                    "hooked MtopService.syncRequestFastJson");
             log("hooked MtopService.syncRequestFastJson");
         } catch (Throwable t) {
             log("hook Mtop failed (will retry): " + t);
