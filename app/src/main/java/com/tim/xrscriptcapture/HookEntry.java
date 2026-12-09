@@ -311,9 +311,13 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
     /** WebView 类与 Nebula client 不在 TARGETS 里：同样按名解析，缺失跳过
      *（如 com.alipay.mywebview.sdk.WebView 不在 base.apk 里）。 */
     private static void tryResolveWebView(ClassLoader loader) {
-        String[] names = {
-                WEBVIEW_CLASSES[0], WEBVIEW_CLASSES[1], WEBVIEW_CLASSES[2],
-                NEBULA_WEBVIEW_CLIENT_CLASS};
+        // v2.0.17：遍历整个 WEBVIEW_CLASSES（原来只写死前三项，加 UC WebView
+        // 后会漏掉第四项）。
+        java.util.List<String> names = new java.util.ArrayList<String>();
+        for (String c : WEBVIEW_CLASSES) {
+            names.add(c);
+        }
+        names.add(NEBULA_WEBVIEW_CLIENT_CLASS);
         for (String name : names) {
             if (hooked.contains(name)) {
                 continue;
@@ -1476,14 +1480,19 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
 
     // ---- WebView hook（v1.7）：只记 URL，不碰内容 ----
     // 移植自 mod 的 H5CaptureHook（0.1835）：系统 WebView + 支付宝 Nebula
-    // APWebView/APWebViewClient；Nebula 不继承系统 WebView，UC WebView 不覆盖。
+    // APWebView/APWebViewClient；Nebula 不继承系统 WebView。
+    // v2.0.17：补 UC WebView（com.uc.webview.export.WebView）——支付宝 lite
+    // 小游戏跑在独立 lite 进程里，用 UC 内核，不在原来三类里，所以之前
+    // 点开游戏一个 URL 都抓不到。UC WebView 与系统 WebView 同名方法
+    // loadUrl / setWebViewClient，hook 方式不变。
     // Layer 1：WebView.loadUrl（页面导航兜底）；Layer 2：setWebViewClient 后对
     // 实际 client 类挂 shouldInterceptRequest（两个重载都按名挂）。
     // before-hook 只读 URL/方法，不读 body、不拦截、不改返回值。
     private static final String[] WEBVIEW_CLASSES = {
             "android.webkit.WebView",
             "com.alipay.mywebview.sdk.WebView",
-            "com.alipay.mobile.nebula.webview.APWebView"
+            "com.alipay.mobile.nebula.webview.APWebView",
+            "com.uc.webview.export.WebView"
     };
     private static final String NEBULA_WEBVIEW_CLIENT_CLASS =
             "com.alipay.mobile.nebula.webview.APWebViewClient";
