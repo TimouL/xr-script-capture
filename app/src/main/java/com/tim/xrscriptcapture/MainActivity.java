@@ -1406,7 +1406,7 @@ public class MainActivity extends Activity {
                                 .setPositiveButton("安装", new android.content.DialogInterface.OnClickListener() {
                                     @Override
                                     public void onClick(android.content.DialogInterface d, int which) {
-                                        AppUpdateInstaller.installDownloadedApk(
+                                        AppUpdateInstaller.installOnUserClick(
                                                 MainActivity.this, apkFile, updateListener);
                                     }
                                 })

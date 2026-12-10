@@ -234,7 +234,7 @@ public final class AppUpdateInstaller {
                 logInstallStep(activity, "downloaded " + file.getName()
                         + " (" + file.length() + " bytes)");
                 // v2.0.33：页面要求“下载完弹对话框、用户点安装再装”时，这里只把文件
-                // 交回去，不提交会话。安装由用户点击时调 installDownloadedApk 触发。
+                // 交回去，不提交会话。安装由用户点击时调 installOnUserClick 触发。
                 if (listener instanceof DownloadListener) {
                     final File downloaded = file;
                     activity.runOnUiThread(new Runnable() {
@@ -267,8 +267,8 @@ public final class AppUpdateInstaller {
      *
      * FileProvider 打不开时（分身等场景 content URI 读不到）回落到会话安装。
      */
-    public static void installDownloadedApk(Activity activity, File apkFile,
-                                            Listener listener) {
+    public static void installOnUserClick(Activity activity, File apkFile,
+                                          Listener listener) {
         if (activity == null || activity.isFinishing() || apkFile == null
                 || !apkFile.exists()) {
             if (listener != null) {
