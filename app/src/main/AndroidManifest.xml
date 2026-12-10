@@ -29,6 +29,14 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+        <!-- v2.0.26：会话安装的结果接收器（系统把成功/失败/需用户确认发到这里）。 -->
+        <receiver
+            android:name=".InstallResultReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.tim.xrscriptcapture.INSTALL_RESULT" />
+            </intent-filter>
+        </receiver>
         <meta-data
             android:name="xposedmodule"
             android:value="true" />
