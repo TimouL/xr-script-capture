@@ -2,6 +2,8 @@ package com.tim.xrscriptcapture;
 
 import android.app.Activity;
 import android.app.TimePickerDialog;
+import android.content.Context;
+import android.content.Intent;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.util.TypedValue;
@@ -112,6 +114,8 @@ public class SettingsActivity extends Activity {
      * Release 没挂 APK，更新按钮回落到打开 Release 页。 */
     private String latestApkUrl = "";
     private boolean updateDownloading;
+    /** v2.0.31：安装结果广播接收器（终态回写状态行）。 */
+    private android.content.BroadcastReceiver installResultReceiver;
 
     /** 设置页分块卡片（2026-12-10）：5 张卡，顺序 抓取开关/时间与容量/GitHub 同步/
      * 目录维护/应用更新；默认只展开抓取开关，其余收起。 */
@@ -391,6 +395,8 @@ public class SettingsActivity extends Activity {
                 downloadAndInstallUpdate();
             }
         });
+        // v2.0.31：注册安装终态接收器——把 updateStatus 刷成终态。
+        registerInstallResultReceiver();
         refreshSettingCardSummaries();
     }
 
@@ -521,14 +527,27 @@ public class SettingsActivity extends Activity {
         updateLaunchSwitch.setChecked(AppUpdateChecker.isCheckOnLaunchEnabled(this));
         boolean hasUpdate = latest != null && !latest.isEmpty()
                 && AppUpdateChecker.compareVersions(latest, BuildConfig.VERSION_NAME) > 0;
+        // v2.0.31：冷启动时本页还没查过更新，latestReleaseUrl/latestApkUrl 为空。
+        // 从持久化详情重建，修“下载并安装”按钮恒隐藏；没直链时也能重建 release 页地址。
+        if (hasUpdate && (latestReleaseUrl == null || latestReleaseUrl.isEmpty())) {
+            latestReleaseUrl = AppUpdateChecker.getLastReleaseUrl(this);
+        }
+        if (hasUpdate && (latestApkUrl == null || latestApkUrl.isEmpty())) {
+            latestApkUrl = AppUpdateChecker.getLastApkUrl(this);
+        }
         if (updateHasNew != null) {
             updateHasNew.setVisibility(hasUpdate ? View.VISIBLE : View.GONE);
         }
-        updateOpenBtn.setVisibility(hasUpdate && latestReleaseUrl != null
-                ? View.VISIBLE : View.GONE);
-        if (updateOpenBtn.getVisibility() == View.VISIBLE) {
+        // v2.0.31：有新版时按钮显示；直链有无决定“下载并安装/查看更新”，不再依赖 releaseUrl。
+        updateOpenBtn.setVisibility(hasUpdate ? View.VISIBLE : View.GONE);
+        if (hasUpdate) {
             updateOpenBtn.setText(latestApkUrl != null && !latestApkUrl.isEmpty()
                     ? "下载并安装" : "查看更新");
+        }
+        String notes = AppUpdateChecker.getLastReleaseNotes(this);
+        if (updateNotes != null && notes != null && !notes.isEmpty()
+                && (updateNotes.getText() == null || updateNotes.getText().length() == 0)) {
+            updateNotes.setText(notes);
         }
         refreshSettingCardSummaries();
     }
@@ -544,6 +563,7 @@ public class SettingsActivity extends Activity {
             return;
         }
         updateDownloading = true;
+        AppUpdateInstaller.clearLastUiResult(this); // 清旧终态，避免盖住本轮进度
         updateOpenBtn.setEnabled(false);
         updateStatus.setText("下载中 0%");
         AppUpdateInstaller.downloadAndInstall(this, latestApkUrl,
@@ -564,6 +584,52 @@ public class SettingsActivity extends Activity {
                         }
                     }
                 });
+    }
+
+    /** v2.0.31：注册安装终态广播——把 updateStatus 刷成终态，恢复按钮。 */
+    private void registerInstallResultReceiver() {
+        installResultReceiver = new android.content.BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (isFinishing() || intent == null) {
+                    return;
+                }
+                boolean ok = intent.getBooleanExtra(AppUpdateInstaller.EXTRA_INSTALL_OK, false);
+                String msg = intent.getStringExtra(AppUpdateInstaller.EXTRA_INSTALL_MSG);
+                String text = (ok ? "安装成功" : "安装失败")
+                        + (msg == null || msg.isEmpty() ? "" : "：" + msg);
+                if (updateStatus != null) {
+                    updateStatus.setText(text);
+                }
+                updateDownloading = false;
+                if (updateOpenBtn != null) {
+                    updateOpenBtn.setEnabled(true);
+                }
+            }
+        };
+        android.content.IntentFilter filter = new android.content.IntentFilter(
+                AppUpdateInstaller.ACTION_INSTALL_UI_RESULT);
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(installResultReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(installResultReceiver, filter);
+            }
+        } catch (Exception e) {
+            installResultReceiver = null;
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (installResultReceiver != null) {
+            try {
+                unregisterReceiver(installResultReceiver);
+            } catch (Exception ignored) {
+            }
+            installResultReceiver = null;
+        }
+        super.onDestroy();
     }
 
     /** 打开 Release 页（没 APK 直链时的回落；也是原来的更新入口）。 */
@@ -632,6 +698,11 @@ public class SettingsActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        // v2.0.31：回前台读最后一笔安装终态（错过广播时兜底），刷状态行。
+        String last = AppUpdateInstaller.getLastUiResult(this);
+        if (last != null && updateStatus != null) {
+            updateStatus.setText(last);
+        }
         // P0-3：目录占用只在这里算一次；P1-4：点条数放后台线程算（mtime 缓存）。
         // v2.0.18：目录占用也放后台算——24,704 个文件逐个 stat，在主线程
         // 同步算会卡死 5 秒以上，系统判 ANR（设置页看着像闪退）。算完再
