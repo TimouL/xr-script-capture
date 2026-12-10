@@ -591,8 +591,26 @@ public class SettingsActivity extends Activity {
                                 .setPositiveButton("安装", new android.content.DialogInterface.OnClickListener() {
                                     @Override
                                     public void onClick(android.content.DialogInterface d, int which) {
+                                        // 传入独立的状态监听器，避免引用 updateListener 自身
+                                        // （它在自己的初始化表达式里，javac 判定可能未初始化）
                                         AppUpdateInstaller.installOnUserClick(
-                                                SettingsActivity.this, apkFile, updateListener);
+                                                SettingsActivity.this, apkFile,
+                                                new AppUpdateInstaller.Listener() {
+                                                    @Override
+                                                    public void onStatus(String text) {
+                                                        if (!isFinishing()) {
+                                                            updateStatus.setText(text);
+                                                        }
+                                                    }
+
+                                                    @Override
+                                                    public void onFinished(boolean ok) {
+                                                        updateDownloading = false;
+                                                        if (!isFinishing()) {
+                                                            updateOpenBtn.setEnabled(true);
+                                                        }
+                                                    }
+                                                });
                                     }
                                 })
                                 .setNegativeButton("稍后", new android.content.DialogInterface.OnClickListener() {

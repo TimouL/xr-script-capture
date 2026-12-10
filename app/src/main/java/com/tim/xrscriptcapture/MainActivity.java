@@ -1406,8 +1406,29 @@ public class MainActivity extends Activity {
                                 .setPositiveButton("安装", new android.content.DialogInterface.OnClickListener() {
                                     @Override
                                     public void onClick(android.content.DialogInterface d, int which) {
+                                        // 传入独立的状态监听器，避免引用 updateListener 自身
+                                        // （它在自己的初始化表达式里，javac 判定可能未初始化）
                                         AppUpdateInstaller.installOnUserClick(
-                                                MainActivity.this, apkFile, updateListener);
+                                                MainActivity.this, apkFile,
+                                                new AppUpdateInstaller.Listener() {
+                                                    @Override
+                                                    public void onStatus(String text) {
+                                                        if (!destroyed && updateBannerText != null) {
+                                                            updateBannerText.setText(text);
+                                                        }
+                                                    }
+
+                                                    @Override
+                                                    public void onFinished(boolean ok) {
+                                                        // 与下载阶段一致：成功不解锁，终态由安装结果广播解锁
+                                                        if (!ok) {
+                                                            updateDownloading = false;
+                                                            if (!destroyed && updateBannerText != null) {
+                                                                showUpdateBanner();
+                                                            }
+                                                        }
+                                                    }
+                                                });
                                     }
                                 })
                                 .setNegativeButton("稍后", new android.content.DialogInterface.OnClickListener() {
