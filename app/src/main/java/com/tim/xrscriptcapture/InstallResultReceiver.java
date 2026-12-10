@@ -50,10 +50,16 @@ public class InstallResultReceiver extends BroadcastReceiver {
                 } else {
                     confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
                 }
+                // v2.0.31 诊断日志：坐实 PENDING→ABORTED 根因（本次改动的核心目的）。
+                // 打印 confirm 是否为空、具体内容、startActivity 是否成功——这些此前没有日志。
+                AppUpdateInstaller.logInstallStep(context,
+                        "PENDING diag: confirm=" + (confirm == null ? "NULL" : confirm.toString()));
                 if (confirm != null) {
                     confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     try {
                         context.startActivity(confirm);
+                        AppUpdateInstaller.logInstallStep(context,
+                                "PENDING diag: startActivity(confirm) returned normally");
                     } catch (Exception e) {
                         // 后台启动被限制时改发通知，点通知打开安装确认。
                         AppUpdateInstaller.logInstallStep(context,
@@ -66,6 +72,7 @@ public class InstallResultReceiver extends BroadcastReceiver {
                 break;
             case PackageInstaller.STATUS_SUCCESS:
                 AppUpdateInstaller.markInstallResult(context, sessionId, "SUCCESS");
+                AppUpdateInstaller.postInstallUiResult(context, true, "安装成功");
                 Toast.makeText(context, "安装成功", Toast.LENGTH_LONG).show();
                 break;
             default:
@@ -75,6 +82,8 @@ public class InstallResultReceiver extends BroadcastReceiver {
                 if (msg != null && !msg.isEmpty()) {
                     text += "：" + msg;
                 }
+                // v2.0.31：终态回写 UI（广播 + 持久化），不再只有 Toast。
+                AppUpdateInstaller.postInstallUiResult(context, false, text);
                 Toast.makeText(context, text, Toast.LENGTH_LONG).show();
                 break;
         }
