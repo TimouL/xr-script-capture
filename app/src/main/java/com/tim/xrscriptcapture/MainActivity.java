@@ -178,6 +178,8 @@ public class MainActivity extends Activity {
     private String latestVersion = "";
     private String latestReleaseUrl = "";
     private String latestReleaseNotes = "";
+    /** v2.0.24：最新版 Release 里 APK 资产的直链；为空时更新弹窗回落到打开 Release 页。 */
+    private String latestApkUrl = "";
 
     static final class Entry {
         String hook;
@@ -396,6 +398,8 @@ public class MainActivity extends Activity {
                             latestVersion = result.latestVersion;
                             latestReleaseUrl = result.releaseUrl;
                             latestReleaseNotes = result.releaseNotes;
+                            latestApkUrl = result.apkDownloadUrl == null
+                                    ? "" : result.apkDownloadUrl;
                             updateVersionChip();
                             showUpdateBanner();
                         }
@@ -1005,10 +1009,11 @@ public class MainActivity extends Activity {
             return;
         }
         updateBanner.setVisibility(View.VISIBLE);
-        updateBannerText.setText("发现新版 v" + latestVersion + "，点此查看更新");
+        updateBannerText.setText("发现新版 v" + latestVersion + "，点此更新");
     }
 
-    /** 新版弹窗：版本号 + 更新说明 + 查看更新（打开 Release 页）。 */
+    /** 新版弹窗：版本号 + 更新说明 + 下载并安装（应用内下 APK 后调系统安装；
+     * 该 Release 没挂 APK 时回落到打开 Release 页）。 */
     private void showUpdateDialog() {
         if (!hasUpdate) {
             return;
@@ -1017,30 +1022,55 @@ public class MainActivity extends Activity {
         if (notes.length() > 2000) {
             notes = notes.substring(0, 2000) + "……";
         }
+        final boolean hasApk = latestApkUrl != null && !latestApkUrl.isEmpty();
         new AlertDialog.Builder(this)
                 .setTitle("发现新版 v" + latestVersion)
                 .setMessage("当前版本 v" + BuildConfig.VERSION_NAME
                         + "，最新版本 v" + latestVersion + "。\n\n" + notes)
-                .setPositiveButton("查看更新", new android.content.DialogInterface.OnClickListener() {
+                .setPositiveButton(hasApk ? "下载并安装" : "查看更新",
+                        new android.content.DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(android.content.DialogInterface d, int which) {
-                        openReleasePage();
+                        if (hasApk) {
+                            downloadAndInstallUpdate();
+                        } else {
+                            openReleasePage();
+                        }
                     }
                 })
                 .setNegativeButton("稍后", null)
                 .show();
     }
 
-    /** 打开最新版的 Release 页（浏览器）。 */
+    /** v2.0.24：主页面入口的应用内下载安装；进度写横幅，失败 Toast。 */
+    private void downloadAndInstallUpdate() {
+        AppUpdateInstaller.downloadAndInstall(this, latestApkUrl, latestVersion,
+                new AppUpdateInstaller.Listener() {
+                    @Override
+                    public void onStatus(String text) {
+                        if (destroyed) {
+                            return;
+                        }
+                        if (updateBannerText != null) {
+                            updateBannerText.setText(text);
+                        }
+                    }
+
+                    @Override
+                    public void onFinished(boolean ok) {
+                        if (destroyed) {
+                            return;
+                        }
+                        if (!ok && updateBannerText != null) {
+                            showUpdateBanner();
+                        }
+                    }
+                });
+    }
+
+    /** 打开最新版的 Release 页（浏览器；没 APK 直链时的回落）。 */
     private void openReleasePage() {
-        String url = latestReleaseUrl == null || latestReleaseUrl.isEmpty()
-                ? "https://github.com/" + AppUpdateChecker.UPDATE_REPO + "/releases"
-                : latestReleaseUrl;
-        try {
-            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
-        } catch (Exception e) {
-            Toast.makeText(this, "无法打开浏览器：" + url, Toast.LENGTH_LONG).show();
-        }
+        AppUpdateInstaller.openReleasePage(this, latestReleaseUrl);
     }
 
     /** 手动检查更新（点版本角标时）：三种结果都 Toast。 */
@@ -1061,6 +1091,8 @@ public class MainActivity extends Activity {
                                 latestVersion = result.latestVersion;
                                 latestReleaseUrl = result.releaseUrl;
                                 latestReleaseNotes = result.releaseNotes;
+                                latestApkUrl = result.apkDownloadUrl == null
+                                        ? "" : result.apkDownloadUrl;
                                 updateVersionChip();
                                 showUpdateBanner();
                                 showUpdateDialog();

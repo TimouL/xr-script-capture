@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -20,3 +22,16 @@ jobs:
         with:
           name: xr-script-capture-debug
           path: app/build/outputs/apk/debug/app-debug.apk
+      # v2.0.24：把 APK 挂到对应版本的 Release 上，应用内更新才能下载。
+      # 同一版本多次推只会覆盖（clobber），不会重复建 Release；没挂 APK 的
+      # 旧 Release（如 2.0.20）应用内只能回落到打开 Release 页。
+      - name: Attach APK to Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(grep -oP "versionName\s+'\K[^']+" app/build.gradle)
+          TAG="v$VERSION"
+          APK="xr-script-capture-$VERSION.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$APK"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --notes "XR 脚本抓取 $TAG"
+          gh release upload "$TAG" "$APK" --clobber

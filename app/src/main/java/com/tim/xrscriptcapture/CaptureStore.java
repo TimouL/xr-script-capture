@@ -1806,7 +1806,7 @@ public final class CaptureStore {
             "任务触发日志",
             "支付宝侧经 OkHttp 的流量，带请求/响应体",
             "小程序 WS 的 JSAPI 调用与回调",
-            "小程序 JSAPI 的 request/上传/RPC 调用参数 + 响应",
+            "小程序 JSAPI 的 request/上传/RPC/mtop 调用参数 + 响应",
             "H5NetworkManager / HttpManager 等，请求/响应体",
             "Unity / Cocos 原生 SDK 的 HTTP 请求/响应体",
             "WebView 内 fetch / XHR / WebSocket 的请求体 + 响应体"};

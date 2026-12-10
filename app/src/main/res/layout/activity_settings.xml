@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 设置页按原预览稿 1:1（2026-12-09 22:50 用户发的原预览截图）。
-     顶栏：返回 ‹ + 设置 + “实时保存”灰药丸；分组是平铺（不是卡片），
-     大类头是“大类名 n/m 开 ›”，点行是名字 + 核心徽章 + 右边绿开关；
-     预设是分段药丸（选中浅蓝底）；时间与容量分组带副标题。
-     Hook 点行由 SettingsActivity 按 CaptureStore.HOOK_POINT_* 表动态生成。 -->
+<!-- 设置页分块卡片版（2026-12-10，预览已过）：5 类设置各成一张白卡，可折叠；
+     顶栏下是一排速跳片，点一下定位并展开那张卡。内容、开关、文字与原来 1:1，
+     只改结构。默认只展开「抓取开关」，其余收起。
+     顶栏：返回 ‹ + 设置 + “实时保存”灰药丸；抓取开关卡里的大类分组由
+     SettingsActivity 按 CaptureStore.HOOK_POINT_* 表动态生成。 -->
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/settings_scroll"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="#F5F5F5">
@@ -55,523 +56,857 @@
                 android:textColor="#616161" />
         </LinearLayout>
 
-        <!-- 抓取开关：标题 + 副标题 -->
-        <TextView
+        <!-- 速跳片：点一下定位并展开那张卡。 -->
+        <HorizontalScrollView
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:text="抓取开关"
-            android:textSize="16sp"
-            android:textStyle="bold"
-            android:textColor="#212121" />
-
-        <TextView
-            android:id="@+id/hook_summary"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:text="已开启 — / 20 个 hook 点 · 重启支付宝后生效"
-            android:textSize="13sp"
-            android:textColor="#666666" />
-
-        <!-- 预设：分段药丸（选中浅蓝底，其他纯文字），由代码控制选中态。 -->
-        <LinearLayout
-            android:id="@+id/preset_row"
-            android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:orientation="horizontal">
+            android:scrollbars="none">
 
-            <TextView
-                android:id="@+id/preset_all"
+            <LinearLayout
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="全部开启"
-                android:textSize="14sp"
-                android:paddingStart="14dp"
-                android:paddingEnd="14dp"
-                android:paddingTop="7dp"
-                android:paddingBottom="7dp"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/chip_jump_hooks"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="6dp"
+                    android:background="@drawable/chip_selected_bg"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:paddingTop="6dp"
+                    android:paddingBottom="6dp"
+                    android:text="抓取开关"
+                    android:textSize="13sp"
+                    android:textColor="#212121"
+                    android:clickable="true"
+                    android:focusable="true" />
+
+                <TextView
+                    android:id="@+id/chip_jump_time"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="6dp"
+                    android:background="@drawable/chip_grey_bg"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:paddingTop="6dp"
+                    android:paddingBottom="6dp"
+                    android:text="时间与容量"
+                    android:textSize="13sp"
+                    android:textColor="#212121"
+                    android:clickable="true"
+                    android:focusable="true" />
+
+                <TextView
+                    android:id="@+id/chip_jump_github"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="6dp"
+                    android:background="@drawable/chip_grey_bg"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:paddingTop="6dp"
+                    android:paddingBottom="6dp"
+                    android:text="GitHub 同步"
+                    android:textSize="13sp"
+                    android:textColor="#212121"
+                    android:clickable="true"
+                    android:focusable="true" />
+
+                <TextView
+                    android:id="@+id/chip_jump_dir"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="6dp"
+                    android:background="@drawable/chip_grey_bg"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:paddingTop="6dp"
+                    android:paddingBottom="6dp"
+                    android:text="目录维护"
+                    android:textSize="13sp"
+                    android:textColor="#212121"
+                    android:clickable="true"
+                    android:focusable="true" />
+
+                <TextView
+                    android:id="@+id/chip_jump_update"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:background="@drawable/chip_grey_bg"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:paddingTop="6dp"
+                    android:paddingBottom="6dp"
+                    android:text="应用更新"
+                    android:textSize="13sp"
+                    android:textColor="#212121"
+                    android:clickable="true"
+                    android:focusable="true" />
+            </LinearLayout>
+        </HorizontalScrollView>
+
+        <!-- 卡 1：抓取开关 -->
+        <LinearLayout
+            android:id="@+id/card_hooks"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:background="@drawable/card_bg"
+            android:orientation="vertical"
+            android:padding="12dp">
+
+            <LinearLayout
+                android:id="@+id/card_hooks_head"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
                 android:clickable="true"
-                android:focusable="true" />
+                android:focusable="true">
 
-            <TextView
-                android:id="@+id/preset_script"
-                android:layout_width="wrap_content"
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="抓取开关"
+                    android:textSize="16sp"
+                    android:textStyle="bold"
+                    android:textColor="#212121" />
+
+                <TextView
+                    android:id="@+id/card_hooks_summary"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:layout_marginStart="8dp"
+                    android:ellipsize="end"
+                    android:gravity="end"
+                    android:maxLines="1"
+                    android:text="已开启 — / 20 个 hook 点"
+                    android:textSize="12sp"
+                    android:textColor="#666666" />
+
+                <TextView
+                    android:id="@+id/card_hooks_chevron"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="6dp"
+                    android:text="⌄"
+                    android:textSize="16sp"
+                    android:textColor="#757575" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/card_hooks_body"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="只抓脚本"
-                android:textSize="14sp"
-                android:paddingStart="14dp"
-                android:paddingEnd="14dp"
-                android:paddingTop="7dp"
-                android:paddingBottom="7dp"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/hook_summary"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="已开启 — / 20 个 hook 点 · 重启支付宝后生效"
+                    android:textSize="13sp"
+                    android:textColor="#666666" />
+
+                <!-- 预设：分段药丸（选中浅蓝底，其他纯文字），由代码控制选中态。 -->
+                <LinearLayout
+                    android:id="@+id/preset_row"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/preset_all"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="全部开启"
+                        android:textSize="14sp"
+                        android:paddingStart="14dp"
+                        android:paddingEnd="14dp"
+                        android:paddingTop="7dp"
+                        android:paddingBottom="7dp"
+                        android:clickable="true"
+                        android:focusable="true" />
+
+                    <TextView
+                        android:id="@+id/preset_script"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="只抓脚本"
+                        android:textSize="14sp"
+                        android:paddingStart="14dp"
+                        android:paddingEnd="14dp"
+                        android:paddingTop="7dp"
+                        android:paddingBottom="7dp"
+                        android:clickable="true"
+                        android:focusable="true" />
+
+                    <TextView
+                        android:id="@+id/preset_none"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="全部关闭"
+                        android:textSize="14sp"
+                        android:paddingStart="14dp"
+                        android:paddingEnd="14dp"
+                        android:paddingTop="7dp"
+                        android:paddingBottom="7dp"
+                        android:clickable="true"
+                        android:focusable="true" />
+                </LinearLayout>
+
+                <!-- 大类分组（平铺，由代码动态生成；每组头“大类名 n/m 开 ›”，下面是点行）。 -->
+                <LinearLayout
+                    android:id="@+id/hook_cards"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:orientation="vertical" />
+
+                <TextView
+                    android:id="@+id/hook_footer"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="核心点默认开，备用点默认关、留着以防 XR 改名或专门调试时再开。开关实时保存到 hooks.json；“只抓脚本”即主应用现有配置（仅脚本类开启）。开关改动需重启支付宝后生效。"
+                    android:textColor="#757575"
+                    android:textSize="12sp" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- 卡 2：时间与容量 -->
+        <LinearLayout
+            android:id="@+id/card_time"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:background="@drawable/card_bg"
+            android:orientation="vertical"
+            android:padding="12dp">
+
+            <LinearLayout
+                android:id="@+id/card_time_head"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
                 android:clickable="true"
-                android:focusable="true" />
+                android:focusable="true">
 
-            <TextView
-                android:id="@+id/preset_none"
-                android:layout_width="wrap_content"
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="时间与容量"
+                    android:textSize="16sp"
+                    android:textStyle="bold"
+                    android:textColor="#212121" />
+
+                <TextView
+                    android:id="@+id/card_time_summary"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:layout_marginStart="8dp"
+                    android:ellipsize="end"
+                    android:gravity="end"
+                    android:maxLines="1"
+                    android:text="定时抓取关 · 上限 500MB"
+                    android:textSize="12sp"
+                    android:textColor="#666666" />
+
+                <TextView
+                    android:id="@+id/card_time_chevron"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="6dp"
+                    android:text="›"
+                    android:textSize="16sp"
+                    android:textColor="#757575" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/card_time_body"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="全部关闭"
-                android:textSize="14sp"
-                android:paddingStart="14dp"
-                android:paddingEnd="14dp"
-                android:paddingTop="7dp"
-                android:paddingBottom="7dp"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="定时抓取关着就是全天抓；容量超了会停写，清空后恢复"
+                    android:textSize="13sp"
+                    android:textColor="#666666" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="定时抓取"
+                        android:textSize="14sp"
+                        android:textColor="#212121" />
+
+                    <Switch
+                        android:id="@+id/sched_switch"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical">
+
+                    <Button
+                        android:id="@+id/sched_start"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="开始 00:00"
+                        android:textSize="13sp" />
+
+                    <Button
+                        android:id="@+id/sched_end"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="结束 00:00"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="容量上限（MB）"
+                    android:textSize="14sp"
+                    android:textColor="#212121" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical">
+
+                    <EditText
+                        android:id="@+id/capacity_input"
+                        android:layout_width="80dp"
+                        android:layout_height="wrap_content"
+                        android:inputType="number"
+                        android:text="500"
+                        android:textSize="16sp" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="4dp"
+                        android:text="MB"
+                        android:textSize="14sp"
+                        android:textColor="#666666" />
+
+                    <Switch
+                        android:id="@+id/unlimited_switch"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="12dp"
+                        android:text="不限制" />
+                </LinearLayout>
+
+                <!-- 预览稿：用量进度条（浅蓝填充）在“已用”文字上面。 -->
+                <ProgressBar
+                    android:id="@+id/capacity_bar"
+                    style="?android:attr/progressBarStyleHorizontal"
+                    android:layout_width="match_parent"
+                    android:layout_height="6dp"
+                    android:layout_marginTop="8dp"
+                    android:max="100"
+                    android:progress="0"
+                    android:progressDrawable="@drawable/capacity_bar" />
+
+                <TextView
+                    android:id="@+id/capacity_hint"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="已用 — / 上限 500MB"
+                    android:textSize="12sp"
+                    android:textColor="#666666" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- 卡 3：GitHub 同步 -->
+        <LinearLayout
+            android:id="@+id/card_github"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:background="@drawable/card_bg"
+            android:orientation="vertical"
+            android:padding="12dp">
+
+            <LinearLayout
+                android:id="@+id/card_github_head"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
                 android:clickable="true"
-                android:focusable="true" />
+                android:focusable="true">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="GitHub 同步"
+                    android:textSize="16sp"
+                    android:textStyle="bold"
+                    android:textColor="#212121" />
+
+                <TextView
+                    android:id="@+id/card_github_summary"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:layout_marginStart="8dp"
+                    android:ellipsize="end"
+                    android:gravity="end"
+                    android:maxLines="1"
+                    android:text="自动上传关"
+                    android:textSize="12sp"
+                    android:textColor="#666666" />
+
+                <TextView
+                    android:id="@+id/card_github_chevron"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="6dp"
+                    android:text="›"
+                    android:textSize="16sp"
+                    android:textColor="#757575" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/card_github_body"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <!-- 预览稿：GitHub 同步——标题 + 副标题；标签在上、值在下；开关在右边（绿）；
+                     测试连接是居中蓝字链接。 -->
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="新 .bin 自动传到仓库 · 上传跑在支付宝进程里，设置页只是填配置"
+                    android:textSize="13sp"
+                    android:textColor="#666666" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="自动上传"
+                        android:textSize="14sp"
+                        android:textColor="#212121" />
+
+                    <Switch
+                        android:id="@+id/upload_switch"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content" />
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="仓库（owner/repo）"
+                    android:textSize="13sp"
+                    android:textColor="#666666" />
+
+                <EditText
+                    android:id="@+id/upload_repo"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:paddingStart="12dp"
+                    android:hint="owner/repo"
+                    android:inputType="text"
+                    android:text="TimouL/xr-reverse-research"
+                    android:textSize="15sp" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="Token（只放请求头，不记日志）"
+                    android:textSize="13sp"
+                    android:textColor="#666666" />
+
+                <EditText
+                    android:id="@+id/upload_token"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:paddingStart="12dp"
+                    android:hint="细粒度 PAT（仅 contents:write）"
+                    android:inputType="textPassword"
+                    android:textSize="15sp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="走代理"
+                        android:textSize="14sp"
+                        android:textColor="#212121" />
+
+                    <Switch
+                        android:id="@+id/proxy_switch"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content" />
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="代理地址"
+                    android:textSize="13sp"
+                    android:textColor="#666666" />
+
+                <EditText
+                    android:id="@+id/proxy_address"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:paddingStart="12dp"
+                    android:hint="127.0.0.1:7890（可带 http:// 前缀）"
+                    android:inputType="text"
+                    android:text="127.0.0.1:7890"
+                    android:textSize="15sp" />
+
+                <TextView
+                    android:id="@+id/upload_test"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:gravity="center"
+                    android:paddingTop="8dp"
+                    android:paddingBottom="8dp"
+                    android:text="测试连接"
+                    android:textSize="14sp"
+                    android:textColor="#1565C0"
+                    android:clickable="true"
+                    android:focusable="true" />
+
+                <TextView
+                    android:id="@+id/upload_test_result"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center"
+                    android:text=""
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/upload_last"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="上次上传：尚未上传"
+                    android:textSize="12sp"
+                    android:textColor="#666666" />
+            </LinearLayout>
         </LinearLayout>
 
-        <!-- 大类分组（平铺，由代码动态生成；每组头“大类名 n/m 开 ›”，下面是点行）。 -->
+        <!-- 卡 4：目录维护 -->
         <LinearLayout
-            android:id="@+id/hook_cards"
+            android:id="@+id/card_dir"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:orientation="vertical" />
+            android:layout_marginTop="10dp"
+            android:background="@drawable/card_bg"
+            android:orientation="vertical"
+            android:padding="12dp">
 
-        <TextView
-            android:id="@+id/hook_footer"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="核心点默认开，备用点默认关、留着以防 XR 改名或专门调试时再开。开关实时保存到 hooks.json；“只抓脚本”即主应用现有配置（仅脚本类开启）。开关改动需重启支付宝后生效。"
-            android:textColor="#757575"
-            android:textSize="12sp" />
-
-        <!-- 时间与容量：标题 + 副标题（预览稿）。 -->
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
-            android:text="时间与容量"
-            android:textSize="16sp"
-            android:textStyle="bold"
-            android:textColor="#212121" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:text="定时抓取关着就是全天抓；容量超了会停写，清空后恢复"
-            android:textSize="13sp"
-            android:textColor="#666666" />
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:orientation="horizontal"
-            android:gravity="center_vertical">
-
-            <TextView
-                android:layout_width="0dp"
+            <LinearLayout
+                android:id="@+id/card_dir_head"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="定时抓取"
-                android:textSize="14sp"
-                android:textColor="#212121" />
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:clickable="true"
+                android:focusable="true">
 
-            <Switch
-                android:id="@+id/sched_switch"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content" />
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="目录维护"
+                    android:textSize="16sp"
+                    android:textStyle="bold"
+                    android:textColor="#212121" />
+
+                <TextView
+                    android:id="@+id/card_dir_summary"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:layout_marginStart="8dp"
+                    android:ellipsize="end"
+                    android:gravity="end"
+                    android:maxLines="1"
+                    android:text="重新扫描目录"
+                    android:textSize="12sp"
+                    android:textColor="#666666" />
+
+                <TextView
+                    android:id="@+id/card_dir_chevron"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="6dp"
+                    android:text="›"
+                    android:textSize="16sp"
+                    android:textColor="#757575" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/card_dir_body"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="主页列表走本地数据库索引。手动拷文件进抓取目录、或数据库与目录对不上时，点下面重新扫描对账（只增量补录未进索引的文件、清掉已删文件的记录）。"
+                    android:textColor="#757575"
+                    android:textSize="12sp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical">
+
+                    <Button
+                        android:id="@+id/btn_rescan"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="重新扫描目录"
+                        android:textSize="13sp" />
+
+                    <TextView
+                        android:id="@+id/rescan_result"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:layout_weight="1"
+                        android:text=""
+                        android:textSize="12sp" />
+                </LinearLayout>
+            </LinearLayout>
         </LinearLayout>
 
+        <!-- 卡 5：应用更新 -->
         <LinearLayout
+            android:id="@+id/card_update"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:orientation="horizontal"
-            android:gravity="center_vertical">
+            android:layout_marginTop="10dp"
+            android:background="@drawable/card_bg"
+            android:orientation="vertical"
+            android:padding="12dp">
 
-            <Button
-                android:id="@+id/sched_start"
-                android:layout_width="0dp"
+            <LinearLayout
+                android:id="@+id/card_update_head"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="开始 00:00"
-                android:textSize="13sp" />
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:clickable="true"
+                android:focusable="true">
 
-            <Button
-                android:id="@+id/sched_end"
-                android:layout_width="0dp"
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="应用更新"
+                    android:textSize="16sp"
+                    android:textStyle="bold"
+                    android:textColor="#212121" />
+
+                <TextView
+                    android:id="@+id/update_has_new"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="6dp"
+                    android:text="· 有新版"
+                    android:textSize="14sp"
+                    android:textColor="#D32F2F"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/card_update_summary"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:layout_marginStart="8dp"
+                    android:ellipsize="end"
+                    android:gravity="end"
+                    android:maxLines="1"
+                    android:text="当前 v2.0.23 · 最新未检查"
+                    android:textSize="12sp"
+                    android:textColor="#666666" />
+
+                <TextView
+                    android:id="@+id/card_update_chevron"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="6dp"
+                    android:text="›"
+                    android:textSize="16sp"
+                    android:textColor="#757575" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/card_update_body"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="结束 00:00"
-                android:textSize="13sp" />
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <!-- 预览稿：应用更新——标题带红字“· 有新版”；版本行最新版标红；
+                     发布信息一行；启动时检查开关在右边。 -->
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="启动时自动检查一次；检查走上面同一个代理"
+                    android:textSize="13sp"
+                    android:textColor="#666666" />
+
+                <TextView
+                    android:id="@+id/update_current"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="当前版本：v2.0.18"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/update_latest"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:text="最新版本：未检查"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/update_notes"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text=""
+                    android:textSize="12sp"
+                    android:textColor="#666666" />
+
+                <TextView
+                    android:id="@+id/update_published"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:text=""
+                    android:textSize="12sp"
+                    android:textColor="#666666" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="启动时检查更新"
+                        android:textSize="14sp"
+                        android:textColor="#212121" />
+
+                    <Switch
+                        android:id="@+id/update_launch_switch"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical">
+
+                    <Button
+                        android:id="@+id/btn_update_check"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="检查更新"
+                        android:textSize="13sp" />
+
+                    <TextView
+                        android:id="@+id/update_status"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:layout_weight="1"
+                        android:text=""
+                        android:textSize="12sp" />
+                </LinearLayout>
+
+                <Button
+                    android:id="@+id/btn_update_open"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="查看更新"
+                    android:textSize="13sp"
+                    android:visibility="gone" />
+            </LinearLayout>
         </LinearLayout>
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:text="容量上限（MB）"
-            android:textSize="14sp"
-            android:textColor="#212121" />
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:orientation="horizontal"
-            android:gravity="center_vertical">
-
-            <EditText
-                android:id="@+id/capacity_input"
-                android:layout_width="80dp"
-                android:layout_height="wrap_content"
-                android:inputType="number"
-                android:text="500"
-                android:textSize="16sp" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="4dp"
-                android:text="MB"
-                android:textSize="14sp"
-                android:textColor="#666666" />
-
-            <Switch
-                android:id="@+id/unlimited_switch"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="12dp"
-                android:text="不限制" />
-        </LinearLayout>
-
-        <!-- 预览稿：用量进度条（浅蓝填充）在“已用”文字上面。 -->
-        <ProgressBar
-            android:id="@+id/capacity_bar"
-            style="?android:attr/progressBarStyleHorizontal"
-            android:layout_width="match_parent"
-            android:layout_height="6dp"
-            android:layout_marginTop="8dp"
-            android:max="100"
-            android:progress="0"
-            android:progressDrawable="@drawable/capacity_bar" />
-
-        <TextView
-            android:id="@+id/capacity_hint"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:text="已用 — / 上限 500MB"
-            android:textSize="12sp"
-            android:textColor="#666666" />
-
-        <!-- 预览稿：GitHub 同步——标题 + 副标题；标签在上、值在下；开关在右边（绿）；
-             测试连接是居中蓝字链接。 -->
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
-            android:text="GitHub 同步"
-            android:textSize="16sp"
-            android:textStyle="bold"
-            android:textColor="#212121" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:text="新 .bin 自动传到仓库 · 上传跑在支付宝进程里，设置页只是填配置"
-            android:textSize="13sp"
-            android:textColor="#666666" />
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:orientation="horizontal"
-            android:gravity="center_vertical">
-
-            <TextView
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="自动上传"
-                android:textSize="14sp"
-                android:textColor="#212121" />
-
-            <Switch
-                android:id="@+id/upload_switch"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content" />
-        </LinearLayout>
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:text="仓库（owner/repo）"
-            android:textSize="13sp"
-            android:textColor="#666666" />
-
-        <EditText
-            android:id="@+id/upload_repo"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:paddingStart="12dp"
-            android:hint="owner/repo"
-            android:inputType="text"
-            android:text="TimouL/xr-reverse-research"
-            android:textSize="15sp" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:text="Token（只放请求头，不记日志）"
-            android:textSize="13sp"
-            android:textColor="#666666" />
-
-        <EditText
-            android:id="@+id/upload_token"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:paddingStart="12dp"
-            android:hint="细粒度 PAT（仅 contents:write）"
-            android:inputType="textPassword"
-            android:textSize="15sp" />
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:orientation="horizontal"
-            android:gravity="center_vertical">
-
-            <TextView
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="走代理"
-                android:textSize="14sp"
-                android:textColor="#212121" />
-
-            <Switch
-                android:id="@+id/proxy_switch"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content" />
-        </LinearLayout>
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:text="代理地址"
-            android:textSize="13sp"
-            android:textColor="#666666" />
-
-        <EditText
-            android:id="@+id/proxy_address"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:paddingStart="12dp"
-            android:hint="127.0.0.1:7890（可带 http:// 前缀）"
-            android:inputType="text"
-            android:text="127.0.0.1:7890"
-            android:textSize="15sp" />
-
-        <TextView
-            android:id="@+id/upload_test"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:gravity="center"
-            android:paddingTop="8dp"
-            android:paddingBottom="8dp"
-            android:text="测试连接"
-            android:textSize="14sp"
-            android:textColor="#1565C0"
-            android:clickable="true"
-            android:focusable="true" />
-
-        <TextView
-            android:id="@+id/upload_test_result"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:gravity="center"
-            android:text=""
-            android:textSize="12sp" />
-
-        <TextView
-            android:id="@+id/upload_last"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:text="上次上传：尚未上传"
-            android:textSize="12sp"
-            android:textColor="#666666" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
-            android:text="目录维护"
-            android:textSize="15sp"
-            android:textStyle="bold" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:text="主页列表走本地数据库索引。手动拷文件进抓取目录、或数据库与目录对不上时，点下面重新扫描对账（只增量补录未进索引的文件、清掉已删文件的记录）。"
-            android:textColor="#757575"
-            android:textSize="12sp" />
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:orientation="horizontal"
-            android:gravity="center_vertical">
-
-            <Button
-                android:id="@+id/btn_rescan"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="重新扫描目录"
-                android:textSize="13sp" />
-
-            <TextView
-                android:id="@+id/rescan_result"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="8dp"
-                android:layout_weight="1"
-                android:text=""
-                android:textSize="12sp" />
-        </LinearLayout>
-
-        <!-- 预览稿：应用更新——标题带红字“· 有新版”；版本行最新版标红；
-             发布信息一行；启动时检查开关在右边。 -->
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
-            android:orientation="horizontal"
-            android:gravity="center_vertical">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="应用更新"
-                android:textSize="16sp"
-                android:textStyle="bold"
-                android:textColor="#212121" />
-
-            <TextView
-                android:id="@+id/update_has_new"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="6dp"
-                android:text="· 有新版"
-                android:textSize="14sp"
-                android:textColor="#D32F2F"
-                android:visibility="gone" />
-        </LinearLayout>
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:text="启动时自动检查一次；检查走上面同一个代理"
-            android:textSize="13sp"
-            android:textColor="#666666" />
-
-        <TextView
-            android:id="@+id/update_current"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="当前版本：v2.0.18"
-            android:textSize="13sp" />
-
-        <TextView
-            android:id="@+id/update_latest"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:text="最新版本：未检查"
-            android:textSize="13sp" />
-
-        <TextView
-            android:id="@+id/update_notes"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:text=""
-            android:textSize="12sp"
-            android:textColor="#666666" />
-
-        <TextView
-            android:id="@+id/update_published"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:text=""
-            android:textSize="12sp"
-            android:textColor="#666666" />
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:orientation="horizontal"
-            android:gravity="center_vertical">
-
-            <TextView
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:text="启动时检查更新"
-                android:textSize="14sp"
-                android:textColor="#212121" />
-
-            <Switch
-                android:id="@+id/update_launch_switch"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content" />
-        </LinearLayout>
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:orientation="horizontal"
-            android:gravity="center_vertical">
-
-            <Button
-                android:id="@+id/btn_update_check"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="检查更新"
-                android:textSize="13sp" />
-
-            <TextView
-                android:id="@+id/update_status"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="8dp"
-                android:layout_weight="1"
-                android:text=""
-                android:textSize="12sp" />
-        </LinearLayout>
-
-        <Button
-            android:id="@+id/btn_update_open"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:text="查看更新"
-            android:textSize="13sp"
-            android:visibility="gone" />
 
     </LinearLayout>
 </ScrollView>

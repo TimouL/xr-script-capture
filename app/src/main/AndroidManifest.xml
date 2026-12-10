@@ -8,6 +8,9 @@
     <!-- v2.0.18：App 自身进程要联网（GitHub 同步测试、应用更新检查）必须有 INTERNET
          权限。此前缺它，设置页“测试连接”在 App 进程里直连/代理都连不上，只报
          “失败（网络错误）”；而真正上传跑在支付宝进程（自带联网权限），不受影响。 -->
+    <!-- v2.0.24：应用内下载更新后调系统安装，需要“安装未知应用”授权
+         （系统设置里给一次；没给时设置页引导去开，不静默装）。 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.INTERNET" />
 
     <application
@@ -15,6 +18,17 @@
         android:icon="@android:drawable/ic_menu_view"
         android:label="XR脚本抓取"
         android:theme="@style/Theme.XRScriptCapture">
+        <!-- v2.0.24：下载的更新 APK 经 FileProvider 交给系统安装器（targetSdk 34
+             起 file:// URI 会被系统拒收，必须用 content://）。 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
         <meta-data
             android:name="xposedmodule"
             android:value="true" />

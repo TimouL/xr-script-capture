@@ -16,7 +16,8 @@ import java.nio.charset.StandardCharsets;
  * 取最高的非草稿 / 非预发布版本号，与 BuildConfig.VERSION_NAME 比。
  * 走 RepoUploader 同一套 HTTP 路径（代理开关 + 地址复用上传设置里的
  * 127.0.0.1:7890；请求头 Accept + User-Agent + 15s/30s 超时）。
- * 只检测 + 打开 Release 页，不静默下载、不静默安装。
+ * v2.0.24：有新版时返回 Release 里 APK 资产的下载链接，设置页应用内下载后
+ * 调系统安装；Release 里没有 APK 资产时回落到打开 Release 页。
  *
  * 结果三档（与 Sesame 的 GitHubUpdateChecker 同款语义）：
  * FOUND 有新版 / UP_TO_DATE 已是最新 / FAILED 检测失败（网络异常、
@@ -45,19 +46,22 @@ public final class AppUpdateChecker {
         FAILED
     }
 
-    /** 检查结果（含最新版信息；FAILED 时 latestVersion 为空）。 */
+    /** 检查结果（含最新版信息；FAILED 时 latestVersion 为空；apkDownloadUrl
+     * 为空表示该 Release 没挂 APK 资产，设置页回落到打开 Release 页）。 */
     public static final class Result {
         public final UpdateCheckResult status;
         public final String latestVersion;
         public final String releaseUrl;
         public final String releaseNotes;
+        public final String apkDownloadUrl;
 
         Result(UpdateCheckResult status, String latestVersion,
-               String releaseUrl, String releaseNotes) {
+               String releaseUrl, String releaseNotes, String apkDownloadUrl) {
             this.status = status;
             this.latestVersion = latestVersion;
             this.releaseUrl = releaseUrl;
             this.releaseNotes = releaseNotes;
+            this.apkDownloadUrl = apkDownloadUrl == null ? "" : apkDownloadUrl;
         }
     }
 
@@ -121,19 +125,20 @@ public final class AppUpdateChecker {
     private static Result doCheck(Context context) {
         String currentVersion = BuildConfig.VERSION_NAME;
         if (currentVersion == null || currentVersion.isEmpty()) {
-            return new Result(UpdateCheckResult.FAILED, "", "", "");
+            return new Result(UpdateCheckResult.FAILED, "", "", "", "");
         }
         HttpURLConnection conn = null;
         try {
             conn = RepoUploader.openGet(RELEASES_API, null);
             int code = conn.getResponseCode();
             if (code != HttpURLConnection.HTTP_OK) {
-                return new Result(UpdateCheckResult.FAILED, "", "", "");
+                return new Result(UpdateCheckResult.FAILED, "", "", "", "");
             }
             String json = readAll(conn.getInputStream());
             String newestVersion = null;
             String newestUrl = null;
             String newestNotes = null;
+            String newestApkUrl = "";
             // 用 org.json 正经解析：GitHub 的 release 对象里 html_url 在
             // tag_name 之前，按 tag_name 切片会漏掉 html_url（之前的手写
             // 做法就是这么丢的，URL 只能回落到 releases 首页）。
@@ -157,26 +162,58 @@ public final class AppUpdateChecker {
                     newestVersion = version;
                     newestUrl = rel.optString("html_url", "");
                     newestNotes = rel.optString("body", "");
+                    newestApkUrl = findApkAssetUrl(rel, version);
                 }
             }
             if (newestVersion == null) {
-                return new Result(UpdateCheckResult.FAILED, "", "", "");
+                return new Result(UpdateCheckResult.FAILED, "", "", "", "");
             }
             saveLastKnownLatest(context, newestVersion);
             if (isUpdateAvailable(currentVersion, newestVersion)) {
                 String url = (newestUrl == null || newestUrl.isEmpty())
                         ? FALLBACK_RELEASES_URL : newestUrl;
                 return new Result(UpdateCheckResult.FOUND, newestVersion, url,
-                        newestNotes == null ? "" : newestNotes);
+                        newestNotes == null ? "" : newestNotes, newestApkUrl);
             }
-            return new Result(UpdateCheckResult.UP_TO_DATE, newestVersion, "", "");
+            return new Result(UpdateCheckResult.UP_TO_DATE, newestVersion, "", "", "");
         } catch (Exception ignored) {
-            return new Result(UpdateCheckResult.FAILED, "", "", "");
+            return new Result(UpdateCheckResult.FAILED, "", "", "", "");
         } finally {
             if (conn != null) {
                 conn.disconnect();
             }
         }
+    }
+
+    /** 在 Release 的 assets 里找 APK：优先名字里带本版号的 .apk，否则取第一个
+     * .apk；都没有返回空串（设置页回落到打开 Release 页）。 */
+    private static String findApkAssetUrl(org.json.JSONObject rel, String version) {
+        org.json.JSONArray assets = rel.optJSONArray("assets");
+        if (assets == null) {
+            return "";
+        }
+        String firstApk = "";
+        for (int i = 0; i < assets.length(); i++) {
+            org.json.JSONObject a = assets.optJSONObject(i);
+            if (a == null) {
+                continue;
+            }
+            String name = a.optString("name", "");
+            if (!name.toLowerCase(java.util.Locale.ROOT).endsWith(".apk")) {
+                continue;
+            }
+            String url = a.optString("browser_download_url", "");
+            if (url.isEmpty()) {
+                continue;
+            }
+            if (firstApk.isEmpty()) {
+                firstApk = url;
+            }
+            if (version != null && !version.isEmpty() && name.contains(version)) {
+                return url;
+            }
+        }
+        return firstApk;
     }
 
     private static String readAll(InputStream in) throws Exception {

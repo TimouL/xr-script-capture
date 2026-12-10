@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v2.0.24：FileProvider 只暴露应用内下载的更新 APK（updates/ 目录），
+     交给系统安装器安装。 -->
+<paths>
+    <external-files-path name="updates" path="updates/" />
+</paths>

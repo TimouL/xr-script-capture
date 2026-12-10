@@ -108,11 +108,25 @@ public class SettingsActivity extends Activity {
     private TextView updateNotes;
     private Button updateOpenBtn;
     private String latestReleaseUrl;
+    /** v2.0.24：最新版 Release 里 APK 资产的直链（查更新时取到）；为空表示该
+     * Release 没挂 APK，更新按钮回落到打开 Release 页。 */
+    private String latestApkUrl = "";
+    private boolean updateDownloading;
+
+    /** 设置页分块卡片（2026-12-10）：5 张卡，顺序 抓取开关/时间与容量/GitHub 同步/
+     * 目录维护/应用更新；默认只展开抓取开关，其余收起。 */
+    private android.widget.ScrollView settingsScroll;
+    private android.view.View[] settingCardBodies = new android.view.View[0];
+    private TextView[] settingCardSummaries = new TextView[0];
+    private TextView[] settingCardChevrons = new TextView[0];
+    private TextView[] settingCardChips = new TextView[0];
+    private boolean[] settingCardExpanded = new boolean[0];
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_settings);
+        setupSettingCards();
 
         // 定时抓取：开关默认关（全天抓取）；开时只在窗口内记录。
         schedSwitch = findViewById(R.id.sched_switch);
@@ -373,19 +387,130 @@ public class SettingsActivity extends Activity {
         updateOpenBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (latestReleaseUrl != null && !latestReleaseUrl.isEmpty()) {
-                    try {
-                        startActivity(new android.content.Intent(
-                                android.content.Intent.ACTION_VIEW,
-                                android.net.Uri.parse(latestReleaseUrl)));
-                    } catch (Exception e) {
-                        Toast.makeText(SettingsActivity.this,
-                                "无法打开浏览器：" + latestReleaseUrl,
-                                Toast.LENGTH_LONG).show();
-                    }
-                }
+                // v2.0.24：有 APK 直链就应用内下载并安装；没直链回落到打开 Release 页。
+                downloadAndInstallUpdate();
             }
         });
+        refreshSettingCardSummaries();
+    }
+
+    /** 设置页分块卡片（2026-12-10）：卡头点一下展开/收起；速跳片点一下展开那张卡并
+     * 滚到它。默认只展开抓取开关。 */
+    private void setupSettingCards() {
+        settingsScroll = findViewById(R.id.settings_scroll);
+        int[] headIds = {R.id.card_hooks_head, R.id.card_time_head, R.id.card_github_head,
+                R.id.card_dir_head, R.id.card_update_head};
+        int[] bodyIds = {R.id.card_hooks_body, R.id.card_time_body, R.id.card_github_body,
+                R.id.card_dir_body, R.id.card_update_body};
+        int[] summaryIds = {R.id.card_hooks_summary, R.id.card_time_summary,
+                R.id.card_github_summary, R.id.card_dir_summary, R.id.card_update_summary};
+        int[] chevronIds = {R.id.card_hooks_chevron, R.id.card_time_chevron,
+                R.id.card_github_chevron, R.id.card_dir_chevron, R.id.card_update_chevron};
+        int[] chipIds = {R.id.chip_jump_hooks, R.id.chip_jump_time, R.id.chip_jump_github,
+                R.id.chip_jump_dir, R.id.chip_jump_update};
+        int[] cardIds = {R.id.card_hooks, R.id.card_time, R.id.card_github,
+                R.id.card_dir, R.id.card_update};
+        settingCardBodies = new android.view.View[headIds.length];
+        settingCardSummaries = new TextView[headIds.length];
+        settingCardChevrons = new TextView[headIds.length];
+        settingCardChips = new TextView[headIds.length];
+        settingCardExpanded = new boolean[headIds.length];
+        settingCardExpanded[0] = true;
+        for (int i = 0; i < headIds.length; i++) {
+            final int idx = i;
+            settingCardBodies[i] = findViewById(bodyIds[i]);
+            settingCardSummaries[i] = findViewById(summaryIds[i]);
+            settingCardChevrons[i] = findViewById(chevronIds[i]);
+            settingCardChips[i] = findViewById(chipIds[i]);
+            android.view.View head = findViewById(headIds[i]);
+            if (head != null) {
+                head.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        setSettingCardExpanded(idx, !settingCardExpanded[idx]);
+                    }
+                });
+            }
+            if (settingCardChips[i] != null) {
+                settingCardChips[i].setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        jumpToSettingCard(idx);
+                    }
+                });
+            }
+            setSettingCardExpanded(i, settingCardExpanded[i]);
+        }
+    }
+
+    private void setSettingCardExpanded(int idx, boolean expanded) {
+        if (idx < 0 || idx >= settingCardExpanded.length) {
+            return;
+        }
+        settingCardExpanded[idx] = expanded;
+        if (settingCardBodies[idx] != null) {
+            settingCardBodies[idx].setVisibility(
+                    expanded ? View.VISIBLE : View.GONE);
+        }
+        if (settingCardChevrons[idx] != null) {
+            settingCardChevrons[idx].setText(expanded ? "⌄" : "›");
+        }
+        if (settingCardChips[idx] != null) {
+            settingCardChips[idx].setBackgroundResource(expanded
+                    ? R.drawable.chip_selected_bg : R.drawable.chip_grey_bg);
+        }
+    }
+
+    /** 速跳片：展开那张卡，滚到它顶上。 */
+    private void jumpToSettingCard(final int idx) {
+        if (idx < 0 || idx >= settingCardExpanded.length) {
+            return;
+        }
+        setSettingCardExpanded(idx, true);
+        if (settingsScroll == null) {
+            return;
+        }
+        final int[] cardIds = {R.id.card_hooks, R.id.card_time, R.id.card_github,
+                R.id.card_dir, R.id.card_update};
+        final android.view.View card = findViewById(cardIds[idx]);
+        if (card == null) {
+            return;
+        }
+        settingsScroll.post(new Runnable() {
+            @Override
+            public void run() {
+                settingsScroll.smoothScrollTo(0, card.getTop());
+            }
+        });
+    }
+
+    /** 卡头一行状态摘要：收起时看它就够了。读现有控件的文字/状态，不另存。 */
+    private void refreshSettingCardSummaries() {
+        if (settingCardSummaries.length == 0) {
+            return;
+        }
+        if (hookSummary != null && settingCardSummaries[0] != null) {
+            settingCardSummaries[0].setText(hookSummary.getText());
+        }
+        if (settingCardSummaries[1] != null) {
+            String cap = unlimited ? "不限制" : capacityMb + "MB";
+            settingCardSummaries[1].setText(
+                    (schedEnabled ? "定时抓取开" : "定时抓取关") + " · 上限 " + cap);
+        }
+        if (settingCardSummaries[2] != null && uploadLast != null) {
+            String last = String.valueOf(uploadLast.getText()).replace("上次上传：", "");
+            settingCardSummaries[2].setText(
+                    (uploadSwitch != null && uploadSwitch.isChecked() ? "自动上传开" : "自动上传关")
+                            + " · 上次上传：" + last);
+        }
+        if (settingCardSummaries[3] != null) {
+            settingCardSummaries[3].setText("重新扫描目录");
+        }
+        if (settingCardSummaries[4] != null) {
+            String latest = AppUpdateChecker.getLastKnownLatest(this);
+            settingCardSummaries[4].setText("当前 v" + BuildConfig.VERSION_NAME
+                    + " · 最新" + (latest == null || latest.isEmpty() ? "未检查" : " v" + latest));
+        }
     }
 
     /** 应用更新区：已知最新版（上次查到的）+ 启动检查开关状态。
@@ -401,6 +526,49 @@ public class SettingsActivity extends Activity {
         }
         updateOpenBtn.setVisibility(hasUpdate && latestReleaseUrl != null
                 ? View.VISIBLE : View.GONE);
+        if (updateOpenBtn.getVisibility() == View.VISIBLE) {
+            updateOpenBtn.setText(latestApkUrl != null && !latestApkUrl.isEmpty()
+                    ? "下载并安装" : "查看更新");
+        }
+        refreshSettingCardSummaries();
+    }
+
+    /** v2.0.24：应用内下载更新 APK 后调系统安装（不再跳浏览器）。
+     * 没 APK 直链时回落到打开 Release 页。下载/安装走 AppUpdateInstaller。 */
+    private void downloadAndInstallUpdate() {
+        if (latestApkUrl == null || latestApkUrl.isEmpty()) {
+            openReleasePage();
+            return;
+        }
+        if (updateDownloading) {
+            return;
+        }
+        updateDownloading = true;
+        updateOpenBtn.setEnabled(false);
+        updateStatus.setText("下载中 0%");
+        AppUpdateInstaller.downloadAndInstall(this, latestApkUrl,
+                AppUpdateChecker.getLastKnownLatest(this),
+                new AppUpdateInstaller.Listener() {
+                    @Override
+                    public void onStatus(String text) {
+                        if (!isFinishing()) {
+                            updateStatus.setText(text);
+                        }
+                    }
+
+                    @Override
+                    public void onFinished(boolean ok) {
+                        updateDownloading = false;
+                        if (!isFinishing()) {
+                            updateOpenBtn.setEnabled(true);
+                        }
+                    }
+                });
+    }
+
+    /** 打开 Release 页（没 APK 直链时的回落；也是原来的更新入口）。 */
+    private void openReleasePage() {
+        AppUpdateInstaller.openReleasePage(this, latestReleaseUrl);
     }
 
     /** 版本行：最新版标红（预览稿“当前版本 v2.0.17 · 最新版本 v2.0.18”）。 */
@@ -432,6 +600,8 @@ public class SettingsActivity extends Activity {
                             case FOUND:
                                 updateStatus.setText("发现新版 v" + result.latestVersion);
                                 latestReleaseUrl = result.releaseUrl;
+                                latestApkUrl = result.apkDownloadUrl == null
+                                        ? "" : result.apkDownloadUrl;
                                 setVersionLine(result.latestVersion);
                                 if (updateHasNew != null) {
                                     updateHasNew.setVisibility(View.VISIBLE);
@@ -734,6 +904,7 @@ public class SettingsActivity extends Activity {
                 }
                 refreshCategoryExpanded(c);
             }
+            refreshSettingCardSummaries();
         } finally {
             hookUiUpdating = false;
         }
@@ -953,6 +1124,7 @@ public class SettingsActivity extends Activity {
         } else {
             uploadLast.setText("上次上传：" + s.trim());
         }
+        refreshSettingCardSummaries();
     }
 
     /** 定时抓取设置与容量设置：从 capture_settings.json 读当前值。 */
@@ -999,6 +1171,7 @@ public class SettingsActivity extends Activity {
             }
             capacityHint.setText("已用 " + usedText + " / 上限 " + capText
                     + (unlimited || used < 0 ? "" : "（" + pct + "%）"));
+            refreshSettingCardSummaries();
         } finally {
             schedUiUpdating = false;
         }

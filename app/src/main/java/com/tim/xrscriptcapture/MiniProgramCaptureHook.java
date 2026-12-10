@@ -1402,12 +1402,29 @@ public final class MiniProgramCaptureHook {
             return;
         }
         String lower = apiName.toLowerCase(Locale.ROOT);
+        // 2026-12-10：放行小程序 JSAPI mtop（如乐游记 my.call("mtop") 选奖）。
+        // 之前只有 request/httprequest/socket/uploadfile/requesttask，mtop 直接被
+        // return 掉，所以 UI 的 chooseawardplay 一条都没记下来。
+        boolean isMtop = lower.equals("mtop");
         if (!(lower.equals("request") || lower.equals("httprequest") || lower.contains("socket")
-                || lower.equals("uploadfile") || lower.contains("requesttask"))) {
+                || lower.equals("uploadfile") || lower.contains("requesttask") || isMtop)) {
             return;
         }
         Object paramsObj = callNoArg(ctx, "getParams");
         String paramsStr = paramsObj == null ? "" : clip(deepPrettyJson(String.valueOf(paramsObj)));
+        // mtop JSAPI：取 params 里的 apiName，按 mtop 家族过滤后记成 mtop 记录
+        // （kind=mtop，进 mtop 分类，和 mod 的 queryAward 放一块看）。
+        // 响应在 dispatch 时拿不到，记空；只记 XR 的 4 个 Mtop 家族，和原生 mtop hook 同口径。
+        if (isMtop) {
+            String mtopApi = extractJsonStringField(paramsObj, paramsStr, "apiName");
+            if (mtopApi.isEmpty()) {
+                mtopApi = extractJsonStringField(paramsObj, paramsStr, "api");
+            }
+            if (!mtopApi.isEmpty() && CaptureStore.isMtopApiWanted(mtopApi)) {
+                CaptureStore.captureMtop("JSAPI.mtop", mtopApi, paramsStr, "");
+            }
+            return;
+        }
         String url = extractJsonUrlField(paramsObj, paramsStr);
         if (url.isEmpty()) {
             url = findGameUrl(paramsStr);
@@ -2098,6 +2115,37 @@ public final class MiniProgramCaptureHook {
             }
         }
         return sb.toString();
+    }
+
+    /** 从 JSAPI params 里取任意字符串字段（如 mtop 的 apiName），取法与 extractJsonUrlField 同形。 */
+    private static String extractJsonStringField(Object paramsObj, String paramsStr, String field) {
+        if (paramsObj instanceof Map) {
+            Object v = ((Map<?, ?>) paramsObj).get(field);
+            if (v instanceof String && !((String) v).isEmpty()) {
+                return (String) v;
+            }
+        }
+        if (paramsObj != null) {
+            try {
+                Object v = XposedHelpers.callMethod(paramsObj, "getString", field);
+                if (v instanceof String && !((String) v).isEmpty()) {
+                    return (String) v;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (paramsStr != null && !paramsStr.isEmpty()) {
+            String key = "\"" + field + "\":\"";
+            int idx = paramsStr.lastIndexOf(key);
+            if (idx >= 0) {
+                int start = idx + key.length();
+                int end = paramsStr.indexOf('"', start);
+                if (end > start) {
+                    return paramsStr.substring(start, end);
+                }
+            }
+        }
+        return "";
     }
 
     private static String extractJsonUrlField(Object paramsObj, String paramsStr) {
