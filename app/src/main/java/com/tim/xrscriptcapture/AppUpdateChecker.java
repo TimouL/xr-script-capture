@@ -39,6 +39,10 @@ public final class AppUpdateChecker {
     private static final String PREFS = "xr_capture_prefs";
     private static final String KEY_CHECK_ON_LAUNCH = "check_update_on_launch";
     private static final String KEY_LAST_KNOWN_LATEST = "last_known_latest_version";
+    // v2.0.31：更新详情持久化——设置页冷启动时据此重建直链，修“下载并安装按钮恒隐藏”。
+    private static final String KEY_LAST_RELEASE_URL = "last_release_url";
+    private static final String KEY_LAST_APK_URL = "last_apk_url";
+    private static final String KEY_LAST_RELEASE_NOTES = "last_release_notes";
 
     public enum UpdateCheckResult {
         FOUND,
@@ -92,6 +96,36 @@ public final class AppUpdateChecker {
         }
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putString(KEY_LAST_KNOWN_LATEST, version).apply();
+    }
+
+    /** v2.0.31：有新版时把 releaseUrl/apkUrl/说明一并持久化，供设置页冷启动重建。 */
+    private static void saveFoundDetails(Context context, Result result) {
+        if (result == null || result.status != UpdateCheckResult.FOUND) {
+            return;
+        }
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_LAST_RELEASE_URL, result.releaseUrl == null ? "" : result.releaseUrl)
+                .putString(KEY_LAST_APK_URL, result.apkDownloadUrl == null ? "" : result.apkDownloadUrl)
+                .putString(KEY_LAST_RELEASE_NOTES, result.releaseNotes == null ? "" : result.releaseNotes)
+                .apply();
+    }
+
+    /** v2.0.31：上次查到新版时的 Release 页地址（冷启动重建用；无则空串）。 */
+    public static String getLastReleaseUrl(Context context) {
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_LAST_RELEASE_URL, "");
+    }
+
+    /** v2.0.31：上次查到新版时的 APK 直链（冷启动重建用；无则空串）。 */
+    public static String getLastApkUrl(Context context) {
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_LAST_APK_URL, "");
+    }
+
+    /** v2.0.31：上次查到新版时的更新说明（冷启动重建用；无则空串）。 */
+    public static String getLastReleaseNotes(Context context) {
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_LAST_RELEASE_NOTES, "");
     }
 
     /** 后台线程检测更新；无论结果如何都回调一次。 */
@@ -172,8 +206,10 @@ public final class AppUpdateChecker {
             if (isUpdateAvailable(currentVersion, newestVersion)) {
                 String url = (newestUrl == null || newestUrl.isEmpty())
                         ? FALLBACK_RELEASES_URL : newestUrl;
-                return new Result(UpdateCheckResult.FOUND, newestVersion, url,
+                Result found = new Result(UpdateCheckResult.FOUND, newestVersion, url,
                         newestNotes == null ? "" : newestNotes, newestApkUrl);
+                saveFoundDetails(context, found);
+                return found;
             }
             return new Result(UpdateCheckResult.UP_TO_DATE, newestVersion, "", "", "");
         } catch (Exception ignored) {
