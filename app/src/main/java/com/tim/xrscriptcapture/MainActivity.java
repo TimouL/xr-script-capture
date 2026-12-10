@@ -1378,8 +1378,8 @@ public class MainActivity extends Activity {
         }
         updateDownloading = true;
         AppUpdateInstaller.clearLastUiResult(this); // 清旧终态，避免盖住本轮进度
-        AppUpdateInstaller.downloadAndInstall(this, latestApkUrl, latestVersion,
-                new AppUpdateInstaller.Listener() {
+        final AppUpdateInstaller.DownloadListener updateListener =
+                new AppUpdateInstaller.DownloadListener() {
                     @Override
                     public void onStatus(String text) {
                         if (destroyed) {
@@ -1388,6 +1388,39 @@ public class MainActivity extends Activity {
                         if (updateBannerText != null) {
                             updateBannerText.setText(text);
                         }
+                    }
+
+                    // v2.0.33：下载完弹对话框，用户点“安装”再装（点击时 Activity 在前台，
+                    // 走和手动安装同一条链路；不再由后台接收器去拉确认界面）。
+                    @Override
+                    public void onDownloaded(final java.io.File apkFile) {
+                        if (destroyed) {
+                            return;
+                        }
+                        if (updateBannerText != null) {
+                            updateBannerText.setText("下载完成，点击“安装”开始更新");
+                        }
+                        new AlertDialog.Builder(MainActivity.this)
+                                .setTitle("新版已下载")
+                                .setMessage("v" + latestVersion + " 已下载完成，点击“安装”交给系统安装器。")
+                                .setPositiveButton("安装", new android.content.DialogInterface.OnClickListener() {
+                                    @Override
+                                    public void onClick(android.content.DialogInterface d, int which) {
+                                        AppUpdateInstaller.installDownloadedApk(
+                                                MainActivity.this, apkFile, updateListener);
+                                    }
+                                })
+                                .setNegativeButton("稍后", new android.content.DialogInterface.OnClickListener() {
+                                    @Override
+                                    public void onClick(android.content.DialogInterface d, int which) {
+                                        updateDownloading = false;
+                                        if (updateBannerText != null) {
+                                            showUpdateBanner();
+                                        }
+                                    }
+                                })
+                                .setCancelable(false)
+                                .show();
                     }
 
                     @Override
@@ -1405,7 +1438,8 @@ public class MainActivity extends Activity {
                             }
                         }
                     }
-                });
+                };
+        AppUpdateInstaller.downloadAndInstall(this, latestApkUrl, latestVersion, updateListener);
     }
 
     /** v2.0.31：注册安装终态广播——成功/失败都把横幅刷成终态（修缺陷 4）。 */

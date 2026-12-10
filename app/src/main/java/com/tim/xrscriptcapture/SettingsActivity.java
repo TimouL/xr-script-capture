@@ -1,6 +1,7 @@
 package com.tim.xrscriptcapture;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.TimePickerDialog;
 import android.content.Context;
 import android.content.Intent;
@@ -566,14 +567,45 @@ public class SettingsActivity extends Activity {
         AppUpdateInstaller.clearLastUiResult(this); // 清旧终态，避免盖住本轮进度
         updateOpenBtn.setEnabled(false);
         updateStatus.setText("下载中 0%");
-        AppUpdateInstaller.downloadAndInstall(this, latestApkUrl,
-                AppUpdateChecker.getLastKnownLatest(this),
-                new AppUpdateInstaller.Listener() {
+        final String version = AppUpdateChecker.getLastKnownLatest(this);
+        final AppUpdateInstaller.DownloadListener updateListener =
+                new AppUpdateInstaller.DownloadListener() {
                     @Override
                     public void onStatus(String text) {
                         if (!isFinishing()) {
                             updateStatus.setText(text);
                         }
+                    }
+
+                    // v2.0.33：下载完弹对话框，用户点“安装”再装（点击时页面在前台，
+                    // 走和手动安装同一条链路；不再由后台接收器去拉确认界面）。
+                    @Override
+                    public void onDownloaded(final java.io.File apkFile) {
+                        if (isFinishing()) {
+                            return;
+                        }
+                        updateStatus.setText("下载完成，点击“安装”开始更新");
+                        new AlertDialog.Builder(SettingsActivity.this)
+                                .setTitle("新版已下载")
+                                .setMessage("v" + version + " 已下载完成，点击“安装”交给系统安装器。")
+                                .setPositiveButton("安装", new android.content.DialogInterface.OnClickListener() {
+                                    @Override
+                                    public void onClick(android.content.DialogInterface d, int which) {
+                                        AppUpdateInstaller.installDownloadedApk(
+                                                SettingsActivity.this, apkFile, updateListener);
+                                    }
+                                })
+                                .setNegativeButton("稍后", new android.content.DialogInterface.OnClickListener() {
+                                    @Override
+                                    public void onClick(android.content.DialogInterface d, int which) {
+                                        updateDownloading = false;
+                                        if (updateOpenBtn != null) {
+                                            updateOpenBtn.setEnabled(true);
+                                        }
+                                    }
+                                })
+                                .setCancelable(false)
+                                .show();
                     }
 
                     @Override
@@ -583,7 +615,8 @@ public class SettingsActivity extends Activity {
                             updateOpenBtn.setEnabled(true);
                         }
                     }
-                });
+                };
+        AppUpdateInstaller.downloadAndInstall(this, latestApkUrl, version, updateListener);
     }
 
     /** v2.0.31：注册安装终态广播——把 updateStatus 刷成终态，恢复按钮。 */

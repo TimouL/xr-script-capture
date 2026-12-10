@@ -35,9 +35,10 @@ import java.util.Locale;
  *
  * 流程：有 APK 直链 → 检查“安装未知应用”授权（没给先引导去系统设置里开一次）
  * → 后台下载（走 RepoUploader 同一套代理/超时，302 跳转手动跟，每跳都带代理）
- * → 会话安装（后台线程把 APK 流写进安装会话再提交，系统弹确认；结果由
- * InstallResultReceiver 收并 Toast）。会话建不起来时回落到 FileProvider
- * intent。没 APK 直链时回落到打开 Release 页。
+ * → 【v2.0.33】下载完不再自动提交会话，弹对话框让用户点“安装”；点击时页面在
+ * 前台，走 FileProvider ACTION_VIEW 交给系统安装器（与手动安装同一条链路）。
+ * 会话 API 降为 FileProvider 打不开时的兜底。安装结果由 InstallResultReceiver
+ * 收并 Toast。没 APK 直链时回落到打开 Release 页。
  * 绝不静默安装：系统安装确认必须用户自己点；安装器打不开、下不下来都只报
  * 状态，不崩、不重试。
  */
@@ -51,6 +52,20 @@ public final class AppUpdateInstaller {
         void onStatus(String text);
 
         void onFinished(boolean ok);
+    }
+
+    /**
+     * v2.0.33：下载完成回调。下载完不再自动提交安装会话，而是把 APK 文件交给页面，
+     * 由页面弹对话框、用户点“安装”再装。
+     *
+     * 原因（2.0.31/2.0.32 实测）：自动提交后系统回 PENDING_USER_ACTION，这个结果
+     * 是广播接收器收的，接收器属于后台身份，它去拉确认界面会被后台启动限制
+     * abort（logcat: Abort background activity starts），或确认界面起来后秒退。
+     * 改成用户点对话框里的“安装”按钮时才装——点击发生在 Activity 前台，
+     * 走的是和手动安装同一条已验证能走通的系统链路。
+     */
+    public interface DownloadListener extends Listener {
+        void onDownloaded(File apkFile);
     }
 
     /** 安装结果记分（接收器收到结果时写，供看门狗判断“有没有回音”）。 */
@@ -218,6 +233,21 @@ public final class AppUpdateInstaller {
                 postStatus(activity, listener, "下载完成，正在打开安装…");
                 logInstallStep(activity, "downloaded " + file.getName()
                         + " (" + file.length() + " bytes)");
+                // v2.0.33：页面要求“下载完弹对话框、用户点安装再装”时，这里只把文件
+                // 交回去，不提交会话。安装由用户点击时调 installDownloadedApk 触发。
+                if (listener instanceof DownloadListener) {
+                    final File downloaded = file;
+                    activity.runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (activity.isFinishing()) {
+                                return;
+                            }
+                            ((DownloadListener) listener).onDownloaded(downloaded);
+                        }
+                    });
+                    return;
+                }
                 new Thread(new Runnable() {
                     @Override
                     public void run() {
@@ -226,6 +256,32 @@ public final class AppUpdateInstaller {
                 }, "xr-update-install").start();
             }
         }, "xr-update-download").start();
+    }
+
+    /**
+     * v2.0.33：用户在“下载完成”对话框里点了“安装”时调用。此时 Activity 一定在
+     * 前台，所以主路直接走 FileProvider ACTION_VIEW 交给系统安装器——这和用户
+     * 从文件管理器手动安装是同一条链路（2.0.32 实测该链路能完整走到确认页）。
+     * 会话 API 不再作主路：它的 PENDING_USER_ACTION 结果由广播接收器接收，
+     * 接收器是后台身份，拉确认界面会被后台启动限制 abort。
+     *
+     * FileProvider 打不开时（分身等场景 content URI 读不到）回落到会话安装。
+     */
+    public static void installDownloadedApk(Activity activity, File apkFile,
+                                            Listener listener) {
+        if (activity == null || activity.isFinishing() || apkFile == null
+                || !apkFile.exists()) {
+            if (listener != null) {
+                listener.onFinished(false);
+            }
+            return;
+        }
+        logInstallStep(activity, "user clicked install: " + apkFile.getName());
+        postStatus(activity, listener, "正在打开系统安装器…");
+        if (!installViaIntent(activity, apkFile, listener)) {
+            postStatus(activity, listener, "系统安装器打不开，改走会话安装…");
+            installViaSession(activity, apkFile, listener);
+        }
     }
 
     /** 下 APK：走 RepoUploader 同一套代理/超时；302 跳转手动跟（显式代理要每跳
@@ -437,11 +493,12 @@ public final class AppUpdateInstaller {
         }, "xr-update-watchdog").start();
     }
 
-    /** 兜底：FileProvider content:// URI 交给系统安装器（2.0.24 的老路；主用户上能用）。 */
-    private static void installViaIntent(Activity activity, File apkFile,
-                                         Listener listener) {
+    /** FileProvider content:// URI 交给系统安装器（主用户上能用）。返回是否成功拉起。 */
+    private static boolean installViaIntent(Activity activity, File apkFile,
+                                            Listener listener) {
         try {
-            logInstallStep(activity, "fallback to FileProvider intent");
+            logInstallStep(activity, "open installer via FileProvider: "
+                    + apkFile.getName());
             Uri uri = FileProvider.getUriForFile(
                     activity, activity.getPackageName() + ".fileprovider", apkFile);
             Intent intent = new Intent(Intent.ACTION_VIEW);
@@ -450,10 +507,10 @@ public final class AppUpdateInstaller {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             activity.startActivity(intent);
             postFinished(activity, listener, true);
+            return true;
         } catch (Exception e) {
             logInstallStep(activity, "FileProvider intent failed: " + e);
-            postStatus(activity, listener, "无法打开安装器：" + e.getMessage());
-            postFinished(activity, listener, false);
+            return false;
         }
     }
 
