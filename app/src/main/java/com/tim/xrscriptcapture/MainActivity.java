@@ -139,6 +139,14 @@ public class MainActivity extends Activity {
 
     /** 搜索框文字（为空不过滤）。 */
     private String searchText = "";
+    /** 2.0.25 内容搜索：搜索词非空时，内容扫描产出的完整命中列表（按 time 倒序）；
+     * 为 null 表示本次不是内容搜索（走 SQL 分页）。 */
+    private List<Entry> contentSearchAll;
+    /** 2.0.25 内容搜索：file → 内容片段（第一次命中前后文），列表副标题第二行用；
+     * 没有片段表示名字命中。 */
+    private Map<String, String> contentSnippets = new HashMap<>();
+    /** 2.0.25 内容搜索：扫描是否到上限（候选/文件数/命中数），到上限时状态条里提示。 */
+    private boolean contentSearchCapped;
     /** 搜索防抖：停 300ms 后才按新文字重查。 */
     private final Runnable searchRunnable = new Runnable() {
         @Override
@@ -530,6 +538,10 @@ public class MainActivity extends Activity {
         Intent it = new Intent(MainActivity.this, ScriptViewActivity.class);
         it.putExtra("path", f.getAbsolutePath());
         it.putExtra("title", title);
+        // 2.0.25 内容搜索：把搜索词带进详情页，进来直接定位到命中并高亮。
+        if (searchText != null && !searchText.isEmpty()) {
+            it.putExtra("query", searchText);
+        }
         startActivity(it);
     }
 
@@ -538,6 +550,10 @@ public class MainActivity extends Activity {
         Intent it = new Intent(MainActivity.this, ScriptViewActivity.class);
         it.putExtra("title", title);
         it.putExtra("text", text);
+        // 2.0.25 内容搜索：把搜索词带进详情页，进来直接定位到命中并高亮。
+        if (searchText != null && !searchText.isEmpty()) {
+            it.putExtra("query", searchText);
+        }
         startActivity(it);
     }
 
@@ -641,6 +657,18 @@ public class MainActivity extends Activity {
                     res.miniHttpCount = res.kindCounts.containsKey("minihttp")
                             ? res.kindCounts.get("minihttp").intValue() : 0;
                     res.dirBytes = indexDb.dirBytes();
+                    // 2.0.25 内容搜索：搜索词非空时，名字命中与内容命中走同一趟扫描，
+                    // 覆盖掉上面只按名字/hook/文件名的 SQL 结果。
+                    if (filter.search != null && !filter.search.trim().isEmpty()) {
+                        ContentSearchResult cs = runContentSearch(indexName, filter,
+                                filter.search.trim(), dir);
+                        res.contentSearchAll = cs.entries;
+                        res.contentSnippets = cs.snippets;
+                        res.contentSearchCapped = cs.capped;
+                        res.entries = new ArrayList<>(cs.entries.subList(0,
+                                Math.min(PAGE_SIZE, cs.entries.size())));
+                        res.totalMatching = cs.entries.size();
+                    }
                 }
                 // Diagnostics: what the module itself reported from inside Alipay.
                 res.diag = CaptureStore.readStatus(25);
@@ -661,6 +689,10 @@ public class MainActivity extends Activity {
                         httpCount = res.httpCount;
                         miniHttpCount = res.miniHttpCount;
                         cachedDirBytes = res.dirBytes;
+                        // 2.0.25 内容搜索：搜索时换上扫描结果，否则清空（走 SQL 分页）。
+                        contentSearchAll = res.contentSearchAll;
+                        contentSnippets = res.contentSnippets;
+                        contentSearchCapped = res.contentSearchCapped;
                         applyFilterAndRender();
 
                         String diag = res.diag;
@@ -705,6 +737,12 @@ public class MainActivity extends Activity {
         int miniHttpCount;
         long dirBytes = -1;
         String diag = "";
+        /** 2.0.25 内容搜索：完整命中列表（按 time 倒序），为 null 表示本次不是内容搜索。 */
+        List<Entry> contentSearchAll;
+        /** 2.0.25 内容搜索：file → 内容片段。 */
+        Map<String, String> contentSnippets = new HashMap<>();
+        /** 2.0.25 内容搜索：扫描是否到上限。 */
+        boolean contentSearchCapped;
     }
 
     /** 当前筛选（四组维度 + 搜索文字）转成数据库查询条件。 */
@@ -718,6 +756,174 @@ public class MainActivity extends Activity {
         return f;
     }
 
+    /** 2.0.25 内容搜索的结果：完整命中列表（按 time 倒序）+ 内容片段表 + 是否到上限。 */
+    private static final class ContentSearchResult {
+        List<Entry> entries = new ArrayList<>();
+        Map<String, String> snippets = new HashMap<>();
+        boolean capped;
+    }
+
+    /** 2.0.25 内容搜索：在当前筛选（除搜索词外）里取最近的候选，名字或内容含关键词即命中。
+     * 大小写不敏感；.bin 与 >512KB 的文件不读内容；候选最多 5000 条、最多扫 2000 个文件、
+     * 最多收 300 条命中，到上限就停（最近的优先）。在 reload 后台线程跑。 */
+    private ContentSearchResult runContentSearch(String indexName,
+                                                 CaptureIndexDb.Filter filter,
+                                                 String keyword, File dir) {
+        ContentSearchResult out = new ContentSearchResult();
+        if (indexDb == null || dir == null) {
+            return out;
+        }
+        String qLower = keyword.toLowerCase(java.util.Locale.US);
+        // 去掉 search 的同筛选条件：候选是当前类型/业务/来源/接口选择下的最近条目。
+        CaptureIndexDb.Filter noSearch = new CaptureIndexDb.Filter();
+        noSearch.business = filter.business;
+        noSearch.types = filter.types;
+        noSearch.sources = filter.sources;
+        noSearch.apis = filter.apis;
+        List<Entry> candidates = indexDb.queryEntries(indexName, noSearch, 0, 5000);
+        if (candidates.size() >= 5000) {
+            out.capped = true;
+        }
+        java.util.HashSet<String> seen = new java.util.HashSet<>();
+        int scanned = 0;
+        for (Entry e : candidates) {
+            if (out.entries.size() >= 300) {
+                out.capped = true;
+                break;
+            }
+            if (e == null || e.file == null || !seen.add(e.file)) {
+                continue;
+            }
+            // 名字/hook/文件名命中（与原来 SQL LIKE 同义，大小写不敏感）。
+            if (containsIgnoreCase(e.name, qLower) || containsIgnoreCase(e.hook, qLower)
+                    || containsIgnoreCase(e.file, qLower)) {
+                out.entries.add(e);
+                continue;
+            }
+            // 内容命中：.bin 与大文件不读。
+            if ("bin".equals(e.kind) || e.size > 512 * 1024) {
+                continue;
+            }
+            if (scanned >= 2000) {
+                out.capped = true;
+                break;
+            }
+            File f = new File(dir, e.file);
+            if (!f.isFile()) {
+                continue;
+            }
+            scanned++;
+            String snippet = findContentSnippet(f, qLower);
+            if (snippet != null) {
+                out.entries.add(e);
+                out.snippets.put(e.file, snippet);
+            }
+        }
+        return out;
+    }
+
+    /** 2.0.25：字符串是否大小写不敏感地包含关键词（qLower 已小写）。 */
+    private static boolean containsIgnoreCase(String s, String qLower) {
+        return s != null && s.toLowerCase(java.util.Locale.US).contains(qLower);
+    }
+
+    /** 2.0.25 内容搜索：在文件里找关键词第一次出现的位置，返回前后文片段；找不到返回 null。
+     * 片段是前 40 字 + 关键词 + 后 60 字，空白折叠成一个空格。 */
+    private static String findContentSnippet(File f, String qLower) {
+        java.io.FileInputStream in = null;
+        try {
+            long len = f.length();
+            if (len <= 0 || len > 512 * 1024) {
+                return null;
+            }
+            byte[] data = new byte[(int) len];
+            in = new java.io.FileInputStream(f);
+            int off = 0;
+            while (off < data.length) {
+                int n = in.read(data, off, data.length - off);
+                if (n < 0) {
+                    break;
+                }
+                off += n;
+            }
+            String text = new String(data, 0, off, java.nio.charset.StandardCharsets.UTF_8);
+            String lower = text.toLowerCase(java.util.Locale.US);
+            int idx = lower.indexOf(qLower);
+            if (idx < 0) {
+                return null;
+            }
+            int start = Math.max(0, idx - 40);
+            int end = Math.min(text.length(), idx + qLower.length() + 60);
+            String snippet = text.substring(start, end);
+            snippet = snippet.replaceAll("\\s+", " ").trim();
+            if (start > 0) {
+                snippet = "…" + snippet;
+            }
+            if (end < text.length()) {
+                snippet = snippet + "…";
+            }
+            return snippet;
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    /** 2.0.25：在文本里把关键词（大小写不敏感）的每次出现标黄底；没有关键词或没命中时原样返回。 */
+    private static CharSequence highlightKeyword(String text, String keyword) {
+        if (text == null) {
+            return "";
+        }
+        if (keyword == null || keyword.isEmpty()) {
+            return text;
+        }
+        String lower = text.toLowerCase(java.util.Locale.US);
+        String qLower = keyword.toLowerCase(java.util.Locale.US);
+        android.text.SpannableString sp = new android.text.SpannableString(text);
+        boolean found = false;
+        int from = 0;
+        while (true) {
+            int idx = lower.indexOf(qLower, from);
+            if (idx < 0) {
+                break;
+            }
+            sp.setSpan(new android.text.style.BackgroundColorSpan(0xFFFFFF00),
+                    idx, idx + qLower.length(),
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            found = true;
+            from = idx + qLower.length();
+        }
+        return found ? sp : text;
+    }
+
+    /** 2.0.25：在 SpannableStringBuilder 的 [start, 结束) 区间里把关键词标黄底。 */
+    private static void highlightKeywordIn(android.text.SpannableStringBuilder sb,
+                                           int start, String keyword) {
+        if (keyword == null || keyword.isEmpty()) {
+            return;
+        }
+        String text = sb.toString();
+        String lower = text.toLowerCase(java.util.Locale.US);
+        String qLower = keyword.toLowerCase(java.util.Locale.US);
+        int from = start;
+        while (true) {
+            int idx = lower.indexOf(qLower, from);
+            if (idx < 0) {
+                break;
+            }
+            sb.setSpan(new android.text.style.BackgroundColorSpan(0xFFFFFF00),
+                    idx, idx + qLower.length(),
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            from = idx + qLower.length();
+        }
+    }
+
     private static void mergeCounts(Map<String, Integer> into, Map<String, Integer> from) {
         for (Map.Entry<String, Integer> e : from.entrySet()) {
             Integer n = into.get(e.getKey());
@@ -729,6 +935,16 @@ public class MainActivity extends Activity {
      * 发生（代号变了），本次结果丢弃。 */
     private void loadMore() {
         if (loadingMore || loading || entries.size() >= totalMatching || indexDb == null) {
+            return;
+        }
+        // 2.0.25 内容搜索：从已扫出的完整命中列表里取下一页，不再查 SQL。
+        if (contentSearchAll != null) {
+            int from = entries.size();
+            int to = Math.min(contentSearchAll.size(), from + PAGE_SIZE);
+            if (from < to) {
+                entries.addAll(contentSearchAll.subList(from, to));
+                applyFilterAndRender();
+            }
             return;
         }
         loadingMore = true;
@@ -859,6 +1075,10 @@ public class MainActivity extends Activity {
             last = last.substring(11, 16);
         }
         String text = totalNum + " 条 · " + used + " · 最新 " + last;
+        // 2.0.25 内容搜索：扫描到上限时提示只列出部分结果。
+        if (contentSearchCapped) {
+            text += " · 内容搜索到上限";
+        }
         android.text.SpannableString span =
                 new android.text.SpannableString(text);
         // 数字加粗：条数、占用、最新时间三段。
@@ -1197,13 +1417,28 @@ public class MainActivity extends Activity {
             badgeBg.setCornerRadius(4 * getResources().getDisplayMetrics().density);
             badge.setBackground(badgeBg);
             // 预览稿：接口名当标题（e.name，如“ri3 post”），文件名退到详情里。
-            title.setText((e.name == null || e.name.isEmpty()) ? e.file : e.name);
+            // 2.0.25 内容搜索：标题里出现关键词时标黄底。
+            String titleText = (e.name == null || e.name.isEmpty()) ? e.file : e.name;
+            title.setText(highlightKeyword(titleText, searchText));
             // 预览稿副标题：时间（HH:MM:SS）· 大小 · hook。
             String t = displayTime(e);
             if (t.length() >= 19) {
                 t = t.substring(11, 19);
             }
-            sub.setText(t + " · " + formatSize(e.size) + " · " + e.hook);
+            String subText = t + " · " + formatSize(e.size) + " · " + e.hook;
+            // 2.0.25 内容搜索：有片段的条目副标题加第二行显示命中片段，关键词标黄底。
+            String snippet = contentSnippets.get(e.file);
+            if (snippet != null && !snippet.isEmpty()) {
+                android.text.SpannableStringBuilder sb =
+                        new android.text.SpannableStringBuilder(subText);
+                sb.append('\n');
+                int start = sb.length();
+                sb.append(snippet);
+                highlightKeywordIn(sb, start, searchText);
+                sub.setText(sb);
+            } else {
+                sub.setText(subText);
+            }
             return row;
         }
     }

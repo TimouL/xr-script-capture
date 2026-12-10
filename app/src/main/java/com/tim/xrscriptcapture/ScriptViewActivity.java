@@ -167,6 +167,12 @@ public void onClick(View v) {
 moveMatch(1);
 }
 });
+// 2.0.25：从主列表搜索点进来时，自动填搜索词；内容加载完 applyDisplayText
+// 会按它重跑 doSearch，直接定位到第一个命中并高亮。
+String initialQuery = getIntent().getStringExtra("query");
+if (initialQuery != null && !initialQuery.isEmpty() && searchInput != null) {
+searchInput.setText(initialQuery);
+}
 
 loadFullBtn = new Button(this);
 loadFullBtn.setText("加载全文");
@@ -408,14 +414,17 @@ showFullText();
 return;
 }
 String hay = displayedText;
+// 2.0.25：大小写不敏感（与主列表内容搜索一致）；在小写副本上找位置，在原文本上标高亮。
+String hayLower = hay.toLowerCase(java.util.Locale.US);
+String qLower = query.toLowerCase(java.util.Locale.US);
 int from = 0;
 while (true) {
-int idx = hay.indexOf(query, from);
+int idx = hayLower.indexOf(qLower, from);
 if (idx < 0) {
 break;
 }
 matchOffsets.add(idx);
-from = idx + query.length();
+from = idx + qLower.length();
 }
 if (matchOffsets.isEmpty()) {
 matchInfoView.setText("没有找到“" + query + "”");

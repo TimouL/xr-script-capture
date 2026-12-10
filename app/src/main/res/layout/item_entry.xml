@@ -58,7 +58,7 @@
                 android:layout_marginTop="2dp"
                 android:textSize="12sp"
                 android:textColor="#666666"
-                android:singleLine="true"
+                android:maxLines="2"
                 android:ellipsize="end" />
         </LinearLayout>
 
