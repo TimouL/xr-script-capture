@@ -191,6 +191,10 @@ public class MainActivity extends Activity {
     private String latestReleaseNotes = "";
     /** v2.0.24：最新版 Release 里 APK 资产的直链；为空时更新弹窗回落到打开 Release 页。 */
     private String latestApkUrl = "";
+    /** v2.0.31：主页下载防重入（对齐设置页 updateDownloading）。 */
+    private boolean updateDownloading;
+    /** v2.0.31：安装结果广播接收器（结果回写横幅终态，不再只有 Toast）。 */
+    private android.content.BroadcastReceiver installResultReceiver;
 
     static final class Entry {
         String hook;
@@ -443,6 +447,9 @@ public class MainActivity extends Activity {
             });
         }
 
+        // v2.0.31：注册安装终态接收器——收到结果把横幅刷成终态，不再停在“正在打开安装”。
+        registerInstallResultReceiver();
+
         refreshBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -477,12 +484,25 @@ public class MainActivity extends Activity {
         //（开关可能在设置页改过定时，圆点随 hook 状态变）。
         updateCaptureToggle();
         updatePluginStatusDot();
+        // v2.0.31：回前台读最后一笔安装终态（错过广播时兜底），刷横幅。
+        String last = AppUpdateInstaller.getLastUiResult(this);
+        if (last != null && updateBannerText != null && hasUpdate) {
+            updateBannerText.setText(last);
+        }
     }
 
     @Override
     protected void onDestroy() {
         destroyed = true;
         loadGeneration++; // 让已在跑的后台加载回主线程时丢弃结果
+        // v2.0.31：注销安装结果接收器，避免泄漏。
+        if (installResultReceiver != null) {
+            try {
+                unregisterReceiver(installResultReceiver);
+            } catch (Exception ignored) {
+            }
+            installResultReceiver = null;
+        }
         // 停掉绿灯闪烁动画，避免泄漏。
         for (android.animation.ObjectAnimator a : blinkAnimators) {
             try {
@@ -1352,6 +1372,12 @@ public class MainActivity extends Activity {
 
     /** v2.0.24：主页面入口的应用内下载安装；进度写横幅，失败 Toast。 */
     private void downloadAndInstallUpdate() {
+        // v2.0.31：防重入——下载/安装中点横幅会重复起线程、重复 commit 会话。
+        if (updateDownloading) {
+            return;
+        }
+        updateDownloading = true;
+        AppUpdateInstaller.clearLastUiResult(this); // 清旧终态，避免盖住本轮进度
         AppUpdateInstaller.downloadAndInstall(this, latestApkUrl, latestVersion,
                 new AppUpdateInstaller.Listener() {
                     @Override
@@ -1369,11 +1395,46 @@ public class MainActivity extends Activity {
                         if (destroyed) {
                             return;
                         }
-                        if (!ok && updateBannerText != null) {
-                            showUpdateBanner();
+                        // v2.0.31：commit 成功会立刻 onFinished(true)，此时安装未结束，
+                        // 不解锁；失败（下载失败/看门狗超时）才解锁。真正的成功终态
+                        // 由安装结果广播解锁（见 registerInstallResultReceiver）。
+                        if (!ok) {
+                            updateDownloading = false;
+                            if (updateBannerText != null) {
+                                showUpdateBanner();
+                            }
                         }
                     }
                 });
+    }
+
+    /** v2.0.31：注册安装终态广播——成功/失败都把横幅刷成终态（修缺陷 4）。 */
+    private void registerInstallResultReceiver() {
+        installResultReceiver = new android.content.BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (destroyed || intent == null || updateBannerText == null) {
+                    return;
+                }
+                boolean ok = intent.getBooleanExtra(AppUpdateInstaller.EXTRA_INSTALL_OK, false);
+                String msg = intent.getStringExtra(AppUpdateInstaller.EXTRA_INSTALL_MSG);
+                String text = (ok ? "安装成功" : "安装失败")
+                        + (msg == null || msg.isEmpty() ? "" : "：" + msg);
+                updateBannerText.setText(text);
+                updateDownloading = false; // 终态到了，允许再次点
+            }
+        };
+        android.content.IntentFilter filter = new android.content.IntentFilter(
+                AppUpdateInstaller.ACTION_INSTALL_UI_RESULT);
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(installResultReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(installResultReceiver, filter);
+            }
+        } catch (Exception e) {
+            installResultReceiver = null;
+        }
     }
 
     /** 打开最新版的 Release 页（浏览器；没 APK 直链时的回落）。 */
