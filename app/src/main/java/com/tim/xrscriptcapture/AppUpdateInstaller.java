@@ -60,6 +60,16 @@ public final class AppUpdateInstaller {
     private static final long WATCHDOG_MS = 30_000L;
     private static final String INSTALL_LOG_NAME = "update-install.log";
 
+    // v2.0.31：安装终态回写前台页面（修缺陷 4——“只有气泡消息，控件不更新”）。
+    /** 终态广播 action（页面动态注册；setPackage 限本应用）。 */
+    public static final String ACTION_INSTALL_UI_RESULT =
+            "com.tim.xrscriptcapture.INSTALL_UI_RESULT";
+    public static final String EXTRA_INSTALL_OK = "install_ok";
+    public static final String EXTRA_INSTALL_MSG = "install_msg";
+    /** 最后一笔终态持久化，供页面在广播到达时不在前台的兜底。 */
+    private static final String KEY_LAST_UI_RESULT = "last_ui_result";
+    private static final String KEY_LAST_UI_RESULT_MSG = "last_ui_result_msg";
+
     /** 记一笔安装日志（updates/update-install.log，带时间；失败可查）。 */
     static void logInstallStep(Context context, String step) {
         try {
@@ -103,6 +113,51 @@ public final class AppUpdateInstaller {
             return prefs.contains(KEY_RESULT_PREFIX + sessionId);
         } catch (Exception e) {
             return false;
+        }
+    }
+
+    /** v2.0.31：把安装终态持久化并发应用内广播，前台页面据此把横幅/状态行刷成终态。 */
+    static void postInstallUiResult(Context context, boolean ok, String msg) {
+        try {
+            SharedPreferences prefs = context.getSharedPreferences(
+                    PREFS_INSTALL, Context.MODE_PRIVATE);
+            prefs.edit().putBoolean(KEY_LAST_UI_RESULT, ok)
+                    .putString(KEY_LAST_UI_RESULT_MSG, msg == null ? "" : msg).apply();
+        } catch (Exception ignored) {
+        }
+        try {
+            Intent ui = new Intent(ACTION_INSTALL_UI_RESULT);
+            ui.setPackage(context.getPackageName());
+            ui.putExtra(EXTRA_INSTALL_OK, ok);
+            ui.putExtra(EXTRA_INSTALL_MSG, msg == null ? "" : msg);
+            context.sendBroadcast(ui);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** v2.0.31：开新一轮下载时清掉旧终态，避免 onResume 用上次的失败/成功盖住新进度。 */
+    public static void clearLastUiResult(Context context) {
+        try {
+            context.getSharedPreferences(PREFS_INSTALL, Context.MODE_PRIVATE).edit()
+                    .remove(KEY_LAST_UI_RESULT).remove(KEY_LAST_UI_RESULT_MSG).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** v2.0.31：页面回前台时读最后一笔终态（广播可能错过）。返回 null 表示还没有终态。 */
+    public static String getLastUiResult(Context context) {
+        try {
+            SharedPreferences prefs = context.getSharedPreferences(
+                    PREFS_INSTALL, Context.MODE_PRIVATE);
+            if (!prefs.contains(KEY_LAST_UI_RESULT)) {
+                return null;
+            }
+            boolean ok = prefs.getBoolean(KEY_LAST_UI_RESULT, false);
+            String msg = prefs.getString(KEY_LAST_UI_RESULT_MSG, "");
+            return (ok ? "安装成功" : "安装失败")
+                    + (msg == null || msg.isEmpty() ? "" : "：" + msg);
+        } catch (Exception e) {
+            return null;
         }
     }
 
