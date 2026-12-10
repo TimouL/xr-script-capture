@@ -1,9 +1,14 @@
 package com.tim.xrscriptcapture;
 
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
+import android.os.Build;
 import android.widget.Toast;
 
 /**
@@ -12,11 +17,19 @@ import android.widget.Toast;
  * PackageInstaller 会话提交后，系统把安装结果（成功/失败/需用户确认）发到这里。
  * 失败不再静默：Toast 写明原因。STATUS_PENDING_USER_ACTION 时按系统给的
  * intent 拉起确认界面（分身/副用户上安装确认就走这一步）。
+ *
+ * v2.0.28：① 收到任何结果都记一笔（AppUpdateInstaller.markInstallResult），
+ * 看门狗靠它判断提交后有没有回音；② 确认界面打不开时（最常见是应用已切
+ * 后台、后台启动被限制）改发一条通知，点通知就能打开安装确认，不再静默卡住。
+ * 通知渠道 xr_update_install，点通知后自动消失。
  */
 public class InstallResultReceiver extends BroadcastReceiver {
 
     public static final String ACTION_INSTALL_RESULT =
             "com.tim.xrscriptcapture.INSTALL_RESULT";
+
+    private static final String NOTIFY_CHANNEL_ID = "xr_update_install";
+    private static final int NOTIFY_ID_CONFIRM = 1001;
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -26,8 +39,11 @@ public class InstallResultReceiver extends BroadcastReceiver {
         int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS,
                 PackageInstaller.STATUS_FAILURE);
         String msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
+        int sessionId = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1);
         switch (status) {
             case PackageInstaller.STATUS_PENDING_USER_ACTION:
+                AppUpdateInstaller.markInstallResult(context, sessionId,
+                        "PENDING_USER_ACTION");
                 Intent confirm;
                 if (android.os.Build.VERSION.SDK_INT >= 33) {
                     confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent.class);
@@ -39,21 +55,69 @@ public class InstallResultReceiver extends BroadcastReceiver {
                     try {
                         context.startActivity(confirm);
                     } catch (Exception e) {
-                        Toast.makeText(context, "无法打开安装确认：" + e.getMessage(),
+                        // 后台启动被限制时改发通知，点通知打开安装确认。
+                        AppUpdateInstaller.logInstallStep(context,
+                                "confirm launch failed: " + e + ", posting notification");
+                        postConfirmNotification(context, confirm);
+                        Toast.makeText(context, "安装确认被系统拦住了，已发通知，点通知继续安装",
                                 Toast.LENGTH_LONG).show();
                     }
                 }
                 break;
             case PackageInstaller.STATUS_SUCCESS:
+                AppUpdateInstaller.markInstallResult(context, sessionId, "SUCCESS");
                 Toast.makeText(context, "安装成功", Toast.LENGTH_LONG).show();
                 break;
             default:
+                AppUpdateInstaller.markInstallResult(context, sessionId,
+                        "FAILURE" + (msg == null || msg.isEmpty() ? "" : ": " + msg));
                 String text = "安装失败";
                 if (msg != null && !msg.isEmpty()) {
                     text += "：" + msg;
                 }
                 Toast.makeText(context, text, Toast.LENGTH_LONG).show();
                 break;
+        }
+    }
+
+    /** 确认界面打不开时发通知：点通知打开安装确认（后台也能点）。 */
+    private void postConfirmNotification(Context context, Intent confirm) {
+        try {
+            NotificationManager nm = (NotificationManager)
+                    context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) {
+                return;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationChannel channel = new NotificationChannel(
+                        NOTIFY_CHANNEL_ID, "应用更新安装",
+                        NotificationManager.IMPORTANCE_HIGH);
+                channel.setDescription("新版本下载后需要确认安装时提醒");
+                nm.createNotificationChannel(channel);
+            }
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                flags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent content = PendingIntent.getActivity(
+                    context, NOTIFY_ID_CONFIRM, confirm, flags);
+            Notification.Builder builder;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                builder = new Notification.Builder(context, NOTIFY_CHANNEL_ID);
+            } else {
+                builder = new Notification.Builder(context);
+            }
+            int icon = context.getApplicationInfo().icon;
+            if (icon == 0) {
+                icon = android.R.drawable.ic_dialog_info;
+            }
+            builder.setSmallIcon(icon)
+                    .setContentTitle("XR 抓取有新版待安装")
+                    .setContentText("点此打开安装确认")
+                    .setContentIntent(content)
+                    .setAutoCancel(true);
+            nm.notify(NOTIFY_ID_CONFIRM, builder.build());
+        } catch (Exception ignored) {
         }
     }
 }
