@@ -86,6 +86,9 @@ public class MainActivity extends Activity {
     private TextView statusStripState;
     private TextView statusDot;
     private String diagText = "";
+    /** v2.0.29：顶栏插件激活状态圆点 + 抓包开始/暂停开关。 */
+    private android.widget.ImageView pluginStatusDot;
+    private android.widget.ImageButton captureToggleBtn;
     private ListView listView;
     /** 已加载的条目（累积；“加载更多”时追加；已按当前筛选查过库）。 */
     private final List<Entry> entries = new ArrayList<>();
@@ -281,6 +284,30 @@ public class MainActivity extends Activity {
             }
         });
 
+        // v2.0.29：插件激活状态圆点（点一下开诊断面板，看各 Hook 点的灯）。
+        pluginStatusDot = findViewById(R.id.plugin_status_dot);
+        pluginStatusDot.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showDiagnosticsDialog();
+            }
+        });
+
+        // v2.0.29：抓包开始/暂停开关。hook 一直挂着，暂停只是不写文件；
+        // 状态写 capture_settings.json 的 paused，hook 侧最迟 10 秒读到。
+        captureToggleBtn = findViewById(R.id.btn_capture_toggle);
+        captureToggleBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                boolean paused = CaptureStore.isPaused();
+                CaptureStore.setPaused(!paused);
+                updateCaptureToggle();
+                android.widget.Toast.makeText(MainActivity.this,
+                        !paused ? "抓包已暂停（hook 还挂着，只是不写文件）" : "抓包已恢复",
+                        android.widget.Toast.LENGTH_SHORT).show();
+            }
+        });
+
         // 预览稿：一行状态条是白底圆角条，点一下开诊断面板（诊断 + Hook 灯在面板里，不 inline 展开）。
         statusStrip = findViewById(R.id.status_strip);
         statusStripText = findViewById(R.id.status_strip_text);
@@ -446,6 +473,10 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         reload();
+        // v2.0.29：顶栏开关与插件圆点每次回到主页都按最新状态刷新
+        //（开关可能在设置页改过定时，圆点随 hook 状态变）。
+        updateCaptureToggle();
+        updatePluginStatusDot();
     }
 
     @Override
@@ -1093,6 +1124,63 @@ public class MainActivity extends Activity {
         if (statusDot != null) {
             statusDot.setTextColor(ok ? 0xFF1A9E54 : 0xFFB00020);
         }
+    }
+
+    /** v2.0.29：顶栏抓包开关的图标与底色。抓的时候绿底暂停图标（点一下暂停），
+     * 停了灰底开始图标（点一下恢复）。状态读 capture_settings.json 的 paused。 */
+    private void updateCaptureToggle() {
+        if (captureToggleBtn == null) {
+            return;
+        }
+        boolean paused = CaptureStore.isPaused();
+        captureToggleBtn.setImageResource(paused ? R.drawable.ic_play : R.drawable.ic_pause);
+        captureToggleBtn.setContentDescription(paused ? "开始抓包" : "暂停抓包");
+        int bg = paused ? 0xFFE0E0E0 : 0xFFC8E6C9;
+        try {
+            captureToggleBtn.setBackgroundTintList(
+                    android.content.res.ColorStateList.valueOf(bg));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** v2.0.29：顶栏插件激活状态圆点。读 hook_status.json：有绿灯=hook 在跑（绿），
+     * 文件有了但还没绿灯=已加载、等跑起来（黄），没文件=还没加载（灰）。 */
+    private void updatePluginStatusDot() {
+        if (pluginStatusDot == null) {
+            return;
+        }
+        int color = 0xFF9E9E9E; // 灰：还没加载
+        String stateText = "插件未加载";
+        String json = CaptureStore.readHookStatusJson();
+        if (json != null && !json.isEmpty()) {
+            try {
+                org.json.JSONObject root = new org.json.JSONObject(json);
+                org.json.JSONObject points = root.optJSONObject("points");
+                boolean anyGreen = false;
+                if (points != null) {
+                    java.util.Iterator<String> keys = points.keys();
+                    while (keys.hasNext()) {
+                        org.json.JSONObject p = points.optJSONObject(keys.next());
+                        if (p != null
+                                && p.optInt("state", CaptureStore.HOOK_STATE_GRAY)
+                                        == CaptureStore.HOOK_STATE_GREEN) {
+                            anyGreen = true;
+                            break;
+                        }
+                    }
+                }
+                if (anyGreen) {
+                    color = 0xFF1A9E54; // 绿：hook 在跑
+                    stateText = "插件已激活";
+                } else {
+                    color = 0xFFF9A825; // 黄：已加载但还没跑起来
+                    stateText = "插件已加载，hook 还没跑起来";
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        pluginStatusDot.setColorFilter(color);
+        pluginStatusDot.setContentDescription(stateText);
     }
 
     /** 把 text 里第一次出现的 piece 加粗。 */

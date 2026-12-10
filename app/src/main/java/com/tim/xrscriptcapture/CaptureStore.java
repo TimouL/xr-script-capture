@@ -1359,15 +1359,18 @@ public final class CaptureStore {
     /**
      * 定时抓取设置文件：UI（模块 App 进程）写，hook（支付宝进程）读。
      * 格式：{"enabled":true,"start":"00:00","end":"02:00",
-     * "capacityMb":500,"unlimited":false}，时间均为设备本地时间 HH:mm。
+     * "capacityMb":500,"unlimited":false,"paused":false}，时间均为设备本地时间 HH:mm。
      * v2.0：farmUncapped 字段删掉（农场50条开关去掉）；新增 capacityMb
      * （抓取目录总容量上限，MB，默认 500）与 unlimited（不限制容量）。
-     * hook 侧缓存设置，每 60 秒检查一次文件 mtime，变了才重读；设置变更最迟 60 秒后生效。
+     * v2.0.29：新增 paused（手动暂停，UI 顶栏开关写；暂停时 hook 还挂着，只是不写文件）。
+     * hook 侧缓存设置，每 10 秒检查一次文件 mtime，变了才重读；设置变更最迟 10 秒后生效。
      * 文件缺失、损坏或开关关闭时均为全天抓取（v1.6 行为）；老文件缺新字段时读作默认值。
      */
     public static final File SETTINGS_FILE = new File(DIR, "capture_settings.json");
-    private static final long SETTINGS_RECHECK_MS = 60_000L;
+    private static final long SETTINGS_RECHECK_MS = 10_000L;
     private static boolean settingsEnabled = false;
+    /** v2.0.29：手动暂停（顶栏开始/暂停开关）。暂停时所有记录路径都不写文件，hook 保持挂载。 */
+    private static boolean settingsPaused = false;
     /** 默认容量上限 500MB（v2.0）。 */
     public static final int DEFAULT_CAPACITY_MB = 500;
     private static int settingsCapacityMb = DEFAULT_CAPACITY_MB;
@@ -1381,7 +1384,7 @@ public final class CaptureStore {
 
     /**
      * 统一窗口判定：所有记录路径（脚本/rpc/xlight/h5/点名册）都先过它。
-     * 开关关（默认）→ 全天放行；开关开 → 只在窗口内放行。
+     * 手动暂停（v2.0.29）→ 一律不记录；开关关（默认）→ 全天放行；开关开 → 只在窗口内放行。
      * 窗口语义（设备本地时间）：开始 <= 结束时为 [开始, 结束)；开始 > 结束时为
      * 跨夜窗口（如 23:00–02:00）；开始 == 结束时窗口为空。出错时一律放行，
      * 绝不因设置问题静默停抓。
@@ -1393,6 +1396,9 @@ public final class CaptureStore {
                 if (now - settingsLastCheckMs >= SETTINGS_RECHECK_MS) {
                     settingsLastCheckMs = now;
                     loadSettingsLocked();
+                }
+                if (settingsPaused) {
+                    return false;
                 }
                 if (!settingsEnabled) {
                     return true;
@@ -1568,6 +1574,7 @@ public final class CaptureStore {
         }
         settingsFileMtime = mtime;
         settingsEnabled = false;
+        settingsPaused = false;
         settingsCapacityMb = DEFAULT_CAPACITY_MB;
         settingsUnlimited = false;
         settingsStartMin = 0;
@@ -1583,6 +1590,13 @@ public final class CaptureStore {
                 int c = json.indexOf(':', i + 9);
                 if (c >= 0) {
                     settingsEnabled = json.substring(c + 1).trim().startsWith("true");
+                }
+            }
+            int pi = json.indexOf("\"paused\"");
+            if (pi >= 0) {
+                int c = json.indexOf(':', pi + 8);
+                if (c >= 0) {
+                    settingsPaused = json.substring(c + 1).trim().startsWith("true");
                 }
             }
             int cap = extractNumber(json, "capacityMb", DEFAULT_CAPACITY_MB);
@@ -1648,22 +1662,78 @@ public final class CaptureStore {
     /** 设置变化时在 status.log 留一行，方便在 App 诊断区看到当前窗口。 */
     private static void logSettingsLocked() {
         String cap = settingsUnlimited ? "不限制" : settingsCapacityMb + "MB";
-        String key = settingsEnabled
+        String key = (settingsPaused ? "paused " : "") + (settingsEnabled
                 ? "on " + formatTimeMin(settingsStartMin) + "-" + formatTimeMin(settingsEndMin)
                         + " cap:" + cap
-                : "off cap:" + cap;
+                : "off cap:" + cap);
         if (key.equals(settingsLoggedKey)) {
             return;
         }
         settingsLoggedKey = key;
-        status("定时抓取：" + (settingsEnabled
+        status((settingsPaused ? "手动抓包已暂停（hook 还挂着，只是不写文件）；" : "")
+                + "定时抓取：" + (settingsEnabled
                 ? "只在 " + formatTimeMin(settingsStartMin) + "–"
                         + formatTimeMin(settingsEndMin) + "（本地时间）内记录"
                 : "已关闭，全天抓取")
                 + "；容量上限 " + cap);
     }
 
-    /** UI 侧保存设置：立即写文件；hook 侧最迟 60 秒后读到新值。 */
+    /** 手动暂停状态（v2.0.29）：UI 侧读当前值（带缓存重读判定）。 */
+    public static boolean isPaused() {
+        synchronized (CaptureStore.class) {
+            long now = System.currentTimeMillis();
+            if (now - settingsLastCheckMs >= SETTINGS_RECHECK_MS) {
+                settingsLastCheckMs = now;
+                loadSettingsLocked();
+            }
+            return settingsPaused;
+        }
+    }
+
+    /** 直接读文件里的 paused 值（saveSettings 保存定时设置时保留手动暂停状态，不被覆盖）。 */
+    public static boolean readPaused() {
+        try {
+            if (!SETTINGS_FILE.exists()) {
+                return false;
+            }
+            String json = new String(readAllBytes(SETTINGS_FILE), StandardCharsets.UTF_8);
+            int pi = json.indexOf("\"paused\"");
+            if (pi < 0) {
+                return false;
+            }
+            int c = json.indexOf(':', pi + 8);
+            if (c < 0) {
+                return false;
+            }
+            return json.substring(c + 1).trim().startsWith("true");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** UI 侧设置手动暂停（v2.0.29）：立即写文件，保留定时/容量设置；hook 侧最迟 10 秒后读到。 */
+    public static void setPaused(boolean paused) {
+        synchronized (CaptureStore.class) {
+            try {
+                ensureDir();
+                String[] s = readSettings();
+                boolean enabled = Boolean.parseBoolean(s[0]);
+                String start = s[1];
+                String end = s[2];
+                int capacityMb = DEFAULT_CAPACITY_MB;
+                try {
+                    capacityMb = Integer.parseInt(s[3]);
+                } catch (Throwable ignored) {
+                }
+                boolean unlimited = Boolean.parseBoolean(s[4]);
+                writeSettingsFile(enabled, start, end, capacityMb, unlimited, paused);
+                settingsLastCheckMs = 0; // 本进程下次判定立即重读
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** UI 侧保存设置：立即写文件；hook 侧最迟 10 秒后读到新值。 */
     public static void saveSettings(boolean enabled, String start, String end,
                                     int capacityMb, boolean unlimited) {
         synchronized (CaptureStore.class) {
@@ -1672,15 +1742,27 @@ public final class CaptureStore {
                 if (capacityMb <= 0) {
                     capacityMb = DEFAULT_CAPACITY_MB;
                 }
-                String json = "{\"enabled\":" + enabled
-                        + ",\"start\":\"" + jsonEsc(start == null ? "00:00" : start) + "\""
-                        + ",\"end\":\"" + jsonEsc(end == null ? "00:00" : end) + "\""
-                        + ",\"capacityMb\":" + capacityMb
-                        + ",\"unlimited\":" + unlimited + "}";
-                writeFile(SETTINGS_FILE, json.getBytes(StandardCharsets.UTF_8));
+                // 保留手动暂停状态：改定时设置不该把顶栏的开始/暂停开关复位。
+                boolean paused = readPaused();
+                writeSettingsFile(enabled, start, end, capacityMb, unlimited, paused);
                 settingsLastCheckMs = 0; // 本进程下次判定立即重读
             } catch (Throwable ignored) {
             }
+        }
+    }
+
+    /** 写 capture_settings.json 全量字段（含 v2.0.29 的 paused）。 */
+    private static void writeSettingsFile(boolean enabled, String start, String end,
+                                          int capacityMb, boolean unlimited, boolean paused) {
+        try {
+            String json = "{\"enabled\":" + enabled
+                    + ",\"start\":\"" + jsonEsc(start == null ? "00:00" : start) + "\""
+                    + ",\"end\":\"" + jsonEsc(end == null ? "00:00" : end) + "\""
+                    + ",\"capacityMb\":" + capacityMb
+                    + ",\"unlimited\":" + unlimited
+                    + ",\"paused\":" + paused + "}";
+            writeFile(SETTINGS_FILE, json.getBytes(StandardCharsets.UTF_8));
+        } catch (Throwable ignored) {
         }
     }
 

@@ -15,7 +15,7 @@
     android:background="#F5F5F5"
     android:padding="12dp">
 
-    <!-- 顶栏：标题 + 版本角标 + 重启支付宝 + 设置 -->
+    <!-- 顶栏：标题 + 版本角标 + 插件状态点 + 抓包开关 + 重启支付宝 + 设置 -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -50,20 +50,44 @@
             android:clickable="true"
             android:focusable="true" />
 
+        <!-- v2.0.29：插件激活状态圆点（绿=hook 在跑，灰=还没加载，黄=已加载但还没跑起来；
+             点一下开诊断面板）。 -->
+        <ImageView
+            android:id="@+id/plugin_status_dot"
+            android:layout_width="14dp"
+            android:layout_height="14dp"
+            android:layout_marginEnd="4dp"
+            android:src="@drawable/circle_bg"
+            android:clickable="true"
+            android:focusable="true"
+            android:contentDescription="插件状态" />
+
+        <!-- v2.0.29：抓包开始/暂停开关（现成 Material play/pause 图标）。
+             hook 一直挂着，暂停只是不写文件；抓的时候绿底暂停图标，停了灰底开始图标。 -->
+        <ImageButton
+            android:id="@+id/btn_capture_toggle"
+            android:layout_width="40dp"
+            android:layout_height="40dp"
+            android:background="@drawable/circle_bg"
+            android:src="@drawable/ic_pause"
+            android:contentDescription="暂停抓包" />
+
+        <!-- v2.0.29：重启支付宝图标换成现成的 Material power_settings_new
+             （ic_restart.xml）；只换图标，不加圆底。 -->
         <ImageButton
             android:id="@+id/btn_restart_alipay"
-            android:layout_width="48dp"
-            android:layout_height="48dp"
+            android:layout_width="40dp"
+            android:layout_height="40dp"
             android:layout_gravity="center_vertical"
-            android:src="@drawable/ic_power"
+            android:src="@drawable/ic_restart"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="重启支付宝" />
 
         <!-- 设置按钮是无边框 ImageButton（齿轮图标）。 -->
         <ImageButton
             android:id="@+id/btn_settings"
-            android:layout_width="48dp"
-            android:layout_height="48dp"
+            android:layout_width="40dp"
+            android:layout_height="40dp"
             android:layout_marginStart="8dp"
             android:src="@drawable/ic_settings"
             android:background="?attr/selectableItemBackgroundBorderless"

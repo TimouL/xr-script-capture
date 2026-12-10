@@ -1204,14 +1204,14 @@ public class SettingsActivity extends Activity {
         return String.format(java.util.Locale.US, "%.2f MB", bytes / 1048576.0);
     }
 
-    /** 改动立即写文件；支付宝进程里的 hook 最迟 60 秒后读到新值。 */
+    /** 改动立即写文件；支付宝进程里的 hook 最迟 10 秒后读到新值。 */
     private void writeSchedSettings() {
         CaptureStore.saveSettings(schedEnabled,
                 CaptureStore.formatTimeMin(schedStartMin),
                 CaptureStore.formatTimeMin(schedEndMin), capacityMb, unlimited);
     }
 
-    /** 改动立即写文件并提示窗口；支付宝进程里的 hook 最迟 60 秒后读到新值。 */
+    /** 改动立即写文件并提示窗口；支付宝进程里的 hook 最迟 10 秒后读到新值。 */
     private void saveSchedSettings() {
         writeSchedSettings();
         Toast.makeText(this, schedEnabled
