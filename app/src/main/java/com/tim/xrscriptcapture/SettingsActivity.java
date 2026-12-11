@@ -24,7 +24,7 @@ import android.widget.Toast;
 /** 设置页（v2.0.8）：Hook 配置成分层配置页——大类分组（平铺，不是卡片）
  * 下面展开 hook 点，每点一行开关 +
  * hook 名（等宽字体）+ 分级徽章 + 用途说明；顶部 3 个预设（全部开启 /
- * 只抓脚本 / 全部关闭）+ 汇总行“已开启 X / 19 个 hook 点”。卡片与行由
+ * 只抓脚本 / 全部关闭）+ 汇总行“已开启 X / 21 个 hook 点”。卡片与行由
  * CaptureStore.HOOK_POINT_* 表驱动；开关改动实时保存到 hooks.json
  *（点级读写），重启支付宝后生效。其余设置：定时抓取、容量上限、
  * 自动上传（§6.5：开关 + 仓库名 + Token + 测试连接 + 上次上传状态）。
@@ -37,8 +37,9 @@ public class SettingsActivity extends Activity {
             "script", "rpc", "mtop", "xlight", "http", "h5", "trigger", "mini"};
     private static final String[] CATEGORY_NAMES = {
             "脚本", "RPC", "Mtop", "xlight", "厂商 HTTP", "H5", "触发", "小程序"};
-    /** 只抓脚本预设开的点（nn4.f + qj3.getModuleBytecode），按 key 找下标。 */
-    private static final String[] SCRIPT_ONLY_KEYS = {"nn4", "qj3"};
+    /** 只抓脚本预设开的点（nn4.f + qj3.getModuleBytecode + 密封脚本），按 key 找下标。
+     * v2.0.35：加上 sealed——4.0.0 的脚本全走密封路径，不开它“只抓脚本”会抓不到。 */
+    private static final String[] SCRIPT_ONLY_KEYS = {"nn4", "qj3", "sealed"};
     /** 自动上传仓库名默认值（§6.5；用户可改，不写死在上传逻辑里）。 */
     private static final String DEFAULT_UPLOAD_REPO = "TimouL/xr-reverse-research";
 
@@ -203,7 +204,7 @@ public class SettingsActivity extends Activity {
         refreshDirBytesAsync();
         refreshSchedUi();
 
-        // Hook 配置页：大类卡片 + 19 个点行，由 HOOK_POINT_* 表驱动。
+        // Hook 配置页：大类卡片 + 21 个点行，由 HOOK_POINT_* 表驱动。
         hookSummary = findViewById(R.id.hook_summary);
         pointEnabled = CaptureStore.readHookPointSettings();
         buildHookCards();
@@ -954,6 +955,24 @@ public class SettingsActivity extends Activity {
             badge.setTextColor(0xFF757575);
         }
         line1.addView(badge, badgeLp);
+        // v2.0.35：来源徽标（支付宝 / XRadiant），放分级徽章后面。
+        TextView srcBadge = new TextView(this);
+        String src = CaptureStore.HOOK_POINT_SOURCES[idx];
+        srcBadge.setText(src);
+        srcBadge.setTextSize(10);
+        srcBadge.setPadding(dp(6), dp(2), dp(6), dp(2));
+        LinearLayout.LayoutParams srcLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        srcLp.leftMargin = dp(8);
+        if ("支付宝".equals(src)) {
+            srcBadge.setBackgroundResource(R.drawable.badge_source_alipay_bg);
+            srcBadge.setTextColor(0xFF00695C);
+        } else {
+            srcBadge.setBackgroundResource(R.drawable.badge_source_xr_bg);
+            srcBadge.setTextColor(0xFF5E35B1);
+        }
+        line1.addView(srcBadge, srcLp);
         middle.addView(line1);
 
         // 第二行：用途说明（灰字 12sp）+ 已抓条数。
@@ -985,7 +1004,7 @@ public class SettingsActivity extends Activity {
         sw.setTrackTintList(new android.content.res.ColorStateList(states, trackColors));
     }
 
-    /** Hook 开关 UI：开关状态 + 汇总行“已开启 X / 19 个 hook 点” +
+    /** Hook 开关 UI：开关状态 + 汇总行“已开启 X / 21 个 hook 点” +
      * 各大类“n/m 开”计数 + 各点用途说明（含已抓条数）。 */
     private void refreshHookUi() {
         hookUiUpdating = true;
@@ -1090,7 +1109,7 @@ public class SettingsActivity extends Activity {
         CaptureStore.saveHookPointSettings(pointEnabled);
     }
 
-    /** 一键预设：一次设好 19 个点开关并保存。 */
+    /** 一键预设：一次设好 21 个点开关并保存。 */
     private void applyHookPreset(boolean[] preset, String name) {
         hookEditSeq++;
         pointEnabled = preset.clone();

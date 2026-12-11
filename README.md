@@ -23,7 +23,13 @@ XR 的类运行在 `LspModuleClassLoader` 下，模块自身看不到它们，�
 | `xs1.c(String, String, String, Map, Map, c13, dm0)`（v2.0.4） | XR 的厂商 HTTP 请求：URL + 方法 + 请求体 + 查询参数 + 请求头（OkHttp，见下） |
 | `es1.<init>(int, String, Map, List)`（v2.0.4） | XR 的厂商 HTTP 响应：状态码 + 响应体 + 响应头 + Set-Cookie（只在 xs1.c 里构造） |
 | `nn4.f()`（v2.0.5） | 脚本解密入口的返回值：完整脚本字节码（模块路 h=25 与任务路 h=15 的公共漏斗，见下） |
+| `vo.d(vo, vt0, wn4, ow4)`（v2.0.35，XR 4.0.0） | 密封解密的返回值：明文脚本原文（UTF-8 字节），记文本（XR脚本分类） |
+| `nw4.r`（v2.0.35，XR 4.0.0） | 密封加载协程的返回值：解密后脚本原文 String，记文本（XR脚本分类） |
+| `n44.getSealedModule(String)`（v2.0.35，XR 4.0.0） | 密封模块加载（只记事件：模块名） |
+| `QuickJSContext.executeSealed`（v2.0.35，XR 4.0.0） | 密封执行入口的 String 参数：像脚本的记文本（XR脚本分类） |
 | WebView `loadUrl` / `setWebViewClient` → `shouldInterceptRequest`（v1.7，v2.0 全量） | 页面加载的 URL + HTTP 方法（只记 URL，不读内容；v2.0 起全量记录，见下） |
+
+v2.0.35（XR 4.0.0 适配）：XR 4.0.0 的混淆类名全变了——qj3→n44、rj3→o44、h25→pw0（方法 F→y）、ob→rd（方法 F→N）、ii3→y24（候选）、xs1→q32、es1→v22、ri3→i34（候选，方法名改从参数读）；p01.b / f14.H / nn4.f 在 4.0.0 里已消失，脚本改走密封路径（上面四行）。旧名保留，3.7.6 仍走旧路。密封抓到的是明文脚本，记 kind=`xrs`（与旧 .bin 同属“XR脚本”分类）。
 
 所有钩子体都包在 try/catch 里，出错也不会让支付宝崩溃；日志走 `XposedBridge.log`，标签 `[XRScriptCapture]`。
 
@@ -33,7 +39,7 @@ XR 的类运行在 `LspModuleClassLoader` 下，模块自身看不到它们，�
 
 - 文件名：`<脚本名>_<md5前8位>.js`（可读文本）或 `.bin`（疑似字节码）
 - 同一 MD5 只存一次（内存 + `index.jsonl` 去重，重启后仍有效）
-- `index.jsonl`：每行一条 JSON（time / hook / name / size / md5 / kind / file / tags），kind 为 `js` / `bin` / `trigger` / `rpc` / `xlight` / `h5` / `mtop`；tags 为标签数组 `[业务, 类型, 来源, (op/api 短名)]`
+- `index.jsonl`：每行一条 JSON（time / hook / name / size / md5 / kind / file / tags），kind 为 `js` / `bin` / `xrs` / `trigger` / `rpc` / `xlight` / `h5` / `mtop`（`xrs` 是 4.0.0 密封明文脚本，与 `bin` 同属“XR脚本”分类）；tags 为标签数组 `[业务, 类型, 来源, (op/api 短名)]`
 
 ### xlightPlugin 调用记录（v1.7）
 

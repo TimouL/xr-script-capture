@@ -15,7 +15,10 @@
     android:background="#F5F5F5"
     android:padding="12dp">
 
-    <!-- 顶栏：标题 + 版本角标 + 插件状态点 + 抓包开关 + 重启支付宝 + 设置 -->
+    <!-- 顶栏：标题 + 版本角标 + 插件状态徽标 + 弹性空位 + 抓包开关 + 重启支付宝 + 设置
+         v2.0.35：版本号紧跟标题放左边（之前标题带 weight=1 把版本角标顶到最右边，
+         视觉上版本号是跟图标一排的）；状态点改文字徽标放版本号后面；三个图标
+         都是无边框 40dp 按钮 + 24dp 字形，同高。 -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -24,9 +27,8 @@
 
         <TextView
             android:id="@+id/title_text"
-            android:layout_width="0dp"
+            android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
             android:text="XR脚本抓取"
             android:textSize="19sp"
             android:textStyle="bold"
@@ -38,7 +40,7 @@
             android:id="@+id/version_chip"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginEnd="4dp"
+            android:layout_marginStart="6dp"
             android:paddingStart="8dp"
             android:paddingEnd="8dp"
             android:paddingTop="4dp"
@@ -50,25 +52,38 @@
             android:clickable="true"
             android:focusable="true" />
 
-        <!-- v2.0.29：插件激活状态圆点（绿=hook 在跑，灰=还没加载，黄=已加载但还没跑起来；
-             点一下开诊断面板）。 -->
-        <ImageView
-            android:id="@+id/plugin_status_dot"
-            android:layout_width="14dp"
-            android:layout_height="14dp"
-            android:layout_marginEnd="4dp"
-            android:src="@drawable/circle_bg"
+        <!-- v2.0.35：插件状态文字徽标（已激活/待启动/未激活），代替原来的圆点；
+             点一下开诊断面板。颜色由代码按状态着色。 -->
+        <TextView
+            android:id="@+id/plugin_status_badge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:background="@drawable/badge_status_grey_bg"
             android:clickable="true"
             android:focusable="true"
-            android:contentDescription="插件状态" />
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:paddingTop="3dp"
+            android:paddingBottom="3dp"
+            android:text="未激活"
+            android:textSize="12sp"
+            android:textColor="#757575" />
 
-        <!-- v2.0.29：抓包开始/暂停开关（现成 Material play/pause 图标）。
-             hook 一直挂着，暂停只是不写文件；抓的时候绿底暂停图标，停了灰底开始图标。 -->
+        <!-- 弹性空位：把图标组推到右边 -->
+        <View
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            android:layout_weight="1" />
+
+        <!-- v2.0.35：抓包开始/暂停开关（现成 Material play/pause 图标）。
+             hook 一直挂着，暂停只是不写文件；无边框，与设置图标同高同风格，
+             抓/停状态改用图标颜色表示（绿=抓包中，灰=已暂停）。 -->
         <ImageButton
             android:id="@+id/btn_capture_toggle"
             android:layout_width="40dp"
             android:layout_height="40dp"
-            android:background="@drawable/circle_bg"
+            android:background="?attr/selectableItemBackgroundBorderless"
             android:src="@drawable/ic_pause"
             android:contentDescription="暂停抓包" />
 

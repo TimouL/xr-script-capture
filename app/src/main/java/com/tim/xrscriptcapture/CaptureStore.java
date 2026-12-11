@@ -38,7 +38,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  *
  * v2.0.8：① 新增 minihttp 记录（gr 小程序 hook 的结构化落点，
  * 每条独立事件、不做 MD5 去重，响应体超 64KB 截断）；② hook 开关细化为
- * 19 个点（HOOK_POINT_*，大类 + tier 默认值判定，见 §4.3），新增“小程序”
+ * 21 个点（HOOK_POINT_*，大类 + tier 默认值判定，见 §4.3），新增“小程序”与“密封脚本”
  * 大类 mini；③ 跨重启去重修复（选 §2.2 方案 b：capture() 先等
  * indexLoaded 置位再查 seenMd5，2s 超时兜底放行）；④ 索引轮转
  * （超 5,000 行或 5MB 时归档为 index-YYYYMMDD-HHmmss.jsonl）；⑤ 新 bin
@@ -461,37 +461,57 @@ public final class CaptureStore {
     /** Capture raw bytes (from p01.b / getModuleBytecode / execute).
      * v2.0.2：调用线程只做内存里的事（md5/去重/文件名/index 行），写盘走后台队列。
      * v2.0.8：去重检查前先等 indexLoaded（方案 b，见 awaitIndexLoaded）；
-     * 新 bin（kind="bin"）记入 index 后调 RepoUploader.onNewBin（§6.4）。 */
+     * 新 bin（kind="bin"）记入 index 后调 RepoUploader.onNewBin（§6.4）。
+     * v2.0.35：嗅探（文本→js / 二进制→bin）后走 captureWithKind 落盘。 */
     public static void capture(String hook, String name, byte[] data) {
         if (data == null || data.length == 0 || !isWithinWindow()) {
             return;
         }
         awaitIndexLoaded();
+        boolean text = looksLikeText(data);
+        captureWithKind(hook, name, data, text ? "js" : "bin",
+                text ? "js" : "bin", !text);
+    }
+
+    /** 存一条 XR 密封脚本原文（v2.0.35，vo.d / nw4.r / executeSealed 用）：
+     * 内容是明文 JS 源码，存 .js 文件、index kind="xrs"，与旧 .bin 同属
+     * “XR脚本”分类（完整内容脚本），与 compile/evaluate 碎片（kind="js"）
+     * 区分开；新条目同样触发仓库上传。 */
+    public static void captureXrScript(String hook, String name, String text) {
+        if (text == null || text.isEmpty() || !isWithinWindow()) {
+            return;
+        }
+        awaitIndexLoaded();
+        captureWithKind(hook, name, text.getBytes(StandardCharsets.UTF_8),
+                "xrs", "js", true);
+    }
+
+    /** 按指定 kind/ext 落盘（v2.0.35：capture() 的嗅探版与 captureXrScript()
+     * 的指定版共用）。upload=true 时新条目触发 RepoUploader.onNewBin
+     *（完整脚本上传；.js 文本与 .bin 同走这条路）。 */
+    private static void captureWithKind(String hook, String name, byte[] data,
+                                        String kind, String ext, boolean upload) {
         File file;
         byte[] indexBytes;
-        boolean isNewBin = false;
-        String newBinMd5 = null;
+        String newMd5 = null;
         synchronized (CaptureStore.class) {
             try {
                 String md5 = md5Hex(data);
                 if (seenMd5.contains(md5)) {
                     return; // already captured
                 }
-                boolean text = looksLikeText(data);
-                String ext = text ? "js" : "bin";
                 String fileName = fileNameFor(name, md5, ext);
                 if (!hasCapacity(data.length + 512)) {
                     onCapacityHit();
                     return;
                 }
                 indexBytes = buildIndexLineBytes(hook, name, data.length, md5,
-                        text ? "js" : "bin", fileName);
+                        kind, fileName);
                 file = new File(DIR, fileName);
                 dirBytes += data.length + indexBytes.length;
                 seenMd5.add(md5);
-                if (!text) {
-                    isNewBin = true;
-                    newBinMd5 = md5;
+                if (upload) {
+                    newMd5 = md5;
                 }
                 capacityWarned = false;
             } catch (Throwable t) {
@@ -500,11 +520,11 @@ public final class CaptureStore {
             }
         }
         enqueueWrite(file, data, indexBytes);
-        if (isNewBin) {
-            // v2.0.8 §6.4：仅 kind="bin" 的新条目触发上传；RepoUploader
-            // 内部自己开后台线程，这里只管调，任何异常不得影响抓取/写盘。
+        if (newMd5 != null) {
+            // v2.0.8 §6.4：新完整脚本触发上传；RepoUploader 内部自己开后台
+            // 线程，这里只管调，任何异常不得影响抓取/写盘。
             try {
-                RepoUploader.onNewBin(file, name, xrVersion(), newBinMd5);
+                RepoUploader.onNewBin(file, name, xrVersion(), newMd5);
             } catch (Throwable ignored) {
             }
         }
@@ -1839,28 +1859,28 @@ public final class CaptureStore {
 
     // ---- Hook 点模型（v2.0.8，§4.2/§4.3） ----
     //
-    // 20 个点，分三级：Tier 1 核心 7 个、Tier 2 常用 9 个、Tier 3 备用 4 个。
-    // 默认开 16 个、关 4 个（Tier 3 全关）。顺序与 spec §4.2 的表一致，
+    // 21 个点，分三级：Tier 1 核心 8 个、Tier 2 常用 9 个、Tier 3 备用 4 个。
+    // 默认开 17 个、关 4 个（Tier 3 全关）。顺序与 spec §4.2 的表一致，
     // 所有点级数组都按此顺序对齐。
     public static final String[] HOOK_POINT_KEYS = {
             "nn4", "qj3", "qexec", "p01", "h25", "qce",
             "ob", "mtop", "ii3", "xs1", "es1", "ri3", "h5", "rj3",
-            "m_ok", "m_ws", "m_api", "m_h5", "m_huc", "m_js"};
+            "m_ok", "m_ws", "m_api", "m_h5", "m_huc", "m_js", "sealed"};
     /** 点级默认值：Tier 1/2 为 true，Tier 3（qexec/p01/h25/qce）为 false。 */
     public static final boolean[] HOOK_POINT_DEFAULTS = {
             true, true, false, false, false, false,
             true, true, true, true, true, true, true, true,
-            true, true, true, true, true, true};
+            true, true, true, true, true, true, true};
     /** 1=核心 / 2=常用 / 3=备用，与 HOOK_POINT_KEYS 对齐。 */
     public static final int[] HOOK_POINT_TIERS = {
             1, 2, 3, 3, 3, 3,
             1, 1, 1, 1, 1, 1, 2, 2,
-            2, 2, 2, 2, 2, 2};
+            2, 2, 2, 2, 2, 2, 1};
     /** 点所属大类 key（HOOK_KEYS 里的值），与 HOOK_POINT_KEYS 对齐。 */
     public static final String[] HOOK_POINT_CATEGORIES = {
             HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT,
             HOOK_RPC, HOOK_MTOP, HOOK_XLIGHT, HOOK_HTTP, HOOK_HTTP, HOOK_HTTP, HOOK_H5, HOOK_TRIGGER,
-            HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI};
+            HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_SCRIPT};
     /** 显示名（spec §4.2 表的 hook 点列），供 UI 用。 */
     public static final String[] HOOK_POINT_NAMES = {
             "nn4.f", "qj3.getModuleBytecode", "QuickJS.execute", "p01.b",
@@ -1869,29 +1889,36 @@ public final class CaptureStore {
             "ri3.call",
             "loadUrl / shouldInterceptRequest", "rj3.E",
             "OkHttp HTTP / WS", "Ariver WS JSAPI", "JSAPI 网络与子进程 RPC",
-            "原生 H5 传输层", "HttpURLConnection", "页内 JS 注入"};
+            "原生 H5 传输层", "HttpURLConnection", "页内 JS 注入", "vo.d / nw4.r / executeSealed"};
     /** 用途说明（spec §4.2 表的用途说明列），供 UI 用。 */
     public static final String[] HOOK_POINT_DESCS = {
-            "解密漏斗，抓完整模块/任务脚本字节码；唯一完整脚本来源",
-            "模块按名取字节码，模块加载入口",
-            "执行时传入的字节码；nn4 的下游复述，90% 与 nn4 逐字节相同",
-            "模块缓存字节；4/4 与 nn4 相同",
-            "解码字符串；2,102 条，96% 是噪声（类名/异常/URL/SQL）",
+            "3.7.6 解密漏斗，抓完整模块/任务脚本字节码；4.0.0 已无此点，改走密封（sealed）",
+            "模块按名取字节码，模块加载入口；4.0.0 类名 n44，方法同名",
+            "执行时传入的字节码；nn4 的下游复述，90% 与 nn4 逐字节相同；4.0.0 旧路径疑似废弃，改走 executeSealed",
+            "模块缓存字节；4/4 与 nn4 相同；4.0.0 已无此点，改走密封（sealed）",
+            "解码字符串；2,102 条，96% 是噪声（类名/异常/URL/SQL）；4.0.0 类名 pw0、方法 y",
             "源码文本；至今 0 条记录",
-            "XR 的共享 RPC 执行器，全部 XR RPC 的 op 与请求/响应",
+            "XR 的共享 RPC 执行器，全部 XR RPC 的 op 与请求/响应；4.0.0 类名 rd、方法 N",
             "XR 的 Mtop 调用",
-            "xlight 插件调用（id=8），广告互动",
-            "XR 的厂商 HTTP 请求（gamesapi2 等）：URL、方法、请求体、请求头",
-            "厂商 HTTP 响应，与 xs1.c 配对",
-            "JS 厂商 HTTP 桥入口，Http.get/post/postForm 的原生入口；xs1.c 的上游，定性 JS 调没调 Http",
+            "xlight 插件调用（id=8），广告互动；4.0.0 候选类名 y24，id=8 映射待真机验证",
+            "XR 的厂商 HTTP 请求（gamesapi2 等）：URL、方法、请求体、请求头；4.0.0 类名 q32",
+            "厂商 HTTP 响应，与 xs1.c 配对；4.0.0 类名 v22",
+            "JS 厂商 HTTP 桥入口，Http.get/post/postForm 的原生入口；xs1.c 的上游，定性 JS 调没调 Http；4.0.0 候选类名 i34，方法名改从参数读",
             "WebView 加载与拦截，只记 URL，不碰 body",
-            "任务触发日志",
+            "任务触发日志；4.0.0 类名 o44",
             "支付宝侧经 OkHttp 的流量，带请求/响应体",
             "小程序 WS 的 JSAPI 调用与回调",
             "小程序 JSAPI 的 request/上传/RPC/mtop 调用参数 + 响应",
             "H5NetworkManager / HttpManager 等，请求/响应体",
             "Unity / Cocos 原生 SDK 的 HTTP 请求/响应体",
-            "WebView 内 fetch / XHR / WebSocket 的请求体 + 响应体"};
+            "WebView 内 fetch / XHR / WebSocket 的请求体 + 响应体",
+            "XR 4.0.0 密封脚本：vo.d 解密后是明文脚本原文，nw4.r 返回解密后 String，executeSealed 是密封执行入口；抓到的记文本（XR脚本分类）"};
+    /** 点所属来源（v2.0.35，设置页来源徽标用），与 HOOK_POINT_KEYS 对齐：
+     * XRadiant = XR 自己的类；支付宝 = 支付宝/系统侧的类。 */
+    public static final String[] HOOK_POINT_SOURCES = {
+            "XRadiant", "XRadiant", "XRadiant", "XRadiant", "XRadiant", "XRadiant",
+            "XRadiant", "支付宝", "XRadiant", "XRadiant", "XRadiant", "XRadiant", "支付宝", "XRadiant",
+            "支付宝", "支付宝", "支付宝", "支付宝", "支付宝", "支付宝", "XRadiant"};
     /** 当前点级判定结果（loadHooksLocked 算好），与 HOOK_POINT_KEYS 对齐。 */
     private static boolean[] hookPoints = HOOK_POINT_DEFAULTS.clone();
     /** 文件里是否写了该点的点键（points 对象里有没有该键）。 */
@@ -1940,7 +1967,7 @@ public final class CaptureStore {
         }
     }
 
-    /** UI 侧读取当前点级勾选：boolean[19]，顺序与 HOOK_POINT_KEYS 一致。 */
+    /** UI 侧读取当前点级勾选：boolean[21]，顺序与 HOOK_POINT_KEYS 一致。 */
     public static boolean[] readHookPointSettings() {
         synchronized (CaptureStore.class) {
             loadHooksLocked();
@@ -1978,6 +2005,16 @@ public final class CaptureStore {
         synchronized (CaptureStore.class) {
             hookPointStates.put(pointKey, new int[]{state, (int) (System.currentTimeMillis() / 1000)});
             hookPointDetails.put(pointKey, detail == null ? "" : detail);
+            writeHookStatusLocked();
+        }
+    }
+
+    /** 心跳（v2.0.35）：hook 进程每 60 秒调一次，只刷新 hook_status.json
+     * 的 updated 时间戳，证明 hook 还活着。UI 侧据此判新鲜度——模块在
+     * LSPosed 里停用后 hook 不跑、心跳停，旧文件里的绿灯再也不会被当成
+     * “已激活”。只重写文件，不改各点状态。 */
+    public static void touchHookStatus() {
+        synchronized (CaptureStore.class) {
             writeHookStatusLocked();
         }
     }
@@ -2118,7 +2155,7 @@ public final class CaptureStore {
 
     /** UI 侧保存勾选：立即写 hooks.json；本进程下次判定立即重读。
      * v2.0.8：兼容入口，内部转调点级实现——按 §4.3 规则 ② 把 7 个大类
-     * 值派生为 19 个点值（大类值 AND tier 默认值），再与大类键一起写入；
+     * 值派生为 21 个点值（大类值 AND tier 默认值），再与大类键一起写入；
      * 第 8 个大类 mini 旧入口没有，写 true（默认开）。 */
     public static void saveHookSettings(boolean[] enabled) {
         synchronized (CaptureStore.class) {
@@ -2150,7 +2187,7 @@ public final class CaptureStore {
     }
 
     /** 调用方已持有 CaptureStore.class 锁。写 hooks.json：8 个大类键 +
-     * points 对象（19 个点键），一次写完。 */
+     * points 对象（21 个点键），一次写完。 */
     private static void writeHooksFileLocked(boolean[] cats, boolean[] pts)
             throws Exception {
         StringBuilder sb = new StringBuilder("{");
@@ -2332,7 +2369,7 @@ public final class CaptureStore {
         return false;
     }
 
-    /** kind → Hook 类别下标；脚本类 kind（js/bin/dis）都算“脚本”。 */
+    /** kind → Hook 类别下标；脚本类 kind（js/bin/dis/xrs）都算“脚本”。 */
     private static int hookIndexForKind(String kind) {
         if ("rpc".equals(kind)) {
             return 0;
@@ -2340,7 +2377,8 @@ public final class CaptureStore {
         if ("mtop".equals(kind)) {
             return 1;
         }
-        if ("js".equals(kind) || "bin".equals(kind) || "dis".equals(kind)) {
+        if ("js".equals(kind) || "bin".equals(kind) || "dis".equals(kind)
+                || "xrs".equals(kind)) {
             return 2;
         }
         if ("http".equals(kind)) {

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v2.0.35：插件状态徽标“已激活”——浅绿底绿字，圆角 pill。 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="#E8F5E9" />
+    <corners android:radius="12dp" />
+</shape>

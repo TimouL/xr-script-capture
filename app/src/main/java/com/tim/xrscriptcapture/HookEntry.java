@@ -152,6 +152,20 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
      * 同一做法，从 XR 自己的 classloader 里按名解析）。 */
     private static final String CLS_C13 = "c13";
     private static final String CLS_DM0 = "dm0";
+    /** XR 4.0.0 混淆新名（v2.0.35，见 hook-check-4.0.0.md）：3.7.6 的类名
+     * 全部改名，方法名大多不变；旧名保留，3.7.6 仍走旧路，双版本兼容。 */
+    private static final String CLS_N44 = "n44";   // 4.0.0 的 qj3
+    private static final String CLS_O44 = "o44";   // 4.0.0 的 rj3
+    private static final String CLS_PW0 = "pw0";   // 4.0.0 的 h25（方法 F→y）
+    private static final String CLS_RD = "rd";     // 4.0.0 的 ob（方法 F→N）
+    private static final String CLS_Y24 = "y24";   // 4.0.0 的 ii3（候选）
+    private static final String CLS_Q32 = "q32";   // 4.0.0 的 xs1
+    private static final String CLS_V22 = "v22";   // 4.0.0 的 es1
+    private static final String CLS_I34 = "i34";   // 4.0.0 的 ri3（候选）
+    /** XR 4.0.0 密封脚本（v2.0.35）：vo.d 是 AES-GCM 解密，nw4.r 是密封加载
+     * 协程（解密后转 UTF-8 String），n44.getSealedModule 是密封模块加载。 */
+    private static final String CLS_VO = "vo";
+    private static final String CLS_NW4 = "nw4";
     /** 系统 WebView（既是现有 H5 类，也是 gr 小程序类的 m_js 通道，见 maybeHookClass）。 */
     private static final String CLS_ANDROID_WEBVIEW = "android.webkit.WebView";
     private static final String CLS_FASTJSON_OBJECT = "com.alibaba.fastjson.JSONObject";
@@ -161,6 +175,9 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
     private static final String[] TARGETS = {
             CLS_P01, CLS_QJ3, CLS_RJ3, CLS_QJS, CLS_H25, CLS_F14, CLS_OB, CLS_II3,
             CLS_XS1, CLS_ES1, CLS_RI3, CLS_NN4, CLS_MTOP_SERVICE,
+            // v2.0.35：XR 4.0.0 混淆新名（与 3.7.6 旧名并存，双版本兼容）。
+            CLS_N44, CLS_O44, CLS_PW0, CLS_RD, CLS_Y24,
+            CLS_Q32, CLS_V22, CLS_I34, CLS_VO, CLS_NW4,
             // v2.0.8：gr 小程序 hook 的 30 个目标类（见 MiniProgramCaptureHook）
             "okhttp3.RealCall",
             "okhttp3.internal.connection.RealCall",
@@ -237,6 +254,31 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         // handleBindApplication，死锁会把主线程卡死（白屏，v2.0.2 已证实）。
         // Mtop hook 只由 scheduleRetry 的后台线程装。
         scheduleRetry(lpparam.classLoader);
+        startHeartbeat();
+    }
+
+    /** 心跳线程（v2.0.35）：每 60 秒刷新一次 hook_status.json 的 updated
+     * 时间戳，证明 hook 还活着。UI 侧据此判新鲜度。daemon 线程，进程退出
+     * 即停；写盘失败不抛（touchHookStatus 内部已吞异常）。 */
+    private static void startHeartbeat() {
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (true) {
+                    try {
+                        Thread.sleep(60000);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
+                    try {
+                        CaptureStore.touchHookStatus();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }, "XRScriptCapture-heartbeat");
+        t.setDaemon(true);
+        t.start();
     }
 
     /** True when this process is Alipay (main or any sub-process). */
@@ -624,19 +666,22 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
      * H5 = 三种 WebView + Nebula client。 */
     private static String categoryForClass(String name) {
         if (CLS_P01.equals(name) || CLS_QJ3.equals(name) || CLS_QJS.equals(name)
-                || CLS_H25.equals(name) || CLS_F14.equals(name) || CLS_NN4.equals(name)) {
+                || CLS_H25.equals(name) || CLS_F14.equals(name) || CLS_NN4.equals(name)
+                || CLS_N44.equals(name) || CLS_PW0.equals(name)
+                || CLS_VO.equals(name) || CLS_NW4.equals(name)) {
             return CaptureStore.HOOK_SCRIPT;
         }
-        if (CLS_RJ3.equals(name)) {
+        if (CLS_RJ3.equals(name) || CLS_O44.equals(name)) {
             return CaptureStore.HOOK_TRIGGER;
         }
-        if (CLS_OB.equals(name)) {
+        if (CLS_OB.equals(name) || CLS_RD.equals(name)) {
             return CaptureStore.HOOK_RPC;
         }
-        if (CLS_II3.equals(name)) {
+        if (CLS_II3.equals(name) || CLS_Y24.equals(name)) {
             return CaptureStore.HOOK_XLIGHT;
         }
-        if (CLS_XS1.equals(name) || CLS_ES1.equals(name) || CLS_RI3.equals(name)) {
+        if (CLS_XS1.equals(name) || CLS_ES1.equals(name) || CLS_RI3.equals(name)
+                || CLS_Q32.equals(name) || CLS_V22.equals(name) || CLS_I34.equals(name)) {
             return CaptureStore.HOOK_HTTP;
         }
         if (isWebViewClass(name) || NEBULA_WEBVIEW_CLIENT_CLASS.equals(name)) {
@@ -651,6 +696,34 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
     private static String pointForClass(String name) {
         if (CLS_NN4.equals(name)) {
             return "nn4";
+        }
+        // v2.0.35：4.0.0 新名映射到同一个点（与 3.7.6 旧名共用开关与状态）。
+        if (CLS_N44.equals(name)) {
+            return "qj3";
+        }
+        if (CLS_O44.equals(name)) {
+            return "rj3";
+        }
+        if (CLS_PW0.equals(name)) {
+            return "h25";
+        }
+        if (CLS_RD.equals(name)) {
+            return "ob";
+        }
+        if (CLS_Y24.equals(name)) {
+            return "ii3";
+        }
+        if (CLS_Q32.equals(name)) {
+            return "xs1";
+        }
+        if (CLS_V22.equals(name)) {
+            return "es1";
+        }
+        if (CLS_I34.equals(name)) {
+            return "ri3";
+        }
+        if (CLS_VO.equals(name) || CLS_NW4.equals(name)) {
+            return "sealed";
         }
         if (CLS_P01.equals(name)) {
             return "p01";
@@ -746,26 +819,48 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                 hookP01(clazz);
             } else if (CLS_QJ3.equals(name)) {
                 hookQj3(clazz);
+            } else if (CLS_N44.equals(name)) {
+                // 4.0.0 的 qj3：getModuleBytecode 同名复用 + 密封模块加载。
+                hookQj3(clazz);
+                hookSealedModule(clazz);
             } else if (CLS_RJ3.equals(name)) {
+                hookRj3(clazz);
+            } else if (CLS_O44.equals(name)) {
                 hookRj3(clazz);
             } else if (CLS_QJS.equals(name)) {
                 hookQuickJS(clazz);
             } else if (CLS_H25.equals(name)) {
                 hookH25(clazz);
+            } else if (CLS_PW0.equals(name)) {
+                hookPw0(clazz);
             } else if (CLS_F14.equals(name)) {
                 hookF14(clazz);
             } else if (CLS_OB.equals(name)) {
                 hookOb(clazz);
+            } else if (CLS_RD.equals(name)) {
+                hookRd(clazz);
             } else if (CLS_II3.equals(name)) {
+                hookIi3(clazz);
+            } else if (CLS_Y24.equals(name)) {
                 hookIi3(clazz);
             } else if (CLS_XS1.equals(name)) {
                 hookXs1(clazz);
+            } else if (CLS_Q32.equals(name)) {
+                hookXs1(clazz);
             } else if (CLS_ES1.equals(name)) {
+                hookEs1(clazz);
+            } else if (CLS_V22.equals(name)) {
                 hookEs1(clazz);
             } else if (CLS_RI3.equals(name)) {
                 hookRi3(clazz);
+            } else if (CLS_I34.equals(name)) {
+                hookI34(clazz);
             } else if (CLS_NN4.equals(name)) {
                 hookNn4(clazz);
+            } else if (CLS_VO.equals(name)) {
+                hookVo(clazz);
+            } else if (CLS_NW4.equals(name)) {
+                hookNw4(clazz);
             } else if (CLS_MTOP_SERVICE.equals(name)) {
                 hookMtopClass(clazz);
             } else if (NEBULA_WEBVIEW_CLIENT_CLASS.equals(name)) {
@@ -898,6 +993,164 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         log("hooked nn4.f (script bytecode decrypt capture)");
     }
 
+    // ---- XR 4.0.0 密封脚本 hook（v2.0.35） ----
+    //
+    // vo.d(vo, vt0, wn4, ow4): byte[] — AES-GCM 密封解密（nw4.r 的唯一调用者）。
+    // 解密产物是脚本原文的 UTF-8 字节（nw4.r 里直接 new String(bytes, UTF_8)），
+    // 不是旧的 QuickJS 字节码。after-hook 里把字节按 UTF-8 转文本，像脚本的
+    // 记 CaptureStore.captureXrScript（kind="xrs"，与旧 .bin 同属“XR脚本”分类）。
+    private static void hookVo(final Class<?> clazz) {
+        ClassLoader loader = clazz.getClassLoader();
+        Class<?> vt0Class;
+        Class<?> wn4Class;
+        Class<?> ow4Class;
+        try {
+            vt0Class = Class.forName("vt0", false, loader);
+            wn4Class = Class.forName("wn4", false, loader);
+            ow4Class = Class.forName("ow4", false, loader);
+        } catch (Throwable t) {
+            log("hook vo.d failed: cannot resolve vt0/wn4/ow4: " + t);
+            hooked.remove(CLS_VO);
+            return;
+        }
+        try {
+            XposedHelpers.findAndHookMethod(clazz, "d", clazz, vt0Class, wn4Class, ow4Class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                byte[] data = (byte[]) param.getResult();
+                                if (data == null || data.length == 0) {
+                                    return;
+                                }
+                                String src = new String(data,
+                                        java.nio.charset.StandardCharsets.UTF_8);
+                                if (!looksLikeScript(src)) {
+                                    return;
+                                }
+                                CaptureStore.captureXrScript("vo.d", "sealed", src);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            log("hooked vo.d (sealed script decrypt capture)");
+        } catch (Throwable t) {
+            log("hook vo.d failed: " + t);
+            hooked.remove(CLS_VO);
+        }
+    }
+
+    // nw4.r：密封加载协程，解密后把脚本原文包进 cd4（字段 h 是 String）返回。
+    // 按名挂（r 的签名是协程形态，不按签名精确匹配，见 hookXs1 的 v2.0.12
+    // 教训）。after-hook 里取 cd4.h，String 即脚本原文，像脚本的记
+    // captureXrScript；h 不是 String（报错分支包的是 bd4）时跳过。
+    private static void hookNw4(final Class<?> clazz) {
+        int n = hookAllMethodsByName(clazz, "r", new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                try {
+                    Object result = param.getResult();
+                    if (result == null) {
+                        return;
+                    }
+                    Object h = null;
+                    try {
+                        h = findField(result.getClass(), "h").get(result);
+                    } catch (Throwable ignored) {
+                    }
+                    if (!(h instanceof String)) {
+                        return;
+                    }
+                    String src = (String) h;
+                    if (!looksLikeScript(src)) {
+                        return;
+                    }
+                    CaptureStore.captureXrScript("nw4.r", "sealed", src);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        if (n > 0) {
+            log("hooked nw4.r (sealed script source capture)");
+        } else {
+            log("hook nw4.r failed: no method named r");
+            hooked.remove(CLS_NW4);
+        }
+    }
+
+    // n44.getSealedModule(String): SealedModuleLoadResult — 密封模块加载。
+    // 只记事件（模块名），不拆返回值结构（SealedModuleLoadResult 的字段形态
+    // 未证实，脚本本身由 vo.d / nw4.r 抓）。与 qj3.getModuleBytecode 同点。
+    private static void hookSealedModule(Class<?> clazz) {
+        try {
+            XposedHelpers.findAndHookMethod(clazz, "getSealedModule", String.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                String name = (String) param.args[0];
+                                CaptureStore.logTrigger("n44.getSealedModule",
+                                        name == null ? "" : name);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            log("hooked n44.getSealedModule");
+        } catch (Throwable t) {
+            log("hook n44.getSealedModule failed: " + t);
+        }
+    }
+
+    // QuickJSContext.executeSealed（v2.0.35，XR 4.0.0 密封执行入口）：
+    // 2 个重载，参数含多个 String（其一为脚本原文）与 2 个 byte[]（密封载荷/
+    // 密钥材料，不是脚本，不记）。before-hook 里扫 String 参数：像脚本的
+    // （够长且含 JS 标记）记 captureXrScript；短的第一个作名字。MD5 去重
+    // 会把与 vo.d / nw4.r 同一份脚本的重复记掉。
+    private static void hookExecuteSealed(Class<?> clazz) {
+        int n = hookAllMethodsByName(clazz, "executeSealed", new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                try {
+                    String name = "sealed";
+                    for (Object arg : param.args) {
+                        if (arg instanceof String) {
+                            String s = (String) arg;
+                            if (s.length() > 0 && s.length() < 80) {
+                                name = s;
+                                break;
+                            }
+                        }
+                    }
+                    for (Object arg : param.args) {
+                        if (arg instanceof String) {
+                            String s = (String) arg;
+                            if (looksLikeScript(s)) {
+                                CaptureStore.captureXrScript("QuickJS.executeSealed", name, s);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        if (n > 0) {
+            log("hooked QuickJS.executeSealed (" + n + " overloads)");
+        } else {
+            log("hook QuickJS.executeSealed failed: no method named executeSealed");
+        }
+    }
+
+    /** 粗判一段文本是不是 JS 源码（vo.d / nw4.r / executeSealed 的入库门槛）：
+     * 长度够、且含 JS 常见标记；解密失败或非脚本内容直接跳过，不记乱码。 */
+    private static boolean looksLikeScript(String s) {
+        if (s == null || s.length() < 100) {
+            return false;
+        }
+        return s.contains("function") || s.contains("=>") || s.contains("require(")
+                || s.contains("import ") || s.contains("export ")
+                || s.contains("var ") || s.contains("const ") || s.contains("let ");
+    }
+
     // rj3.E(rj3, String): trigger that runs a script by name. No bytes here,
     // just record the event so the index shows which scripts were triggered.
     private static void hookRj3(final Class<?> clazz) {
@@ -952,6 +1205,13 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         } else {
             log("hook skipped (disabled in hooks.json): QuickJS.execute [qexec]");
         }
+        // v2.0.35：executeSealed（4.0.0 密封执行入口）与 execute 同属执行路，
+        // qexec 或 sealed 任一开即挂；两个点都开时只挂一次。
+        if (CaptureStore.isHookPointEnabled("qexec")
+                || CaptureStore.isHookPointEnabled("sealed")) {
+            hookExecuteSealed(clazz);
+            anyHooked = true;
+        }
         if (anyHooked) {
             log("hooked QuickJSContext");
         }
@@ -994,6 +1254,25 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                     }
                 });
         log("hooked h25.F");
+    }
+
+    // pw0.y(long): XR 4.0.0 的 h25.F（v2.0.35，解码算法逐行一致）。
+    // 与 hookH25 同款 after-hook，返回值是解码后的字符串。
+    private static void hookPw0(Class<?> clazz) {
+        XposedHelpers.findAndHookMethod(clazz, "y", long.class,
+                new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            String out = (String) param.getResult();
+                            if (out != null && out.length() > 20) {
+                                CaptureStore.captureText("pw0.y", "pw0.y#" + param.args[0], out);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+        log("hooked pw0.y");
     }
 
     // f14.H(String): decode helper, returns a String.
@@ -1078,6 +1357,63 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         } catch (Throwable t) {
             log("hook ob.F failed: " + t);
             hooked.remove(CLS_OB);
+        }
+    }
+
+    // rd.N(rd, ht4, tg4, long, int): String — XR 4.0.0 的 ob.F（v2.0.35）。
+    // 与 hookOb 同款：tg4 请求对象字段 a/b/c 与 jv3 同名同类型，返回值是原始
+    // 响应 JSON。3.7.6 走 ob.F，4.0.0 走 rd.N，两路并存。
+    private static void hookRd(final Class<?> clazz) {
+        ClassLoader loader = clazz.getClassLoader();
+        Class<?> ht4Class;
+        Class<?> tg4Class;
+        try {
+            ht4Class = Class.forName("ht4", false, loader);
+            tg4Class = Class.forName("tg4", false, loader);
+        } catch (Throwable t) {
+            log("hook rd.N failed: cannot resolve ht4/tg4: " + t);
+            hooked.remove(CLS_RD);
+            return;
+        }
+        final java.lang.reflect.Field fieldA;
+        final java.lang.reflect.Field fieldB;
+        final java.lang.reflect.Field fieldC;
+        try {
+            fieldA = tg4Class.getField("a");
+            fieldB = tg4Class.getField("b");
+            fieldC = tg4Class.getField("c");
+        } catch (Throwable t) {
+            log("hook rd.N failed: cannot resolve tg4 fields: " + t);
+            hooked.remove(CLS_RD);
+            return;
+        }
+        try {
+            XposedHelpers.findAndHookMethod(clazz, "N", clazz, ht4Class, tg4Class,
+                    long.class, int.class, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                Object req = param.args[2];
+                                if (req == null) {
+                                    return;
+                                }
+                                String op = (String) fieldA.get(req);
+                                CaptureStore.noteRpcOp(op);
+                                String params = (String) fieldB.get(req);
+                                String meta = (String) fieldC.get(req);
+                                String resp = (String) param.getResult();
+                                if (resp == null || resp.isEmpty()) {
+                                    return;
+                                }
+                                CaptureStore.captureRpc("rd.N", op, params, meta, resp);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            log("hooked rd.N (requestString RPC capture)");
+        } catch (Throwable t) {
+            log("hook rd.N failed: " + t);
+            hooked.remove(CLS_RD);
         }
     }
 
@@ -1290,6 +1626,87 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             log("hook ri3.call failed: " + t);
             hooked.remove(CLS_RI3);
         }
+    }
+
+    // i34.call(Object[])（v2.0.35，XR 4.0.0 的 ri3.call，候选，需真机验证）：
+    // 旧 ri3 的方法码 3~9 映射作废；4.0.0 里 HTTP 入口是 case 8/12，真正的
+    // HTTP 方法在 objArr[0] 里（d44.r 读 objArr[0]=方法、[1]=URL、[2]=请求体、
+    // [3]=查询、[4]=请求头、[5]=布尔）。before 记请求、after 记响应，方法名改
+    // 从 objArr[0] 读；字段 a 仍记下来作诊断（case 号）。
+    private static void hookI34(final Class<?> clazz) {
+        try {
+            XposedHelpers.findAndHookMethod(clazz, "call", Object[].class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                Object[] args = (Object[]) param.args[0];
+                                String methodName = i34MethodName(args);
+                                int disc = ri3Disc(param);
+                                StringBuilder sb = new StringBuilder();
+                                sb.append("case=").append(disc);
+                                if (args != null) {
+                                    for (int i = 0; i < args.length; i++) {
+                                        if (i > 0) sb.append(" | ");
+                                        String s;
+                                        try {
+                                            s = String.valueOf(args[i]);
+                                        } catch (Throwable t) {
+                                            s = "<unprintable>";
+                                        }
+                                        if (s != null && s.length() > 2000) {
+                                            s = s.substring(0, 2000) + "…(truncated)";
+                                        }
+                                        sb.append("arg").append(i).append("=")
+                                                .append(s);
+                                    }
+                                }
+                                CaptureStore.noteRi3Call(disc, methodName, sb.toString());
+                            } catch (Throwable ignored) {
+                            }
+                        }
+
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                Object[] args = (Object[]) param.args[0];
+                                String methodName = i34MethodName(args);
+                                int disc = ri3Disc(param);
+                                String resp;
+                                try {
+                                    Object r = param.getResult();
+                                    resp = r == null ? "<null>" : String.valueOf(r);
+                                } catch (Throwable t) {
+                                    resp = "<unprintable: " + t + ">";
+                                }
+                                if (resp != null && resp.length() > 4000) {
+                                    resp = resp.substring(0, 4000) + "…(truncated)";
+                                }
+                                CaptureStore.noteRi3Response(disc, methodName, resp);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            log("hooked i34.call (JS vendor HTTP bridge capture, 4.0.0 candidate)");
+        } catch (Throwable t) {
+            log("hook i34.call failed: " + t);
+            hooked.remove(CLS_I34);
+        }
+    }
+
+    /** i34.call 的 HTTP 方法名：objArr[0] 是方法字符串（4.0.0 d44.r 的读法）；
+     * 不是字符串时回落到 case 号。 */
+    private static String i34MethodName(Object[] args) {
+        try {
+            if (args != null && args.length > 0 && args[0] instanceof String) {
+                String m = (String) args[0];
+                if (m != null && !m.isEmpty()) {
+                    return m;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return "id_?";
     }
 
     /** ri3.call 的方法区分码（this.a 字段）。 */

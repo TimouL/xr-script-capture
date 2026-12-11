@@ -86,9 +86,10 @@ public class MainActivity extends Activity {
     private TextView statusStripState;
     private TextView statusDot;
     private String diagText = "";
-    /** v2.0.29：顶栏插件激活状态圆点 + 抓包开始/暂停开关。 */
-    private android.widget.ImageView pluginStatusDot;
+    /** v2.0.35：顶栏插件激活状态文字徽标 + 抓包开始/暂停开关 + 重启按钮。 */
+    private android.widget.TextView pluginStatusBadge;
     private android.widget.ImageButton captureToggleBtn;
+    private android.widget.ImageButton restartAlipayBtn;
     private ListView listView;
     /** 已加载的条目（累积；“加载更多”时追加；已按当前筛选查过库）。 */
     private final List<Entry> entries = new ArrayList<>();
@@ -257,8 +258,8 @@ public class MainActivity extends Activity {
         }
         setContentView(R.layout.activity_main);
 
-        // v2.0.18：标题只留名字，版本号放顶栏右侧的版本角标（version_chip），
-        // 有新版时角标变红字“· 有新版”。
+        // v2.0.18：标题只留名字，版本号放版本角标（version_chip），
+        // v2.0.35：角标紧跟标题放左边，有新版时角标变红字“· 有新版”。
         try {
             android.widget.TextView titleView = findViewById(R.id.title_text);
             if (titleView != null) {
@@ -275,12 +276,14 @@ public class MainActivity extends Activity {
 
         // 顶栏（v2.0.7）：重启支付宝 + 设置页入口。
         // v2.0.9：重启先弹确认框，确认后才执行（电源图标 + 确认框，不再像刷新）。
-        findViewById(R.id.btn_restart_alipay).setOnClickListener(new View.OnClickListener() {
+        restartAlipayBtn = findViewById(R.id.btn_restart_alipay);
+        restartAlipayBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 confirmRestartAlipay();
             }
         });
+        setRestartAlipayIcon();
         findViewById(R.id.btn_settings).setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -288,9 +291,9 @@ public class MainActivity extends Activity {
             }
         });
 
-        // v2.0.29：插件激活状态圆点（点一下开诊断面板，看各 Hook 点的灯）。
-        pluginStatusDot = findViewById(R.id.plugin_status_dot);
-        pluginStatusDot.setOnClickListener(new View.OnClickListener() {
+        // v2.0.35：插件激活状态文字徽标（点一下开诊断面板，看各 Hook 点的灯）。
+        pluginStatusBadge = findViewById(R.id.plugin_status_badge);
+        pluginStatusBadge.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 showDiagnosticsDialog();
@@ -480,10 +483,10 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         reload();
-        // v2.0.29：顶栏开关与插件圆点每次回到主页都按最新状态刷新
-        //（开关可能在设置页改过定时，圆点随 hook 状态变）。
+        // v2.0.29：顶栏开关与插件徽标每次回到主页都按最新状态刷新
+        //（开关可能在设置页改过定时，徽标随 hook 状态变）。
         updateCaptureToggle();
-        updatePluginStatusDot();
+        updatePluginStatusBadge();
         // v2.0.31：回前台读最后一笔安装终态（错过广播时兜底），刷横幅。
         String last = AppUpdateInstaller.getLastUiResult(this);
         if (last != null && updateBannerText != null && hasUpdate) {
@@ -1146,8 +1149,9 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** v2.0.29：顶栏抓包开关的图标与底色。抓的时候绿底暂停图标（点一下暂停），
-     * 停了灰底开始图标（点一下恢复）。状态读 capture_settings.json 的 paused。 */
+    /** v2.0.35：顶栏抓包开关的图标颜色。无边框按钮（与设置图标同高同风格），
+     * 抓的时候绿字暂停图标（点一下暂停），停了灰字开始图标（点一下恢复）。
+     * 状态读 capture_settings.json 的 paused。 */
     private void updateCaptureToggle() {
         if (captureToggleBtn == null) {
             return;
@@ -1155,26 +1159,78 @@ public class MainActivity extends Activity {
         boolean paused = CaptureStore.isPaused();
         captureToggleBtn.setImageResource(paused ? R.drawable.ic_play : R.drawable.ic_pause);
         captureToggleBtn.setContentDescription(paused ? "开始抓包" : "暂停抓包");
-        int bg = paused ? 0xFFE0E0E0 : 0xFFC8E6C9;
+        captureToggleBtn.setColorFilter(paused ? 0xFF9E9E9E : 0xFF1A9E54);
+    }
+
+    /** v2.0.35：重启支付宝按钮用支付宝自己的图标（像 mod 首页那样），取不到
+     * 时回落到原来的电源图标。图标裁圆、缩到 24dp，与设置图标同高。 */
+    private void setRestartAlipayIcon() {
+        if (restartAlipayBtn == null) {
+            return;
+        }
         try {
-            captureToggleBtn.setBackgroundTintList(
-                    android.content.res.ColorStateList.valueOf(bg));
+            android.graphics.drawable.Drawable d = getPackageManager()
+                    .getApplicationIcon("com.eg.android.AlipayGphone");
+            android.graphics.Bitmap bmp = circularIconBitmap(d, 24);
+            if (bmp != null) {
+                restartAlipayBtn.setImageBitmap(bmp);
+                return;
+            }
         } catch (Throwable ignored) {
+        }
+        restartAlipayBtn.setImageResource(R.drawable.ic_restart);
+    }
+
+    /** 把任意 Drawable 画进指定 dp 尺寸的圆形 Bitmap（取不到尺寸时回落 96px）。 */
+    private android.graphics.Bitmap circularIconBitmap(
+            android.graphics.drawable.Drawable d, int sizeDp) {
+        try {
+            int sizePx = (int) (sizeDp * getResources().getDisplayMetrics().density + 0.5f);
+            if (sizePx <= 0) {
+                sizePx = 96;
+            }
+            int w = d.getIntrinsicWidth() > 0 ? d.getIntrinsicWidth() : sizePx;
+            int h = d.getIntrinsicHeight() > 0 ? d.getIntrinsicHeight() : sizePx;
+            android.graphics.Bitmap src = android.graphics.Bitmap.createBitmap(
+                    w, h, android.graphics.Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas c = new android.graphics.Canvas(src);
+            d.setBounds(0, 0, w, h);
+            d.draw(c);
+            android.graphics.Bitmap scaled = android.graphics.Bitmap.createScaledBitmap(
+                    src, sizePx, sizePx, true);
+            android.graphics.Bitmap out = android.graphics.Bitmap.createBitmap(
+                    sizePx, sizePx, android.graphics.Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas oc = new android.graphics.Canvas(out);
+            android.graphics.Paint p = new android.graphics.Paint(
+                    android.graphics.Paint.ANTI_ALIAS_FLAG);
+            oc.drawCircle(sizePx / 2f, sizePx / 2f, sizePx / 2f, p);
+            p.setXfermode(new android.graphics.PorterDuffXfermode(
+                    android.graphics.PorterDuff.Mode.SRC_IN));
+            oc.drawBitmap(scaled, 0, 0, p);
+            return out;
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 
-    /** v2.0.29：顶栏插件激活状态圆点。读 hook_status.json：有绿灯=hook 在跑（绿），
-     * 文件有了但还没绿灯=已加载、等跑起来（黄），没文件=还没加载（灰）。 */
-    private void updatePluginStatusDot() {
-        if (pluginStatusDot == null) {
+    /** v2.0.35：顶栏插件激活状态文字徽标，代替原来的圆点。读 hook_status.json：
+     * 心跳新鲜（updated 在 10 分钟内）且有绿灯=已激活（绿）；心跳新鲜但还没
+     * 绿灯=待启动（黄）；没文件或心跳过期=未激活（灰）——模块在 LSPosed 里停用
+     * 后 hook 不跑、心跳停，旧文件里的绿灯再也不会被当成“已激活”。 */
+    private void updatePluginStatusBadge() {
+        if (pluginStatusBadge == null) {
             return;
         }
-        int color = 0xFF9E9E9E; // 灰：还没加载
-        String stateText = "插件未加载";
+        String stateText = "未激活";
+        int bgRes = R.drawable.badge_status_grey_bg;
+        int textColor = 0xFF757575;
         String json = CaptureStore.readHookStatusJson();
         if (json != null && !json.isEmpty()) {
             try {
                 org.json.JSONObject root = new org.json.JSONObject(json);
+                long updated = root.optLong("updated", 0);
+                boolean fresh = updated > 0
+                        && System.currentTimeMillis() - updated < 10 * 60 * 1000L;
                 org.json.JSONObject points = root.optJSONObject("points");
                 boolean anyGreen = false;
                 if (points != null) {
@@ -1189,18 +1245,22 @@ public class MainActivity extends Activity {
                         }
                     }
                 }
-                if (anyGreen) {
-                    color = 0xFF1A9E54; // 绿：hook 在跑
-                    stateText = "插件已激活";
-                } else {
-                    color = 0xFFF9A825; // 黄：已加载但还没跑起来
-                    stateText = "插件已加载，hook 还没跑起来";
+                if (fresh && anyGreen) {
+                    stateText = "已激活";
+                    bgRes = R.drawable.badge_status_green_bg;
+                    textColor = 0xFF1A9E54;
+                } else if (fresh) {
+                    stateText = "待启动";
+                    bgRes = R.drawable.badge_status_yellow_bg;
+                    textColor = 0xFFF9A825;
                 }
             } catch (Throwable ignored) {
             }
         }
-        pluginStatusDot.setColorFilter(color);
-        pluginStatusDot.setContentDescription(stateText);
+        pluginStatusBadge.setText(stateText);
+        pluginStatusBadge.setBackgroundResource(bgRes);
+        pluginStatusBadge.setTextColor(textColor);
+        pluginStatusBadge.setContentDescription(stateText);
     }
 
     /** 把 text 里第一次出现的 piece 加粗。 */
@@ -1216,7 +1276,7 @@ public class MainActivity extends Activity {
                 i, i + piece.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
     }
 
-    /** 预览稿：快捷筛选是分类文字（全部/脚本/字节码/RPC/Mtop/HTTP/小程序…），
+    /** 预览稿：快捷筛选是分类文字（全部/脚本/XR脚本/RPC/Mtop/HTTP/小程序…），
      * 只有选中的有浅蓝药丸底，其他是纯文字；横向滚动单行，不折行。
      * 单选：点一下按该分类过滤，再点取消（回到全部）。
      * 条数为 0 的分类不显示；“全部”恒显示。 */
@@ -1228,28 +1288,54 @@ public class MainActivity extends Activity {
         addCategoryChip(null, "全部");
         if (kindCounts != null) {
             for (String kind : TYPE_ORDER) {
-                // .bin 是用户点名要常驻的筛选（重要）：不管当前有没有条目都显示，
+                // XR脚本是用户点名要常驻的筛选（重要）：不管当前有没有条目都显示，
                 // 其余分类仍按“有条目才显示”。
                 if ("bin".equals(kind)) {
-                    addCategoryChip(kind, categoryName(kind));
+                    addCategoryChip(xrScriptKinds(), categoryName(kind));
                     continue;
                 }
                 Integer n = kindCounts.get(kind);
                 if (n == null || n.intValue() <= 0) {
                     continue;
                 }
-                addCategoryChip(kind, categoryName(kind));
+                addCategoryChip(java.util.Collections.singleton(kind), categoryName(kind));
             }
         }
     }
 
-    /** 分类显示名（原预览稿的叫法；用户点名：bin 就叫“.bin”）。 */
+    /** “XR脚本”分类含两种 kind：旧 .bin（kind="bin"）与新密封明文脚本
+     *（kind="xrs"）。筛选、清空、计数三处都按这个展开，别只算一种。 */
+    private static java.util.Set<String> xrScriptKinds() {
+        java.util.Set<String> s = new java.util.HashSet<>();
+        s.add("bin");
+        s.add("xrs");
+        return s;
+    }
+
+    /** kindCounts 里 XR脚本的条数（bin + xrs 两项之和）。 */
+    private static int xrScriptCount(java.util.Map<String, Integer> counts) {
+        if (counts == null) {
+            return 0;
+        }
+        int n = 0;
+        Integer b = counts.get("bin");
+        Integer x = counts.get("xrs");
+        if (b != null) {
+            n += b.intValue();
+        }
+        if (x != null) {
+            n += x.intValue();
+        }
+        return n;
+    }
+
+    /** 分类显示名（v2.0.35：旧 .bin 与新密封明文脚本同属“XR脚本”分类）。 */
     private static String categoryName(String kind) {
         if ("js".equals(kind)) {
             return "脚本";
         }
-        if ("bin".equals(kind)) {
-            return ".bin";
+        if ("bin".equals(kind) || "xrs".equals(kind)) {
+            return "XR脚本";
         }
         if ("rpc".equals(kind)) {
             return "RPC";
@@ -1266,17 +1352,17 @@ public class MainActivity extends Activity {
         return kind;
     }
 
-    /** 一个分类文字：选中（kind==null 表全部且未选类型，或 selType 只有该 kind）
-     * 时浅蓝药丸底 + 深色字，否则透明底 + 深灰字。 */
-    private void addCategoryChip(final String kind, String label) {
+    /** 一个分类文字：选中（kinds==null 表全部且未选类型，或 selType 恰好等于
+     * 该分类的 kind 集）时浅蓝药丸底 + 深色字，否则透明底 + 深灰字。 */
+    private void addCategoryChip(final java.util.Set<String> kinds, String label) {
         final TextView tv = new TextView(this);
         tv.setText(label);
         tv.setTextSize(14);
         int padH = (int) (14 * getResources().getDisplayMetrics().density);
         int padV = (int) (7 * getResources().getDisplayMetrics().density);
         tv.setPadding(padH, padV, padH, padV);
-        boolean selected = kind == null ? selType.isEmpty()
-                : (selType.size() == 1 && selType.contains(kind));
+        boolean selected = kinds == null ? selType.isEmpty()
+                : selType.equals(kinds);
         if (selected) {
             tv.setBackgroundResource(R.drawable.chip_selected_bg);
             tv.setTextColor(0xFF212121);
@@ -1295,13 +1381,13 @@ public class MainActivity extends Activity {
         tv.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (kind == null) {
+                if (kinds == null) {
                     selType.clear();
-                } else if (selType.size() == 1 && selType.contains(kind)) {
+                } else if (selType.equals(kinds)) {
                     selType.clear();
                 } else {
                     selType.clear();
-                    selType.add(kind);
+                    selType.addAll(kinds);
                 }
                 reload();
             }
@@ -2093,13 +2179,13 @@ public class MainActivity extends Activity {
      * (b) 初始加载只从索引尾部（最新）读前 2,000 条（loadAll 时全读），
      * 尾部倒序读入天然 newest-first；HTTP/小程序计数按全索引行计
      * （截断时也不少算）。 */
-    /** 清空对话框：分类与快捷筛选同一套动态生成（TYPE_ORDER + kindCounts，.bin 常驻），勾选要删的类型，默认全选。 */
+    /** 清空对话框：分类与快捷筛选同一套动态生成（TYPE_ORDER + kindCounts，XR脚本常驻），勾选要删的类型，默认全选。 */
     private void showClearDialog() {
         final List<String> kinds = new ArrayList<>();
         final List<String> labels = new ArrayList<>();
         if (kindCounts != null) {
             for (String kind : TYPE_ORDER) {
-                // 与 buildKindChips 同一套规则：.bin 不管有没有条目都显示，其余有条目才显示。
+                // 与 buildKindChips 同一套规则：XR脚本不管有没有条目都显示，其余有条目才显示。
                 if (!"bin".equals(kind)) {
                     Integer n = kindCounts.get(kind);
                     if (n == null || n.intValue() <= 0) {
@@ -2133,7 +2219,12 @@ public class MainActivity extends Activity {
                         Set<String> selected = new HashSet<>();
                         for (int i = 0; i < kinds.size(); i++) {
                             if (checked[i]) {
-                                selected.add(kinds.get(i));
+                                // XR脚本勾上时 bin 与 xrs 一起删。
+                                if ("bin".equals(kinds.get(i))) {
+                                    selected.addAll(xrScriptKinds());
+                                } else {
+                                    selected.add(kinds.get(i));
+                                }
                             }
                         }
                         if (selected.isEmpty()) {
@@ -2151,6 +2242,9 @@ public class MainActivity extends Activity {
 
     private String labelForClear(String kind) {
         Integer n = kindCounts != null ? kindCounts.get(kind) : null;
+        if ("bin".equals(kind)) {
+            n = xrScriptCount(kindCounts);
+        }
         String name = categoryName(kind);
         return n == null ? name : name + "（" + n.intValue() + " 条）";
     }
