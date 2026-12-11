@@ -105,6 +105,12 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  * CaptureStore.isHookPointEnabled），categoryForClass 保留只用于重试汇总
  * 排除已关类别；QuickJS 一类两点（qexec/qce）按方法守门；hookNn4 上方
  * execute 相关的旧注释已按实测改写（见 v2.0.8-spec §2.1）。
+ *
+ * v2.0.42: 密封脚本补抓三处——① executeSealed 的两个 byte[]（ciphertext/iv）
+ * 落盘（此前只扫 String，主路密文一份没抓）；② performSealedHandshake 结果
+ * 的 getKemCiphertext/getSignKey 与 encKey 一起按 session 归档（会话级 key
+ * 动态变，三材料成套）；③ bindSealedSession(String) 时序锚点记 session→时间。
+ * 均归 sealed 点，只读不改 XR 行为。
  */
 public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
@@ -857,6 +863,10 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                 // 分支——CLS_QJS 就是 QuickJSContext，同一个类，先匹配者胜，
                 // 另起分支永远轮不到（2.0.40 的教训，见 183 行）。
                 hookPerformSealedHandshake(clazz);
+                // v2.0.42：会话绑定时序锚点（public static native bindSealedSession(String)，
+                // hc.java:57 有调用实证）。记一行 sessionId→时间，解密器据此判断
+                // key/密文属于哪个会话、是否过期（native 有 SEALED_SESSION_EXPIRED）。
+                hookBindSealedSession(clazz);
             } else if (CLS_H25.equals(name)) {
                 hookH25(clazz);
             } else if (CLS_PW0.equals(name)) {
@@ -1433,7 +1443,10 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
      * getEncKey()（KEM 会话密钥，native executeSealed 解密封包用的钥匙，未必等于
      * mw4.b 的 wn4.e），存 sealed/keys/kem-<session>.key。第一个 String 参数当
      * session 名（若不是 String 则记 unknown，解密器按时间/全试配对）；密钥只落盘，
-     * 不进 index、不进日志（日志只记长度）。 */
+     * 不进 index、不进日志（日志只记长度）。
+     * v2.0.42：结果类三个数组（getEncKey/getKemCiphertext/getSignKey）全存——
+     * KemCiphertext 配本地私钥可解 encKey，SignKey 供验签；会话级 key 会动态变，
+     * 三个一起按 session 归档，解密器才能整套配对。 */
     private static void hookPerformSealedHandshake(final Class<?> clazz) {
         // sealed 点守门（与 hookQuickJS 内 executeSealed 同款做法）；类级 hooked
         // 状态归 CLS_QJS 分支管，这里失败只记日志，不动 hooked 集合。
@@ -1451,10 +1464,20 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                                     .equals(result.getClass().getName())) {
                         return;
                     }
-                    byte[] encKey = null;
+                    byte[] encKey = null, kemCiphertext = null, signKey = null;
                     try {
                         Object k = XposedHelpers.callMethod(result, "getEncKey");
                         encKey = k instanceof byte[] ? (byte[]) k : null;
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        Object k = XposedHelpers.callMethod(result, "getKemCiphertext");
+                        kemCiphertext = k instanceof byte[] ? (byte[]) k : null;
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        Object k = XposedHelpers.callMethod(result, "getSignKey");
+                        signKey = k instanceof byte[] ? (byte[]) k : null;
                     } catch (Throwable ignored) {
                     }
                     if (encKey == null || encKey.length == 0) {
@@ -1468,14 +1491,45 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                     } catch (Throwable ignored) {
                     }
                     CaptureStore.saveSealedKemKey(session, encKey);
+                    // v2.0.42：KEM 密文与签名密钥一并落盘（与 encKey 同前缀配对；
+                    // 可能为空，落盘方法自行跳过）。
+                    CaptureStore.saveSealedKemMaterials(session, encKey,
+                            kemCiphertext, signKey);
                 } catch (Throwable ignored) {
                 }
             }
         });
         if (n > 0) {
-            log("hooked QuickJSContext.performSealedHandshake (sealed KEM encKey capture)");
+            log("hooked QuickJSContext.performSealedHandshake (sealed KEM materials capture)");
         } else {
             log("hook performSealedHandshake failed: no such method");
+        }
+    }
+
+    /** v2.0.42：QuickJSContext.bindSealedSession(String) 时序锚点。public static
+     * native，hc.java:57 有调用实证。只读记一行 sessionId→时间到 sealed/session-bind.jsonl，
+     * 供解密器判断某份 key/密文属于哪个会话、是否过期。受 sealed 点守门。 */
+    private static void hookBindSealedSession(final Class<?> clazz) {
+        if (!CaptureStore.isHookPointEnabled("sealed")) {
+            return;
+        }
+        try {
+            XposedHelpers.findAndHookMethod(clazz, "bindSealedSession", String.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                Object a0 = param.args != null && param.args.length > 0
+                                        ? param.args[0] : null;
+                                String session = a0 instanceof String ? (String) a0 : null;
+                                CaptureStore.noteSealedSessionBind(session);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+            log("hooked QuickJSContext.bindSealedSession (sealed session bind timeline)");
+        } catch (Throwable t) {
+            log("hook bindSealedSession failed: " + t);
         }
     }
 
@@ -1569,6 +1623,60 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                             }
                         }
                     }
+                    // v2.0.42：主任务脚本的密文/IV 就在这两个 byte[] 参数里——
+                    // dex 实证 wm4.java:407 executeSealed(schema, sessionId, hostId,
+                    // taskId, taskRev, formatId, ciphertextBytes, ivBytes)，最后两个
+                    // byte[] 分别是密文与 IV（wm4.java:391/394 Base64 解码而来）。
+                    // 2.0.35 的 hook 只扫 String 找源码，byte[] 一个没碰，主路密文
+                    // 因此一份都没落盘（模块路 n44.getSealedModule 反而存了）。
+                    // 这里按参数顺序取最后两个 byte[]：第一个密文、第二个 IV；
+                    // 从 String 参数里认 session/task/rev/format 做文件名（认不出就
+                    // 用 unknown 兜底，离线解密器仍按内容试密钥）。
+                    byte[] cipher = null;
+                    byte[] iv = null;
+                    if (param.args != null) {
+                        java.util.List<byte[]> blobs = new java.util.ArrayList<>();
+                        for (Object arg : param.args) {
+                            if (arg instanceof byte[]) {
+                                blobs.add((byte[]) arg);
+                            }
+                        }
+                        if (blobs.size() >= 2) {
+                            cipher = blobs.get(blobs.size() - 2);
+                            iv = blobs.get(blobs.size() - 1);
+                        } else if (blobs.size() == 1) {
+                            cipher = blobs.get(0);
+                        }
+                    }
+                    String sessionId = null, taskId = null, taskRev = null, formatId = null;
+                    String[] strs = new String[0];
+                    if (param.args != null) {
+                        java.util.List<String> ss = new java.util.ArrayList<>();
+                        for (Object arg : param.args) {
+                            if (arg instanceof String) {
+                                ss.add((String) arg);
+                            }
+                        }
+                        strs = ss.toArray(new String[0]);
+                    }
+                    // 已知顺序：strs[0]=sessionId, [1]=hostId, [2]=taskId,
+                    // [3]=taskRevision, [4]=formatId（wm4 的 5 个 String）。
+                    if (strs.length >= 1) {
+                        sessionId = strs[0];
+                    }
+                    if (strs.length >= 3) {
+                        taskId = strs[2];
+                    }
+                    if (strs.length >= 4) {
+                        taskRev = strs[3];
+                    }
+                    if (strs.length >= 5) {
+                        formatId = strs[4];
+                    }
+                    String label = (taskId != null && !taskId.isEmpty()) ? taskId
+                            : (sessionId != null && !sessionId.isEmpty() ? sessionId : "main");
+                    CaptureStore.saveSealedCipher("executeSealed-" + label, taskId,
+                            taskRev, sessionId, cipher, iv, formatId);
                 } catch (Throwable ignored) {
                 }
             }

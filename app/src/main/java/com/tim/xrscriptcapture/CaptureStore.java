@@ -962,6 +962,59 @@ public final class CaptureStore {
         enqueueWrite(keyFile, key, indexBytes);
     }
 
+    /** v2.0.42：KEM 握手的另两个材料——kemCiphertext（KEM 密文）与 signKey（签名密钥）。
+     * 与 encKey 同一 session 归档到 sealed/keys/kem-<session>.kem / .sign。
+     * 会话级 key 动态变，三个材料必须成套按 session 落盘，解密器才能配对。
+     * 文件名算法与 saveSealedKemKey 完全一致（session 空时用 encKey 的 md5 前 8），
+     * 保证 .key/.kem/.sign 三份前缀相同、能配对。材料原文只落文件、不进 index/日志；
+     * 空数组跳过。 */
+    public static void saveSealedKemMaterials(String sessionId, byte[] encKey,
+                                              byte[] kemCiphertext, byte[] signKey) {
+        if (!isWithinWindow() || encKey == null || encKey.length == 0) {
+            return;
+        }
+        String fileName;
+        try {
+            fileName = "kem-" + ((sessionId == null || sessionId.isEmpty())
+                    ? md5Hex(encKey).substring(0, 8)
+                    : safeFilePart(sessionId));
+        } catch (Throwable ignored) {
+            fileName = "kem-unknown";
+        }
+        writeSealedKeyFile(fileName + ".kem", kemCiphertext);
+        writeSealedKeyFile(fileName + ".sign", signKey);
+    }
+
+    /** 写一份 sealed 密钥类材料到 sealed/keys/（v2.0.42，KEM 材料共用）。
+     * 原文只落盘、不进 index/日志，走 enqueueWrite 异步（与 saveSealedKemKey 一致）；
+     * 空或容量不足时跳过。 */
+    private static void writeSealedKeyFile(String name, byte[] data) {
+        if (data == null || data.length == 0 || !isWithinWindow()) {
+            return;
+        }
+        synchronized (CaptureStore.class) {
+            try {
+                if (!hasCapacity(data.length + 256)) {
+                    onCapacityHit();
+                    return;
+                }
+                dirBytes += data.length;
+            } catch (Throwable t) {
+                HookEntry.log("writeSealedKeyFile failed: " + t);
+                return;
+            }
+        }
+        try {
+            File dir = new File(DIR, "sealed/keys");
+            if (!dir.exists()) {
+                dir.mkdirs();
+            }
+            enqueueWrite(new File(dir, name), data, null);
+        } catch (Throwable t) {
+            HookEntry.log("writeSealedKeyFile enqueue failed: " + t);
+        }
+    }
+
     /** 存一条密封 AAD 上下文（v2.0.39）：追加到 sealed/contexts.jsonl，每行一次 mw4.b 握手。
      * vo.d 的 GCM AAD（dex 实证）= "XRADIANT-RESPONSE-V2\n" + wn4.a + "\n" + ow4.c
      * + "\n" + vt0.responseNonce + "\n" + vt0.responseTimestamp + "\n" + ow4.a + "\n" + ow4.b
@@ -1046,6 +1099,40 @@ public final class CaptureStore {
             }
         } catch (Throwable t) {
             HookEntry.log("noteSealedVt0 failed: " + t);
+        }
+    }
+
+    /** v2.0.42：记一条会话绑定时序（QuickJSContext.bindSealedSession(String)）。
+     * 追加到 sealed/session-bind.jsonl，每行 {observedAt, sessionId}。解密器据此
+     * 判断某份 key/密文属于哪个会话、是否过期。 */
+    public static void noteSealedSessionBind(String sessionId) {
+        if (!isWithinWindow()) {
+            return;
+        }
+        try {
+            String json = "{\"observedAt\":" + System.currentTimeMillis()
+                    + ",\"sessionId\":\"" + esc(sessionId == null ? "" : sessionId) + "\"}\n";
+            byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+            synchronized (CaptureStore.class) {
+                if (!hasCapacity(bytes.length + 256)) {
+                    onCapacityHit();
+                    return;
+                }
+                dirBytes += bytes.length;
+                try {
+                    File dir = new File(DIR, "sealed");
+                    if (!dir.exists()) {
+                        dir.mkdirs();
+                    }
+                    try (FileOutputStream out = new FileOutputStream(
+                            new File(dir, "session-bind.jsonl"), true)) {
+                        out.write(bytes);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable t) {
+            HookEntry.log("noteSealedSessionBind failed: " + t);
         }
     }
 
