@@ -177,10 +177,11 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
     /** v2.0.39：d52.g(wc4) 返回 vt0（密封响应信封），d() 是 responseNonce、
      * e() 是 responseTimestamp，两项都进 vo.d 的 GCM AAD。 */
     private static final String CLS_D52 = "d52";
-    /** v2.0.40：QuickJSContext.performSealedHandshake 是公开 Java 方法，
-     * 返回 SealedKemHandshakeResult，getEncKey() 是 KEM 会话密钥
-     *（native executeSealed 解密封包用的钥匙，未必等于 mw4.b 的 wn4.e）。 */
-    private static final String CLS_QJSCTX = "com.whl.quickjs.wrapper.QuickJSContext";
+    /** v2.0.40 教训（2.0.41 修）：不要给 QuickJSContext 另起常量——CLS_QJS
+     *（117 行）早就是这个类。另起 CLS_QJSCTX 与它同串，maybeHookClass 里
+     * CLS_QJS 分支先匹配，KEM hook 的分支成死代码（2.0.40 真机实证：d52.g
+     * 密文都存了，kem 钥匙一个没有，status.log 里连一行 performSealedHandshake
+     * 都没有）。KEM hook 直接挂在 CLS_QJS 分支里，见 854 行。 */
     /** 最近一次 r86.w 预取结果的 code（v2.0.38，强制冷 miss 的健康门：
      * 只有最近一次预取成功（200）时才逼，避免传输正断时多害一次执行）。 */
     private static volatile int sLastSealedFetchCode = -1;
@@ -196,7 +197,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             // v2.0.35：XR 4.0.0 混淆新名（与 3.7.6 旧名并存，双版本兼容）。
             CLS_N44, CLS_O44, CLS_PW0, CLS_RD, CLS_Y24,
             CLS_Q32, CLS_V22, CLS_I34, CLS_VO, CLS_NW4, CLS_R86,
-            CLS_QJS3, CLS_MW4, CLS_D52, CLS_QJSCTX,
+            CLS_QJS3, CLS_MW4, CLS_D52,
             // v2.0.8：gr 小程序 hook 的 30 个目标类（见 MiniProgramCaptureHook）
             "okhttp3.RealCall",
             "okhttp3.internal.connection.RealCall",
@@ -742,8 +743,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             return "ri3";
         }
         if (CLS_VO.equals(name) || CLS_NW4.equals(name) || CLS_R86.equals(name)
-                || CLS_QJS3.equals(name) || CLS_MW4.equals(name) || CLS_D52.equals(name)
-                || CLS_QJSCTX.equals(name)) {
+                || CLS_QJS3.equals(name) || CLS_MW4.equals(name) || CLS_D52.equals(name)) {
             return "sealed";
         }
         if (CLS_P01.equals(name)) {
@@ -853,6 +853,10 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                 hookRj3(clazz);
             } else if (CLS_QJS.equals(name)) {
                 hookQuickJS(clazz);
+                // v2.0.40/2.0.41：KEM 握手 hook 也挂在这里。不要另起 else-if
+                // 分支——CLS_QJS 就是 QuickJSContext，同一个类，先匹配者胜，
+                // 另起分支永远轮不到（2.0.40 的教训，见 183 行）。
+                hookPerformSealedHandshake(clazz);
             } else if (CLS_H25.equals(name)) {
                 hookH25(clazz);
             } else if (CLS_PW0.equals(name)) {
@@ -893,9 +897,6 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             } else if (CLS_D52.equals(name)) {
                 // v2.0.39：d52.g 密封响应信封（nonce + 时间戳，供离线解密拼 AAD）。
                 hookD52(clazz);
-            } else if (CLS_QJSCTX.equals(name)) {
-                // v2.0.40：performSealedHandshake KEM 会话密钥备份（native 解密用）。
-                hookPerformSealedHandshake(clazz);
             } else if (CLS_MTOP_SERVICE.equals(name)) {
                 hookMtopClass(clazz);
             } else if (NEBULA_WEBVIEW_CLIENT_CLASS.equals(name)) {
@@ -1434,6 +1435,12 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
      * session 名（若不是 String 则记 unknown，解密器按时间/全试配对）；密钥只落盘，
      * 不进 index、不进日志（日志只记长度）。 */
     private static void hookPerformSealedHandshake(final Class<?> clazz) {
+        // sealed 点守门（与 hookQuickJS 内 executeSealed 同款做法）；类级 hooked
+        // 状态归 CLS_QJS 分支管，这里失败只记日志，不动 hooked 集合。
+        if (!CaptureStore.isHookPointEnabled("sealed")) {
+            log("hook skipped (disabled in hooks.json): QuickJSContext.performSealedHandshake [sealed]");
+            return;
+        }
         int n = hookAllMethodsByName(clazz, "performSealedHandshake", new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
@@ -1469,7 +1476,6 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             log("hooked QuickJSContext.performSealedHandshake (sealed KEM encKey capture)");
         } else {
             log("hook performSealedHandshake failed: no such method");
-            hooked.remove(CLS_QJSCTX);
         }
     }
 
