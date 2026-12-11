@@ -622,6 +622,14 @@ public final class CaptureStore {
     public static void noteSealedModuleResult(String module, String kind, String reason,
                                               String taskId, String taskRevision,
                                               String sessionId, int cipherLen, int ivLen) {
+        noteSealedModuleResult("n44.getSealedModule", module, kind, reason,
+                taskId, taskRevision, sessionId, cipherLen, ivLen);
+    }
+
+    /** v2.0.38：n44 与 QuickJSContext$3 共用，hook 标签由调用方传入。 */
+    public static void noteSealedModuleResult(String hookLabel, String module, String kind,
+                                              String reason, String taskId, String taskRevision,
+                                              String sessionId, int cipherLen, int ivLen) {
         StringBuilder name = new StringBuilder();
         name.append(module == null ? "" : module);
         name.append(" kind=").append(kind == null ? "?" : kind);
@@ -646,7 +654,7 @@ public final class CaptureStore {
         if (ivLen >= 0) {
             name.append(" iv=").append(ivLen).append("B");
         }
-        noteSealedEvent("n44.getSealedModule", name.toString());
+        noteSealedEvent(hookLabel, name.toString());
     }
 
     /** r86.w 预取结果记一行（v2.0.37）：wc4 的 code/msg/symbolicCode。 */
@@ -691,6 +699,220 @@ public final class CaptureStore {
             }
         }
         enqueueWrite(null, null, indexBytes);
+    }
+
+    // ---- 密封：强制冷 miss 开关与密文/密钥备份（v2.0.38） ----
+    //
+    // 强制冷 miss 是个行为开关（默认关，见 HOOK_POINT_KEYS 末尾的
+    // sealedForceMiss 点）：开着时，getSealedModule 的 after-hook
+    // 对没逼过的脚本版本谎称 NOT_IN_SNAPSHOT，逼 XR 重新拉取解密，
+    // vo.d / nw4.r 就能抓到明文。开关即时生效（isHookPointEnabled
+    // 按 hooks.json 的 mtime 重读），不用重启支付宝；hook 本身仍由
+    // sealed 点守门安装。密文与密钥备份是只读行为，不受该开关控制，
+    // 只受 sealed 点与 isWithinWindow 约束。
+
+    /** 强制冷 miss 开关是否打开（默认关）。 */
+    public static boolean isSealedForceMissEnabled() {
+        return isHookPointEnabled("sealedForceMiss");
+    }
+
+    /** 已强制过的“模块|taskId|taskRevision”集合，落盘 sealed_forced.txt
+     *（每行一个 key）。进程内懒加载进内存，mark 时追加写盘。 */
+    private static final File SEALED_FORCED_FILE = new File(DIR, "sealed_forced.txt");
+    private static java.util.Set<String> sealedForcedSet = null;
+
+    public static boolean isSealedForced(String key) {
+        if (key == null) {
+            return true; // key 拼不出时不强制（宁可少抓，不可反复逼）
+        }
+        synchronized (CaptureStore.class) {
+            loadSealedForcedLocked();
+            return sealedForcedSet.contains(key);
+        }
+    }
+
+    public static void markSealedForced(String key) {
+        if (key == null) {
+            return;
+        }
+        synchronized (CaptureStore.class) {
+            loadSealedForcedLocked();
+            if (!sealedForcedSet.add(key)) {
+                return;
+            }
+            try {
+                if (!DIR.exists()) {
+                    DIR.mkdirs();
+                }
+                try (FileOutputStream out = new FileOutputStream(SEALED_FORCED_FILE, true)) {
+                    out.write((key + "\n").getBytes(StandardCharsets.UTF_8));
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void loadSealedForcedLocked() {
+        if (sealedForcedSet != null) {
+            return;
+        }
+        sealedForcedSet = new java.util.HashSet<>();
+        try {
+            if (SEALED_FORCED_FILE.exists()) {
+                String text = new String(readAllBytes(SEALED_FORCED_FILE),
+                        StandardCharsets.UTF_8);
+                for (String line : text.split("\n")) {
+                    String k = line.trim();
+                    if (!k.isEmpty()) {
+                        sealedForcedSet.add(k);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 记一次强制冷 miss（trigger 行，便于在记录里看到哪次逼过）。 */
+    public static void noteSealedForceMiss(String module, String taskId, String taskRevision) {
+        StringBuilder name = new StringBuilder();
+        name.append(module == null ? "" : module);
+        name.append(" forced cold miss");
+        if (taskId != null) {
+            name.append(" task=").append(taskId);
+        }
+        if (taskRevision != null) {
+            name.append(" rev=").append(taskRevision.length() > 8
+                    ? taskRevision.substring(0, 8) + "…" : taskRevision);
+        }
+        noteSealedEvent("sealed-forcemiss", name.toString());
+    }
+
+    /** 文件名安全化：只留字母数字与 . _ -，其余变下划线，超长截断。 */
+    private static String safeFilePart(String s) {
+        if (s == null || s.isEmpty()) {
+            return "unknown";
+        }
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < s.length() && out.length() < 64; i++) {
+            char c = s.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+                out.append(c);
+            } else {
+                out.append('_');
+            }
+        }
+        return out.length() == 0 ? "unknown" : out.toString();
+    }
+
+    /** 存一份密封密文备份（v2.0.38）：sealed/ 目录下
+     * <模块>-<revision前8>.cipher（密文本身）+ 同名 .json（taskId /
+     * taskRevision / sessionId / iv 长度与 base64 / bytecodeFormatId / 保存时间）。
+     * 每版只存一次（文件已存在即跳过）；不触发上传；只记一条 trigger 行。
+     * 密文需配合 sealed/keys/ 里的会话密钥 + tools/DecryptSealed.java
+     * 离线解密。 */
+    public static void saveSealedCipher(String module, String taskId, String taskRevision,
+                                        String sessionId, byte[] cipher, byte[] iv,
+                                        String bytecodeFormatId) {
+        if (cipher == null || cipher.length == 0 || !isWithinWindow()) {
+            return;
+        }
+        String shortRev = taskRevision != null && taskRevision.length() > 8
+                ? taskRevision.substring(0, 8) : (taskRevision == null ? "norev" : taskRevision);
+        String base = safeFilePart(module) + "-" + safeFilePart(shortRev);
+        File dir = new File(DIR, "sealed");
+        File cipherFile = new File(dir, base + ".cipher");
+        File jsonFile = new File(dir, base + ".json");
+        byte[] indexBytes;
+        byte[] jsonBytes;
+        synchronized (CaptureStore.class) {
+            try {
+                if (cipherFile.exists()) {
+                    return; // 该版已存过
+                }
+                if (!hasCapacity(cipher.length + (iv == null ? 0 : iv.length) + 2048)) {
+                    onCapacityHit();
+                    return;
+                }
+                StringBuilder js = new StringBuilder();
+                js.append("{\"module\":\"").append(esc(module == null ? "" : module)).append("\"");
+                js.append(",\"taskId\":\"").append(esc(taskId == null ? "" : taskId)).append("\"");
+                js.append(",\"taskRevision\":\"").append(esc(taskRevision == null ? "" : taskRevision)).append("\"");
+                js.append(",\"sessionId\":\"").append(esc(sessionId == null ? "" : sessionId)).append("\"");
+                js.append(",\"cipherLen\":").append(cipher.length);
+                js.append(",\"ivLen\":").append(iv == null ? 0 : iv.length);
+                // IV 不是秘密（GCM 的公开参数），存 base64 供离线解密用；
+                // 密钥绝不进 sidecar，只存 sealed/keys/。
+                if (iv != null && iv.length > 0) {
+                    js.append(",\"ivB64\":\"").append(
+                            android.util.Base64.encodeToString(iv,
+                                    android.util.Base64.NO_WRAP)).append("\"");
+                }
+                js.append(",\"bytecodeFormatId\":\"").append(esc(bytecodeFormatId == null ? "" : bytecodeFormatId)).append("\"");
+                js.append(",\"savedAt\":").append(System.currentTimeMillis());
+                js.append("}");
+                jsonBytes = js.toString().getBytes(StandardCharsets.UTF_8);
+                String name = (module == null ? "" : module) + " cipher " + cipher.length
+                        + "B rev=" + shortRev + " saved";
+                indexBytes = buildIndexLineBytes("sealed-cipher", name, cipher.length,
+                        "", "trigger", "sealed/" + base + ".cipher");
+                dirBytes += cipher.length + jsonBytes.length + indexBytes.length;
+                capacityWarned = false;
+            } catch (Throwable t) {
+                HookEntry.log("saveSealedCipher failed: " + t);
+                return;
+            }
+        }
+        if (!dir.exists()) {
+            dir.mkdirs();
+        }
+        enqueueWrite(cipherFile, cipher, indexBytes);
+        enqueueWrite(jsonFile, jsonBytes, null);
+    }
+
+    /** 存一份密封会话密钥备份（v2.0.38）：sealed/keys/<sessionId>.key。
+     * 密钥原文只落盘文件，不进 index、不进日志（日志里只记长度）。
+     * 同一 session 的密钥只存一次（文件已存在且长度相同即跳过）。 */
+    public static void saveSealedKey(String sessionId, byte[] key) {
+        if (key == null || key.length == 0 || !isWithinWindow()) {
+            return;
+        }
+        String fileName;
+        try {
+            fileName = (sessionId == null || sessionId.isEmpty())
+                    ? "key-" + md5Hex(key).substring(0, 8)
+                    : safeFilePart(sessionId);
+        } catch (Throwable ignored) {
+            fileName = "key-unknown";
+        }
+        File dir = new File(DIR, "sealed/keys");
+        File keyFile = new File(dir, fileName + ".key");
+        byte[] indexBytes;
+        synchronized (CaptureStore.class) {
+            try {
+                if (keyFile.exists() && keyFile.length() == key.length) {
+                    return; // 该 session 的密钥已存过
+                }
+                if (!hasCapacity(key.length + 1024)) {
+                    onCapacityHit();
+                    return;
+                }
+                String shown = (sessionId == null || sessionId.isEmpty()) ? fileName
+                        : (sessionId.length() > 8 ? sessionId.substring(0, 8) + "…" : sessionId);
+                String name = "session " + shown + " key " + key.length + "B saved";
+                indexBytes = buildIndexLineBytes("sealed-key", name, key.length,
+                        "", "trigger", "sealed/keys/" + fileName + ".key");
+                dirBytes += key.length + indexBytes.length;
+                capacityWarned = false;
+            } catch (Throwable t) {
+                HookEntry.log("saveSealedKey failed: " + t);
+                return;
+            }
+        }
+        if (!dir.exists()) {
+            dir.mkdirs();
+        }
+        enqueueWrite(keyFile, key, indexBytes);
     }
 
     // ---- RPC 返回值抓取（v1.6，v2.0 全量） ----
@@ -1937,28 +2159,36 @@ public final class CaptureStore {
 
     // ---- Hook 点模型（v2.0.8，§4.2/§4.3） ----
     //
-    // 21 个点，分三级：Tier 1 核心 8 个、Tier 2 常用 9 个、Tier 3 备用 4 个。
-    // 默认开 17 个、关 4 个（Tier 3 全关）。顺序与 spec §4.2 的表一致，
+    // 22 个点，分三级：Tier 1 核心 8 个、Tier 2 常用 9 个、Tier 3 备用 5 个。
+    // 默认开 17 个、关 5 个（Tier 3 全关）。顺序与 spec §4.2 的表一致，
     // 所有点级数组都按此顺序对齐。
+    // v2.0.38：末尾加 sealedForceMiss（强制冷 miss 开关，Tier 3、默认关）。
+    // 老 hooks.json 里没有这个点键时，按“大类 AND tier 默认值”算出关；
+    // 新装机（文件缺失）同样走 tier 默认值关。只抓脚本/全部开启等预设
+    // 不含它（SCRIPT_ONLY_KEYS 未加），不会被预设悄悄打开。
     public static final String[] HOOK_POINT_KEYS = {
             "nn4", "qj3", "qexec", "p01", "h25", "qce",
             "ob", "mtop", "ii3", "xs1", "es1", "ri3", "h5", "rj3",
-            "m_ok", "m_ws", "m_api", "m_h5", "m_huc", "m_js", "sealed"};
-    /** 点级默认值：Tier 1/2 为 true，Tier 3（qexec/p01/h25/qce）为 false。 */
+            "m_ok", "m_ws", "m_api", "m_h5", "m_huc", "m_js", "sealed",
+            "sealedForceMiss"};
+    /** 点级默认值：Tier 1/2 为 true，Tier 3（qexec/p01/h25/qce/sealedForceMiss）为 false。 */
     public static final boolean[] HOOK_POINT_DEFAULTS = {
             true, true, false, false, false, false,
             true, true, true, true, true, true, true, true,
-            true, true, true, true, true, true, true};
+            true, true, true, true, true, true, true,
+            false};
     /** 1=核心 / 2=常用 / 3=备用，与 HOOK_POINT_KEYS 对齐。 */
     public static final int[] HOOK_POINT_TIERS = {
             1, 2, 3, 3, 3, 3,
             1, 1, 1, 1, 1, 1, 2, 2,
-            2, 2, 2, 2, 2, 2, 1};
+            2, 2, 2, 2, 2, 2, 1,
+            3};
     /** 点所属大类 key（HOOK_KEYS 里的值），与 HOOK_POINT_KEYS 对齐。 */
     public static final String[] HOOK_POINT_CATEGORIES = {
             HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT,
             HOOK_RPC, HOOK_MTOP, HOOK_XLIGHT, HOOK_HTTP, HOOK_HTTP, HOOK_HTTP, HOOK_H5, HOOK_TRIGGER,
-            HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_SCRIPT};
+            HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_SCRIPT,
+            HOOK_SCRIPT};
     /** 显示名（spec §4.2 表的 hook 点列），供 UI 用。 */
     public static final String[] HOOK_POINT_NAMES = {
             "nn4.f", "qj3.getModuleBytecode", "QuickJS.execute", "p01.b",
@@ -1967,7 +2197,8 @@ public final class CaptureStore {
             "ri3.call",
             "loadUrl / shouldInterceptRequest", "rj3.E",
             "OkHttp HTTP / WS", "Ariver WS JSAPI", "JSAPI 网络与子进程 RPC",
-            "原生 H5 传输层", "HttpURLConnection", "页内 JS 注入", "vo.d / nw4.r / executeSealed / r86.w"};
+            "原生 H5 传输层", "HttpURLConnection", "页内 JS 注入", "vo.d / nw4.r / executeSealed / r86.w",
+            "强制冷 miss（密封）"};
     /** 用途说明（spec §4.2 表的用途说明列），供 UI 用。 */
     public static final String[] HOOK_POINT_DESCS = {
             "3.7.6 解密漏斗，抓完整模块/任务脚本字节码；4.0.0 已无此点，改走密封（sealed）",
@@ -1990,13 +2221,15 @@ public final class CaptureStore {
             "H5NetworkManager / HttpManager 等，请求/响应体",
             "Unity / Cocos 原生 SDK 的 HTTP 请求/响应体",
             "WebView 内 fetch / XHR / WebSocket 的请求体 + 响应体",
-            "XR 4.0.0 密封脚本：vo.d 解密后是明文脚本原文，nw4.r 返回解密后 String，executeSealed 是密封执行入口；抓到的记文本（XR脚本分类）。2.0.37 补：q32.j/l（密封预取实际走的 HTTP 入口）、getSealedModule 结果（Kind + 载荷元数据）、r86.w 预取结果（wc4 code/msg），预取失败时看得见断在哪"};
+            "XR 4.0.0 密封脚本：vo.d 解密后是明文脚本原文，nw4.r 返回解密后 String，executeSealed 是密封执行入口；抓到的记文本（XR脚本分类）。2.0.37 补：q32.j/l（密封预取实际走的 HTTP 入口）、getSealedModule 结果（Kind + 载荷元数据）、r86.w 预取结果（wc4 code/msg），预取失败时看得见断在哪。2.0.38 补：FOUND 时存密文备份（sealed/ 目录）、mw4.b 会话密钥备份（sealed/keys/），强制冷 miss 见 sealedForceMiss 点",
+            "强制密封脚本走冷加载：下次遇到没抓过的版本，先谎称快照里没有，逼 XR 重新拉取解密，vo.d 就能抓到明文。只对没逼过的版本生效一次，且只在最近一次预取成功（r86.w code=200）时才逼。默认关；开它会让 XR 每个新版本脚本多一次网络拉取，开关即时生效，不用重启支付宝"};
     /** 点所属来源（v2.0.35，设置页来源徽标用），与 HOOK_POINT_KEYS 对齐：
      * XRadiant = XR 自己的类；支付宝 = 支付宝/系统侧的类。 */
     public static final String[] HOOK_POINT_SOURCES = {
             "XRadiant", "XRadiant", "XRadiant", "XRadiant", "XRadiant", "XRadiant",
             "XRadiant", "支付宝", "XRadiant", "XRadiant", "XRadiant", "XRadiant", "支付宝", "XRadiant",
-            "支付宝", "支付宝", "支付宝", "支付宝", "支付宝", "支付宝", "XRadiant"};
+            "支付宝", "支付宝", "支付宝", "支付宝", "支付宝", "支付宝", "XRadiant",
+            "XRadiant"};
     /** 当前点级判定结果（loadHooksLocked 算好），与 HOOK_POINT_KEYS 对齐。 */
     private static boolean[] hookPoints = HOOK_POINT_DEFAULTS.clone();
     /** 文件里是否写了该点的点键（points 对象里有没有该键）。 */
@@ -2233,7 +2466,7 @@ public final class CaptureStore {
 
     /** UI 侧保存勾选：立即写 hooks.json；本进程下次判定立即重读。
      * v2.0.8：兼容入口，内部转调点级实现——按 §4.3 规则 ② 把 7 个大类
-     * 值派生为 21 个点值（大类值 AND tier 默认值），再与大类键一起写入；
+     * 值派生为 22 个点值（大类值 AND tier 默认值），再与大类键一起写入；
      * 第 8 个大类 mini 旧入口没有，写 true（默认开）。 */
     public static void saveHookSettings(boolean[] enabled) {
         synchronized (CaptureStore.class) {
@@ -2265,7 +2498,7 @@ public final class CaptureStore {
     }
 
     /** 调用方已持有 CaptureStore.class 锁。写 hooks.json：8 个大类键 +
-     * points 对象（21 个点键），一次写完。 */
+     * points 对象（22 个点键），一次写完。 */
     private static void writeHooksFileLocked(boolean[] cats, boolean[] pts)
             throws Exception {
         StringBuilder sb = new StringBuilder("{");

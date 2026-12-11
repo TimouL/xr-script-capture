@@ -204,7 +204,7 @@ public class SettingsActivity extends Activity {
         refreshDirBytesAsync();
         refreshSchedUi();
 
-        // Hook 配置页：大类卡片 + 21 个点行，由 HOOK_POINT_* 表驱动。
+        // Hook 配置页：大类卡片 + 22 个点行，由 HOOK_POINT_* 表驱动。
         hookSummary = findViewById(R.id.hook_summary);
         pointEnabled = CaptureStore.readHookPointSettings();
         buildHookCards();
@@ -1109,7 +1109,7 @@ public class SettingsActivity extends Activity {
         CaptureStore.saveHookPointSettings(pointEnabled);
     }
 
-    /** 一键预设：一次设好 21 个点开关并保存。 */
+    /** 一键预设：一次设好 22 个点开关并保存。 */
     private void applyHookPreset(boolean[] preset, String name) {
         hookEditSeq++;
         pointEnabled = preset.clone();
