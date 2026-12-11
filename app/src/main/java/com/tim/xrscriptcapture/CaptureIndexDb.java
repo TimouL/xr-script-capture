@@ -230,6 +230,31 @@ public class CaptureIndexDb extends SQLiteOpenHelper {
         return getMetaLong(db, META_DIR_BYTES, -1);
     }
 
+    /** 只重算目录占用字节数（按分类清空后用）：只扫一遍目录文件求和，
+     * 不碰索引表，比 rescanDirectory 轻得多。 */
+    public void updateDirBytes(File dir) {
+        if (dir == null) {
+            return;
+        }
+        long total = 0;
+        File[] files = dir.listFiles();
+        if (files != null) {
+            for (File f : files) {
+                if (f.isFile()) {
+                    total += f.length();
+                }
+            }
+        }
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            putMeta(db, META_DIR_BYTES, Long.toString(total));
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
     // ================= 查询 =================
 
     /** 筛选条件：四个维度（业务 / 类型 / 来源 / 接口）各自一组选中值，

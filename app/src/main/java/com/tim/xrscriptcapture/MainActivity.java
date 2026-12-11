@@ -257,13 +257,14 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {
         }
         setContentView(R.layout.activity_main);
+        cleanupOldTrashDirs();
 
         // v2.0.18：标题只留名字，版本号放版本角标（version_chip），
         // v2.0.35：角标紧跟标题放左边，有新版时角标变红字“· 有新版”。
         try {
             android.widget.TextView titleView = findViewById(R.id.title_text);
             if (titleView != null) {
-                titleView.setText("XR脚本抓取");
+                titleView.setText("XR工具");
             }
         } catch (Throwable ignored) {
         }
@@ -301,7 +302,7 @@ public class MainActivity extends Activity {
         });
 
         // v2.0.29：抓包开始/暂停开关。hook 一直挂着，暂停只是不写文件；
-        // 状态写 capture_settings.json 的 paused，hook 侧最迟 10 秒读到。
+        // 状态写 capture_settings.json 的 paused，hook 侧最迟 2 秒读到。
         captureToggleBtn = findViewById(R.id.btn_capture_toggle);
         captureToggleBtn.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -1396,7 +1397,7 @@ public class MainActivity extends Activity {
     }
 
     /** 预览稿：版本角标是粉底红字药丸。有新版时显示“vX.Y.Z · 有新版”，
-     * 粉底红字；没新版时只显示当前版本，灰字透明底。 */
+     * 粉底红字；没新版时只显示当前版本，灰字浅灰底（v2.0.36：平时也有底色）。 */
     private void updateVersionChip() {
         if (versionChip == null) {
             return;
@@ -1407,7 +1408,7 @@ public class MainActivity extends Activity {
             versionChip.setBackgroundResource(R.drawable.version_chip_bg);
             versionChip.setTextColor(0xFFD32F2F);
         } else {
-            versionChip.setBackgroundResource(0);
+            versionChip.setBackgroundResource(R.drawable.chip_grey_bg);
             versionChip.setTextColor(0xFF888888);
         }
         versionChip.setText(text);
@@ -2231,9 +2232,9 @@ public class MainActivity extends Activity {
                             Toast.makeText(MainActivity.this, "未选择任何类型", Toast.LENGTH_SHORT).show();
                             return;
                         }
-                        // P1-5：deleteByKinds()/deleteAll() 自己放后台跑，删完回主线程 reload()，
-                        // 这里不再紧接着调 reload()。
-                        deleteByKinds(selected);
+                        // v2.0.36：先走 requestDelete：正在抓取时再弹一框确认暂停，
+                        // 暂停、等停稳后才删；已暂停时直接删。
+                        requestDelete(selected);
                     }
                 })
                 .setNegativeButton("取消", null)
@@ -2260,12 +2261,98 @@ public class MainActivity extends Activity {
                 || (name.startsWith("index-") && name.endsWith(".jsonl"));
     }
 
-    /** 按 kind 清空：只删勾选类型的文件与索引行；全选时走原来的整库清空。 */
-    private void deleteByKinds(final Set<String> kinds) {
+    /** v2.0.36 清空入口：记下原来是抓取中还是已暂停。
+     * 正在抓取时再弹一框确认“清空期间将暂停抓包，清空完成后恢复到抓取状态”；
+     * 已暂停时直接删、删完保持暂停。 */
+    private void requestDelete(final Set<String> kinds) {
+        if (CaptureStore.isPaused()) {
+            executeDelete(kinds, false);
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("暂停抓包")
+                .setMessage("清空期间将暂停抓包，清空完成后恢复到抓取状态。确定吗？")
+                .setPositiveButton("暂停并清空", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface d, int which) {
+                        executeDelete(kinds, true);
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /** v2.0.36 清空执行：needPauseAndRestore 为 true 表示原来在抓取，
+     * 先暂停、同步右上角图标、出“正在暂停抓包服务”、等停稳再删，
+     * 删完恢复抓取并同步图标；为 false 表示原来已暂停，全程不改暂停状态。 */
+    private void executeDelete(final Set<String> kinds, final boolean needPauseAndRestore) {
         if (deleting) {
             return;
         }
-        // 全选（勾了对话框里所有分类）= 整库清空，和原来“清空全部抓取”一致。
+        deleting = true;
+        if (clearBtn != null) {
+            clearBtn.setEnabled(false);
+        }
+        if (needPauseAndRestore) {
+            CaptureStore.setPaused(true);
+            updateCaptureToggle();
+            Toast.makeText(this, "正在暂停抓包服务", Toast.LENGTH_SHORT).show();
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                if (needPauseAndRestore) {
+                    waitForCapturePaused(CaptureStore.DIR);
+                }
+                final boolean allSelected = isAllSelected(kinds);
+                try {
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!destroyed) {
+                                Toast.makeText(MainActivity.this, "开始清空文件", Toast.LENGTH_SHORT).show();
+                            }
+                        }
+                    });
+                    if (allSelected) {
+                        deleteAllInternal();
+                    } else {
+                        deleteByKindsInternal(kinds);
+                    }
+                } catch (Throwable ignored) {
+                    // 删文件/清库中途出错也不把抓包一直晾在暂停里，finally 里恢复原状态。
+                } finally {
+                    if (needPauseAndRestore) {
+                        CaptureStore.setPaused(false);
+                    }
+                }
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        deleting = false;
+                        if (clearBtn != null) {
+                            clearBtn.setEnabled(true);
+                        }
+                        if (destroyed) {
+                            return;
+                        }
+                        updateCaptureToggle();
+                        Toast.makeText(MainActivity.this,
+                                needPauseAndRestore ? "已清空，抓包已恢复" : "已清空",
+                                Toast.LENGTH_SHORT).show();
+                        if (allSelected) {
+                            // 归档也随清空删掉了，回到当前索引。
+                            currentIndexName = "index.jsonl";
+                        }
+                        reload();
+                    }
+                });
+            }
+        }, "XRScriptCapture-delete").start();
+    }
+
+    /** 全选（勾了对话框里所有分类）= 整库清空，和原来“清空全部抓取”一致。 */
+    private boolean isAllSelected(Set<String> kinds) {
         boolean allSelected = kindCounts != null;
         if (allSelected) {
             for (String kind : TYPE_ORDER) {
@@ -2283,113 +2370,221 @@ public class MainActivity extends Activity {
                 }
             }
         }
-        if (allSelected) {
-            deleteAll();
-            return;
-        }
-        deleting = true;
-        if (clearBtn != null) {
-            clearBtn.setEnabled(false);
-        }
-        Toast.makeText(this, "正在清空…", Toast.LENGTH_SHORT).show();
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                File dir = CaptureStore.DIR;
-                // 1. 库里该 kind 的行：拿文件名，删行。
-                List<String> dbFiles = new ArrayList<>();
-                if (indexDb != null) {
-                    dbFiles = indexDb.deleteByKinds(currentIndexName, kinds);
-                }
-                Set<String> toDelete = new HashSet<>(dbFiles);
-                // 2. 兜底：磁盘上有、库里没有的文件，按文件名 kind 补删。
-                File[] files = dir.listFiles();
-                if (files != null) {
-                    for (File f : files) {
-                        String name = f.getName();
-                        if (isClearPreserved(name) || toDelete.contains(name)) {
-                            continue;
-                        }
-                        if (kinds.contains(CaptureIndexDb.kindForFile(name))) {
-                            toDelete.add(name);
-                        }
-                    }
-                    for (String name : toDelete) {
-                        new File(dir, name).delete();
-                    }
-                }
-                // 3. 对账：清掉残留的过期行，重算目录占用。
-                if (indexDb != null) {
-                    indexDb.rescanDirectory(dir);
-                }
-                runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        deleting = false;
-                        if (clearBtn != null) {
-                            clearBtn.setEnabled(true);
-                        }
-                        if (destroyed) {
-                            return;
-                        }
-                        Toast.makeText(MainActivity.this, "已清空", Toast.LENGTH_SHORT).show();
-                        reload();
-                    }
-                });
-            }
-        }, "XRScriptCapture-delete-kinds").start();
+        return allSelected;
     }
 
-    /** P1-5：deleteAll() 放后台线程跑，删完回主线程 reload()；
-     * 删除中禁用“清空”按钮防重入，删完恢复。 */
-    private void deleteAll() {
-        if (deleting) {
+    /** 等抓包真正停下再删：hook 侧每 2 秒重读一次设置，先睡 2.5 秒等它读到
+     * paused；再看目录是否稳定（文件数/总字节 1 秒内不变），写队列里已排队
+     * 的记录落盘后目录就不再变；最多再等 5 秒，超时也继续删（不再无限等）。 */
+    private void waitForCapturePaused(File dir) {
+        try {
+            Thread.sleep(2500);
+        } catch (InterruptedException ignored) {
+        }
+        long[] prev = dirSnapshot(dir);
+        for (int i = 0; i < 5; i++) {
+            try {
+                Thread.sleep(1000);
+            } catch (InterruptedException ignored) {
+                break;
+            }
+            long[] cur = dirSnapshot(dir);
+            if (cur[0] == prev[0] && cur[1] == prev[1]) {
+                return;
+            }
+            prev = cur;
+        }
+    }
+
+    private long[] dirSnapshot(File dir) {
+        long count = 0;
+        long bytes = 0;
+        File[] files = dir == null ? null : dir.listFiles();
+        if (files != null) {
+            for (File f : files) {
+                if (f.isFile()) {
+                    count++;
+                    bytes += f.length();
+                }
+            }
+        }
+        return new long[]{count, bytes};
+    }
+
+    /** 按 kind 清空内部实现：只删勾选类型的文件与索引行。
+     * v2.0.36：删文件改 4 线程并行；删完不再调全量 rescanDirectory
+     * （那趟重扫逐行查全表、逐文件对账，是按分类清空慢的大头），
+     * 只重算目录占用字节数。 */
+    private void deleteByKindsInternal(final Set<String> kinds) {
+        File dir = CaptureStore.DIR;
+        List<String> dbFiles = new ArrayList<>();
+        if (indexDb != null) {
+            dbFiles = indexDb.deleteByKinds(currentIndexName, kinds);
+        }
+        Set<String> toDelete = new HashSet<>(dbFiles);
+        // 兜底：磁盘上有、库里没有的文件，按文件名 kind 补删。
+        File[] files = dir.listFiles();
+        if (files != null) {
+            for (File f : files) {
+                String name = f.getName();
+                if (isClearPreserved(name) || toDelete.contains(name)) {
+                    continue;
+                }
+                if (kinds.contains(CaptureIndexDb.kindForFile(name))) {
+                    toDelete.add(name);
+                }
+            }
+        }
+        List<File> targets = new ArrayList<>();
+        for (String name : toDelete) {
+            targets.add(new File(dir, name));
+        }
+        deleteFilesParallel(targets);
+        if (indexDb != null) {
+            indexDb.updateDirBytes(dir);
+        }
+    }
+
+    /** 整库清空内部实现：目录改名 + 后台慢慢删，界面立刻回“已清空”。
+     * 保留文件（状态/设置）先随目录整体改名，再移回新建的空目录；
+     * 索引文件随旧目录一起进回收站删掉，库用 clearAll() 一次清掉。
+     * 改名失败时回落到并行逐个删。 */
+    private void deleteAllInternal() {
+        File dir = CaptureStore.DIR;
+        File[] files = dir.listFiles();
+        if (files == null) {
+            if (indexDb != null) {
+                indexDb.clearAll();
+            }
             return;
         }
-        deleting = true;
-        if (clearBtn != null) {
-            clearBtn.setEnabled(false);
+        File trash = new File(dir.getParentFile(),
+                "XRScriptCapture-trash-" + System.currentTimeMillis());
+        boolean renamed = false;
+        try {
+            if (dir.renameTo(trash)) {
+                if (dir.mkdirs() || dir.exists()) {
+                    renamed = true;
+                    String[] preserved = {"status.log", "capture_settings.json",
+                            "hooks.json", "hook_status.json", "upload_settings.json"};
+                    for (String name : preserved) {
+                        File src = new File(trash, name);
+                        if (src.exists()) {
+                            src.renameTo(new File(dir, name));
+                        }
+                    }
+                } else {
+                    // 新空目录建不出来：把旧目录移回来，走并行逐个删的回落路。
+                    trash.renameTo(dir);
+                }
+            }
+        } catch (Throwable ignored) {
         }
-        Toast.makeText(this, "正在清空…", Toast.LENGTH_SHORT).show();
+        if (renamed) {
+            if (indexDb != null) {
+                indexDb.clearAll();
+            }
+            deleteTrashInBackground(trash);
+            return;
+        }
+        List<File> targets = new ArrayList<>();
+        for (File f : files) {
+            if (isDeleteAllPreserved(f.getName())) {
+                continue;
+            }
+            targets.add(f);
+        }
+        deleteFilesParallel(targets);
+        if (indexDb != null) {
+            indexDb.clearAll();
+        }
+    }
+
+    private static boolean isDeleteAllPreserved(String name) {
+        return "status.log".equals(name)
+                || "capture_settings.json".equals(name)
+                || "hooks.json".equals(name)
+                || "hook_status.json".equals(name)
+                || "upload_settings.json".equals(name);
+    }
+
+    /** 4 线程并行删文件（FUSE 下单线程逐个 unlink 是过万条清空慢的主因）。 */
+    private static void deleteFilesParallel(List<File> files) {
+        if (files == null || files.isEmpty()) {
+            return;
+        }
+        int threads = Math.min(4, files.size());
+        final java.util.concurrent.CountDownLatch latch =
+                new java.util.concurrent.CountDownLatch(files.size());
+        java.util.concurrent.ExecutorService pool =
+                java.util.concurrent.Executors.newFixedThreadPool(threads);
+        for (final File f : files) {
+            pool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        f.delete();
+                    } catch (Throwable ignored) {
+                    } finally {
+                        latch.countDown();
+                    }
+                }
+            });
+        }
+        pool.shutdown();
+        try {
+            latch.await();
+        } catch (InterruptedException ignored) {
+        }
+    }
+
+    /** 后台慢慢删改名后的旧目录；删完再删目录本身。 */
+    private static void deleteTrashInBackground(final File trash) {
         new Thread(new Runnable() {
             @Override
             public void run() {
-                File dir = CaptureStore.DIR;
-                File[] files = dir.listFiles();
-                if (files != null) {
-                    for (File f : files) {
-                        if (f.getName().equals("status.log")
-                                || f.getName().equals("capture_settings.json")
-                                || f.getName().equals("hooks.json")
-                                || f.getName().equals("hook_status.json")
-                                || f.getName().equals("upload_settings.json")) {
-                            continue; // 保留诊断日志与设置；清空只删抓取记录
-                        }
-                        f.delete();
-                    }
-                }
-                // 文件删了，库里的索引也清掉（偏移/行数/占用一并清零）。
-                if (indexDb != null) {
-                    indexDb.clearAll();
-                }
-                runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        deleting = false;
-                        if (clearBtn != null) {
-                            clearBtn.setEnabled(true);
-                        }
-                        if (destroyed) {
-                            return;
-                        }
-                        Toast.makeText(MainActivity.this, "已清空", Toast.LENGTH_SHORT).show();
-                        // 归档也随清空删掉了，回到当前索引。
-                        currentIndexName = "index.jsonl";
-                        reload();
-                    }
-                });
+                deleteDirectoryRecursive(trash);
             }
-        }, "XRScriptCapture-delete-all").start();
+        }, "XRScriptCapture-delete-trash").start();
+    }
+
+    private static void deleteDirectoryRecursive(File dir) {
+        if (dir == null || !dir.exists()) {
+            return;
+        }
+        File[] files = dir.listFiles();
+        if (files != null) {
+            List<File> targets = new ArrayList<>();
+            for (File f : files) {
+                if (f.isDirectory()) {
+                    deleteDirectoryRecursive(f);
+                } else {
+                    targets.add(f);
+                }
+            }
+            deleteFilesParallel(targets);
+        }
+        try {
+            dir.delete();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 启动时清理上次没删完的旧回收站目录（上次清空时 App 被杀导致残留）。 */
+    private void cleanupOldTrashDirs() {
+        final File parent = CaptureStore.DIR.getParentFile();
+        if (parent == null) {
+            return;
+        }
+        File[] files = parent.listFiles();
+        if (files == null) {
+            return;
+        }
+        for (final File f : files) {
+            if (f.isDirectory() && f.getName().startsWith("XRScriptCapture-trash-")) {
+                deleteTrashInBackground(f);
+            }
+        }
     }
 
     private static String formatSize(long bytes) {

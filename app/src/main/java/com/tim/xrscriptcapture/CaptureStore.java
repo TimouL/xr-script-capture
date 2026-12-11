@@ -1383,11 +1383,11 @@ public final class CaptureStore {
      * v2.0：farmUncapped 字段删掉（农场50条开关去掉）；新增 capacityMb
      * （抓取目录总容量上限，MB，默认 500）与 unlimited（不限制容量）。
      * v2.0.29：新增 paused（手动暂停，UI 顶栏开关写；暂停时 hook 还挂着，只是不写文件）。
-     * hook 侧缓存设置，每 10 秒检查一次文件 mtime，变了才重读；设置变更最迟 10 秒后生效。
+     * hook 侧缓存设置，每 2 秒检查一次文件 mtime，变了才重读；设置变更最迟 2 秒后生效。
      * 文件缺失、损坏或开关关闭时均为全天抓取（v1.6 行为）；老文件缺新字段时读作默认值。
      */
     public static final File SETTINGS_FILE = new File(DIR, "capture_settings.json");
-    private static final long SETTINGS_RECHECK_MS = 10_000L;
+    private static final long SETTINGS_RECHECK_MS = 2_000L;
     private static boolean settingsEnabled = false;
     /** v2.0.29：手动暂停（顶栏开始/暂停开关）。暂停时所有记录路径都不写文件，hook 保持挂载。 */
     private static boolean settingsPaused = false;
@@ -1731,7 +1731,7 @@ public final class CaptureStore {
         }
     }
 
-    /** UI 侧设置手动暂停（v2.0.29）：立即写文件，保留定时/容量设置；hook 侧最迟 10 秒后读到。 */
+    /** UI 侧设置手动暂停（v2.0.29）：立即写文件，保留定时/容量设置；hook 侧最迟 2 秒后读到。 */
     public static void setPaused(boolean paused) {
         synchronized (CaptureStore.class) {
             try {
@@ -1753,7 +1753,7 @@ public final class CaptureStore {
         }
     }
 
-    /** UI 侧保存设置：立即写文件；hook 侧最迟 10 秒后读到新值。 */
+    /** UI 侧保存设置：立即写文件；hook 侧最迟 2 秒后读到新值。 */
     public static void saveSettings(boolean enabled, String start, String end,
                                     int capacityMb, boolean unlimited) {
         synchronized (CaptureStore.class) {
