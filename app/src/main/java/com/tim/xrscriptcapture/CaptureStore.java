@@ -915,6 +915,53 @@ public final class CaptureStore {
         enqueueWrite(keyFile, key, indexBytes);
     }
 
+    /** 存一份 KEM 会话密钥备份（v2.0.40）：sealed/keys/kem-<sessionId>.key。
+     * performSealedHandshake 返回的 encKey（native executeSealed 解密封包用的钥匙，
+     * 未必等于 mw4.b 的 wn4.e）。文件名带 kem- 前缀，与 wn4.e 的密钥文件区分；
+     * 密钥原文只落盘文件，不进 index、不进日志（日志里只记长度）。
+     * 同一 session 的密钥只存一次（文件已存在且长度相同即跳过）。 */
+    public static void saveSealedKemKey(String sessionId, byte[] key) {
+        if (key == null || key.length == 0 || !isWithinWindow()) {
+            return;
+        }
+        String fileName;
+        try {
+            fileName = "kem-" + ((sessionId == null || sessionId.isEmpty())
+                    ? md5Hex(key).substring(0, 8)
+                    : safeFilePart(sessionId));
+        } catch (Throwable ignored) {
+            fileName = "kem-unknown";
+        }
+        File dir = new File(DIR, "sealed/keys");
+        File keyFile = new File(dir, fileName + ".key");
+        byte[] indexBytes;
+        synchronized (CaptureStore.class) {
+            try {
+                if (keyFile.exists() && keyFile.length() == key.length) {
+                    return; // 该 session 的 KEM 密钥已存过
+                }
+                if (!hasCapacity(key.length + 1024)) {
+                    onCapacityHit();
+                    return;
+                }
+                String shown = (sessionId == null || sessionId.isEmpty()) ? fileName
+                        : (sessionId.length() > 8 ? sessionId.substring(0, 8) + "…" : sessionId);
+                String name = "kem session " + shown + " key " + key.length + "B saved";
+                indexBytes = buildIndexLineBytes("sealed-key", name, key.length,
+                        "", "trigger", "sealed/keys/" + fileName + ".key");
+                dirBytes += key.length + indexBytes.length;
+                capacityWarned = false;
+            } catch (Throwable t) {
+                HookEntry.log("saveSealedKemKey failed: " + t);
+                return;
+            }
+        }
+        if (!dir.exists()) {
+            dir.mkdirs();
+        }
+        enqueueWrite(keyFile, key, indexBytes);
+    }
+
     /** 存一条密封 AAD 上下文（v2.0.39）：追加到 sealed/contexts.jsonl，每行一次 mw4.b 握手。
      * vo.d 的 GCM AAD（dex 实证）= "XRADIANT-RESPONSE-V2\n" + wn4.a + "\n" + ow4.c
      * + "\n" + vt0.responseNonce + "\n" + vt0.responseTimestamp + "\n" + ow4.a + "\n" + ow4.b
@@ -958,18 +1005,26 @@ public final class CaptureStore {
         }
     }
 
-    /** 存一条密封响应信封（v2.0.39）：追加到 sealed/vt0.jsonl，每行一次 d52.g 成功返回。
-     * vt0 是服务端响应里的密封信封：d() = responseNonce，e() = responseTimestamp，
-     * 只有这两项进 AAD；ciphertext/iv 本身已在密文备份的 sidecar 里（ivB64）。
-     * 每行带 observedAt（毫秒），解密器按时间就近配对 contexts.jsonl 的握手记录。 */
-    public static void noteSealedVt0(String nonce, long timestamp) {
+    /** 存一条密封响应信封（v2.0.39，v2.0.40 补密文）：追加到 sealed/vt0.jsonl，
+     * 每行一次 d52.g 成功返回。vt0 是服务端响应里的密封信封：d() = responseNonce，
+     * e() = responseTimestamp，两项进 vo.d 的 Java AAD；a() = 密文 base64 串、
+     * c() = IV base64 串，vo.d 解它出 JS 源码——只存 nonce/时间戳没有密文，
+     * Java AAD 那条路离线解不了，所以 2.0.40 起密文与 IV 也一起存（字段可选，
+     * 读不到时不写）。每行带 observedAt（毫秒），解密器按时间就近配对
+     * contexts.jsonl 的握手记录。注意：一条密文可达 100KB+，计入目录容量。 */
+    public static void noteSealedVt0(String nonce, long timestamp,
+            String ciphertextB64, String ivB64) {
         if (!isWithinWindow()) {
             return;
         }
         try {
             String json = "{\"observedAt\":" + System.currentTimeMillis()
                     + ",\"nonce\":\"" + esc(nonce == null ? "" : nonce) + "\""
-                    + ",\"timestamp\":" + timestamp + "}\n";
+                    + ",\"timestamp\":" + timestamp
+                    + ((ciphertextB64 == null || ciphertextB64.isEmpty()) ? ""
+                            : ",\"ciphertext\":\"" + esc(ciphertextB64) + "\"")
+                    + ((ivB64 == null || ivB64.isEmpty()) ? ""
+                            : ",\"iv\":\"" + esc(ivB64) + "\"") + "}\n";
             byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
             synchronized (CaptureStore.class) {
                 if (!hasCapacity(bytes.length + 1024)) {
@@ -2300,7 +2355,7 @@ public final class CaptureStore {
             "H5NetworkManager / HttpManager 等，请求/响应体",
             "Unity / Cocos 原生 SDK 的 HTTP 请求/响应体",
             "WebView 内 fetch / XHR / WebSocket 的请求体 + 响应体",
-            "XR 4.0.0 密封脚本：vo.d 解密后是明文脚本原文，nw4.r 返回解密后 String，executeSealed 是密封执行入口；抓到的记文本（XR脚本分类）。2.0.37 补：q32.j/l（密封预取实际走的 HTTP 入口）、getSealedModule 结果（Kind + 载荷元数据）、r86.w 预取结果（wc4 code/msg），预取失败时看得见断在哪。2.0.38 补：FOUND 时存密文备份（sealed/ 目录）、mw4.b 会话密钥备份（sealed/keys/），强制冷 miss 见 sealedForceMiss 点。2.0.39 补：mw4.b 握手上下文（wn4.a + ow4.a/b/c，sealed/contexts.jsonl）与 d52.g 响应信封（nonce + 时间戳，sealed/vt0.jsonl），离线解密拼 AAD 用",
+            "XR 4.0.0 密封脚本：vo.d 解密后是明文脚本原文，nw4.r 返回解密后 String，executeSealed 是密封执行入口；抓到的记文本（XR脚本分类）。2.0.37 补：q32.j/l（密封预取实际走的 HTTP 入口）、getSealedModule 结果（Kind + 载荷元数据）、r86.w 预取结果（wc4 code/msg），预取失败时看得见断在哪。2.0.38 补：FOUND 时存密文备份（sealed/ 目录）、mw4.b 会话密钥备份（sealed/keys/），强制冷 miss 见 sealedForceMiss 点。2.0.39 补：mw4.b 握手上下文（wn4.a + ow4.a/b/c，sealed/contexts.jsonl）与 d52.g 响应信封（nonce + 时间戳，sealed/vt0.jsonl），离线解密拼 AAD 用。2.0.40 补：performSealedHandshake 的 KEM 会话密钥（sealed/keys/kem-*.key，native 解密用）；d52.g 再存 vt0 密文本身（vt0.jsonl 的 ciphertext/iv 字段），Java AAD 那条路离线能解了；解密器加 native AAD 模式（XRADIANT-SCRIPT-AAD-V1 + 5 串，见 tools/DecryptSealed.java）",
             "强制密封脚本走冷加载：下次遇到没抓过的版本，先谎称快照里没有，逼 XR 重新拉取解密，vo.d 就能抓到明文。只对没逼过的版本生效一次，且只在最近一次预取成功（r86.w code=200）时才逼。默认关；开它会让 XR 每个新版本脚本多一次网络拉取，开关即时生效，不用重启支付宝"};
     /** 点所属来源（v2.0.35，设置页来源徽标用），与 HOOK_POINT_KEYS 对齐：
      * XR = XR 自己的类；支付宝 = 支付宝/系统侧的类。

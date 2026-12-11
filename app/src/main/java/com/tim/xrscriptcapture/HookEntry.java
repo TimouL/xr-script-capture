@@ -177,6 +177,10 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
     /** v2.0.39：d52.g(wc4) 返回 vt0（密封响应信封），d() 是 responseNonce、
      * e() 是 responseTimestamp，两项都进 vo.d 的 GCM AAD。 */
     private static final String CLS_D52 = "d52";
+    /** v2.0.40：QuickJSContext.performSealedHandshake 是公开 Java 方法，
+     * 返回 SealedKemHandshakeResult，getEncKey() 是 KEM 会话密钥
+     *（native executeSealed 解密封包用的钥匙，未必等于 mw4.b 的 wn4.e）。 */
+    private static final String CLS_QJSCTX = "com.whl.quickjs.wrapper.QuickJSContext";
     /** 最近一次 r86.w 预取结果的 code（v2.0.38，强制冷 miss 的健康门：
      * 只有最近一次预取成功（200）时才逼，避免传输正断时多害一次执行）。 */
     private static volatile int sLastSealedFetchCode = -1;
@@ -192,7 +196,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             // v2.0.35：XR 4.0.0 混淆新名（与 3.7.6 旧名并存，双版本兼容）。
             CLS_N44, CLS_O44, CLS_PW0, CLS_RD, CLS_Y24,
             CLS_Q32, CLS_V22, CLS_I34, CLS_VO, CLS_NW4, CLS_R86,
-            CLS_QJS3, CLS_MW4, CLS_D52,
+            CLS_QJS3, CLS_MW4, CLS_D52, CLS_QJSCTX,
             // v2.0.8：gr 小程序 hook 的 30 个目标类（见 MiniProgramCaptureHook）
             "okhttp3.RealCall",
             "okhttp3.internal.connection.RealCall",
@@ -738,7 +742,8 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             return "ri3";
         }
         if (CLS_VO.equals(name) || CLS_NW4.equals(name) || CLS_R86.equals(name)
-                || CLS_QJS3.equals(name) || CLS_MW4.equals(name) || CLS_D52.equals(name)) {
+                || CLS_QJS3.equals(name) || CLS_MW4.equals(name) || CLS_D52.equals(name)
+                || CLS_QJSCTX.equals(name)) {
             return "sealed";
         }
         if (CLS_P01.equals(name)) {
@@ -888,6 +893,9 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             } else if (CLS_D52.equals(name)) {
                 // v2.0.39：d52.g 密封响应信封（nonce + 时间戳，供离线解密拼 AAD）。
                 hookD52(clazz);
+            } else if (CLS_QJSCTX.equals(name)) {
+                // v2.0.40：performSealedHandshake KEM 会话密钥备份（native 解密用）。
+                hookPerformSealedHandshake(clazz);
             } else if (CLS_MTOP_SERVICE.equals(name)) {
                 hookMtopClass(clazz);
             } else if (NEBULA_WEBVIEW_CLIENT_CLASS.equals(name)) {
@@ -1366,8 +1374,10 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
 
     /** v2.0.39：d52.g(wc4) 返回密封响应信封 vt0，after-hook 读 d()（responseNonce）
      * 与 e()（responseTimestamp），记到 sealed/vt0.jsonl，供离线解密拼 AAD。
-     * d52.g 只在预取成功（wc4 code=200）时返回 vt0，失败时抛异常、没有返回值，
-     * 所以这里只处理正常返回。 */
+     * v2.0.40 补：a()（密文 base64 串）与 c()（IV base64 串）也一起存——
+     * vt0 本身就是拉取响应，vo.d 解它出 JS 源码；只存 nonce/时间戳没有密文，
+     * Java AAD 那条路离线解不了。d52.g 只在预取成功（wc4 code=200）时返回 vt0，
+     * 失败时抛异常、没有返回值，所以这里只处理正常返回。 */
     private static void hookD52(final Class<?> clazz) {
         int n = hookAllMethodsByName(clazz, "g", new XC_MethodHook() {
             @Override
@@ -1380,6 +1390,8 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                     }
                     String nonce = null;
                     long timestamp = 0;
+                    String ciphertext = null;
+                    String iv = null;
                     try {
                         Object d = XposedHelpers.callMethod(result, "d");
                         nonce = d instanceof String ? (String) d : null;
@@ -1390,18 +1402,74 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                         timestamp = e instanceof Long ? (Long) e : 0;
                     } catch (Throwable ignored) {
                     }
+                    try {
+                        Object a = XposedHelpers.callMethod(result, "a");
+                        ciphertext = a instanceof String ? (String) a : null;
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        Object c = XposedHelpers.callMethod(result, "c");
+                        iv = c instanceof String ? (String) c : null;
+                    } catch (Throwable ignored) {
+                    }
                     if (nonce != null && timestamp != 0) {
-                        CaptureStore.noteSealedVt0(nonce, timestamp);
+                        CaptureStore.noteSealedVt0(nonce, timestamp, ciphertext, iv);
                     }
                 } catch (Throwable ignored) {
                 }
             }
         });
         if (n > 0) {
-            log("hooked d52.g (sealed vt0 nonce/timestamp capture)");
+            log("hooked d52.g (sealed vt0 nonce/timestamp/ciphertext capture)");
         } else {
             log("hook d52.g failed: no method named g");
             hooked.remove(CLS_D52);
+        }
+    }
+
+    /** v2.0.40：QuickJSContext.performSealedHandshake(String, byte[], byte[], byte[],
+     * long, long) 是公开 Java 方法，返回 SealedKemHandshakeResult；after-hook 读
+     * getEncKey()（KEM 会话密钥，native executeSealed 解密封包用的钥匙，未必等于
+     * mw4.b 的 wn4.e），存 sealed/keys/kem-<session>.key。第一个 String 参数当
+     * session 名（若不是 String 则记 unknown，解密器按时间/全试配对）；密钥只落盘，
+     * 不进 index、不进日志（日志只记长度）。 */
+    private static void hookPerformSealedHandshake(final Class<?> clazz) {
+        int n = hookAllMethodsByName(clazz, "performSealedHandshake", new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                try {
+                    Object result = param.getResult();
+                    if (result == null
+                            || !"com.whl.quickjs.wrapper.SealedKemHandshakeResult"
+                                    .equals(result.getClass().getName())) {
+                        return;
+                    }
+                    byte[] encKey = null;
+                    try {
+                        Object k = XposedHelpers.callMethod(result, "getEncKey");
+                        encKey = k instanceof byte[] ? (byte[]) k : null;
+                    } catch (Throwable ignored) {
+                    }
+                    if (encKey == null || encKey.length == 0) {
+                        return;
+                    }
+                    String session = null;
+                    try {
+                        Object a0 = param.args != null && param.args.length > 0
+                                ? param.args[0] : null;
+                        session = a0 instanceof String ? (String) a0 : null;
+                    } catch (Throwable ignored) {
+                    }
+                    CaptureStore.saveSealedKemKey(session, encKey);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        if (n > 0) {
+            log("hooked QuickJSContext.performSealedHandshake (sealed KEM encKey capture)");
+        } else {
+            log("hook performSealedHandshake failed: no such method");
+            hooked.remove(CLS_QJSCTX);
         }
     }
 
