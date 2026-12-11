@@ -32,6 +32,8 @@ XR 的类运行在 `LspModuleClassLoader` 下，模块自身看不到它们，�
 | `QuickJSContext$3.getSealedModule(String)`（v2.0.38，XR 4.0.0） | n44 之外的另一个 BytecodeModuleLoader（dex 实证读 resolver.resolve()）；与 n44 同款处理：元数据记录 + 密文备份 + 强制冷 miss |
 | `mw4.b`（v2.0.38，XR 4.0.0） | 密封会话密钥备份：返回值 a42，a42.a 是 wn4，wn4.e 是密封 AES 密钥原文（dex 实证）；只读不改，密钥非空时存 sealed/keys/，日志只记长度 |
 | `sealedForceMiss` 开关（v2.0.38） | 不是钩点，是设置页里的行为开关（默认关）：开着时，getSealedModule 对没逼过的脚本版本返回 NOT_IN_SNAPSHOT，逼 XR 重新拉取解密，vo.d 就能抓到明文；每版只逼一次，且只在最近一次预取成功（r86.w code=200）时才逼；开关即时生效，不用重启支付宝 |
+| `d52.g`（v2.0.39，XR 4.0.0） | 密封响应信封 vt0：返回值 d() 是 responseNonce、e() 是 responseTimestamp，两项都进 vo.d 的 GCM AAD；after-hook 只记这两项到 sealed/vt0.jsonl（带 observedAt），不记密文 |
+| `mw4.b` AAD 上下文（v2.0.39，XR 4.0.0） | 同一个 mw4.b after-hook 扩展：除密钥外再存 wn4.a 与 ow4.a/b/c 到 sealed/contexts.jsonl（带 observedAt），离线解密拼 AAD 用；只存字符串，不存密钥 |
 | WebView `loadUrl` / `setWebViewClient` → `shouldInterceptRequest`（v1.7，v2.0 全量） | 页面加载的 URL + HTTP 方法（只记 URL，不读内容；v2.0 起全量记录，见下） |
 
 v2.0.35（XR 4.0.0 适配）：XR 4.0.0 的混淆类名全变了——qj3→n44、rj3→o44、h25→pw0（方法 F→y）、ob→rd（方法 F→N）、ii3→y24（候选）、xs1→q32、es1→v22、ri3→i34（候选，方法名改从参数读）；p01.b / f14.H / nn4.f 在 4.0.0 里已消失，脚本改走密封路径（上面四行）。旧名保留，3.7.6 仍走旧路。密封抓到的是明文脚本，记 kind=`xrs`（与旧 .bin 同属“XR脚本”分类）。
@@ -41,6 +43,8 @@ v2.0.36（清空加速 + 顶栏）：过万条清空改全选目录改名、后�
 v2.0.37（密封预取诊断）：XR 4.0.0 密封预取报 `prefetch:transport_failed`，旧监控看不见断在哪——补三处：① q32.j/l（预取实际走的 HTTP 入口，之前只挂了 q32.c）；② n44.getSealedModule after-hook（返回值 Kind + 载荷元数据，缓存命中时唯一能看到载荷的点）；③ r86.w after-hook（预取结果 wc4 的 code/msg/symbolicCode）。三处都只读不改；不记密文本身。另勘误 executeSealed 的 String 参数不是脚本原文（dex 实证 n34.a 传的是短字段）。
 
 v2.0.38（强制冷 miss + 密文密钥备份）：预取通了但快照总被预热、执行命中快照绕过 vo.d，明文还是 0 条——整批一次补齐：① 强制冷 miss（开关控制，默认关，设置页“强制冷 miss（密封）”）：开着时 getSealedModule 对没逼过的版本谎称 NOT_IN_SNAPSHOT，逼 XR 重新拉取解密走 vo.d；每版只逼一次，且只在最近一次预取成功时才逼；n44 与 QuickJSContext$3 两条路都挂，不留绕过口；② 密文备份（只读，开关外）：FOUND 时每版存一份密文到 sealed/ 目录（.cipher + .json，json 含 iv 的 base64）；③ 会话密钥备份（只读）：mw4.b 返回的 wn4.e（密封 AES 密钥原文）存 sealed/keys/，日志只记长度；④ 离线解密器 tools/DecryptSealed.java（JDK 17，无第三方库，AES/GCM，先试 tag 128 再试 96，解出 JS 文本才算成功）。注意：强制冷 miss 会改 XR 行为（每版多一次拉取），默认关；tag 长度与 IV 对应关系是 dex 合理推断、未实测，第一次真密文 + 真密钥到手后以解密结果为准。
+
+v2.0.39（AAD 上下文补齐 + 解密器修通）：2.0.38 的强制冷 miss 逼是逼了（4 个版本都逼过），但明文还是 0——执行缺失走 native 内解密，不经过 Java 的 vo.d；同时离线解密 4 个全报 tag 不匹配。根因从 vo.d 的 dex 抠出来了：GCM 解密除了钥匙、IV、密文，还要喂 AAD（附加认证数据）——AAD = "XRADIANT-RESPONSE-V2\n" + wn4.a + "\n" + ow4.c + "\n" + responseNonce + "\n" + responseTimestamp + "\n" + ow4.a + "\n" + ow4.b（ep0.M 拼表 + mh0.B0 用 "\n" 连接；Cipher AES/GCM/NoPadding，tag 128，四个混淆常量由 pw0.y 解出，解密器本地往返测试已通过）。本版补齐 AAD 的 6 个输入：① mw4.b after-hook 扩展，除密钥外再存 wn4.a 与 ow4.a/b/c 到 sealed/contexts.jsonl；② 新 hook d52.g，存响应信封 vt0 的 nonce + 时间戳到 sealed/vt0.jsonl；③ 解密器按 AAD 公式拼串再解（同 session 优先、握手与信封按时间就近配对，全试兜底）。注意：2.0.38 时代的 4 个旧密文没存 AAD 输入，逆不出来是预期的；2.0.39 起新抓的密文带齐输入才能解。另：设置页 hook 点来源徽标 XRadiant 改 XR（字少占地方，空间不足会被挤压）。
 
 所有钩子体都包在 try/catch 里，出错也不会让支付宝崩溃；日志走 `XposedBridge.log`，标签 `[XRScriptCapture]`。
 

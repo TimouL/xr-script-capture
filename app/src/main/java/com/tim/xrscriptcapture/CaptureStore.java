@@ -915,6 +915,85 @@ public final class CaptureStore {
         enqueueWrite(keyFile, key, indexBytes);
     }
 
+    /** 存一条密封 AAD 上下文（v2.0.39）：追加到 sealed/contexts.jsonl，每行一次 mw4.b 握手。
+     * vo.d 的 GCM AAD（dex 实证）= "XRADIANT-RESPONSE-V2\n" + wn4.a + "\n" + ow4.c
+     * + "\n" + vt0.responseNonce + "\n" + vt0.responseTimestamp + "\n" + ow4.a + "\n" + ow4.b
+     *（ep0.M 拼表 + mh0.B0 用 "\n" 连接；Cipher AES/GCM/NoPadding，tag 128，
+     * 常量由 pw0.y 解出）。握手里只存字符串（wn4.a / ow4.a/b/c），不存密钥；
+     * 密钥仍走 sealed/keys/。每行带 observedAt（毫秒），解密器按时间就近配对
+     * vt0 记录（见 noteSealedVt0）。 */
+    public static void saveSealedContext(String sessionId, String wn4a,
+            String ow4a, String ow4b, String ow4c) {
+        if (!isWithinWindow()) {
+            return;
+        }
+        try {
+            String json = "{\"observedAt\":" + System.currentTimeMillis()
+                    + ",\"sessionId\":\"" + esc(sessionId == null ? "" : sessionId) + "\""
+                    + ",\"wn4a\":\"" + esc(wn4a == null ? "" : wn4a) + "\""
+                    + ",\"ow4a\":\"" + esc(ow4a == null ? "" : ow4a) + "\""
+                    + ",\"ow4b\":\"" + esc(ow4b == null ? "" : ow4b) + "\""
+                    + ",\"ow4c\":\"" + esc(ow4c == null ? "" : ow4c) + "\"}\n";
+            byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+            synchronized (CaptureStore.class) {
+                if (!hasCapacity(bytes.length + 1024)) {
+                    onCapacityHit();
+                    return;
+                }
+                dirBytes += bytes.length;
+                try {
+                    File dir = new File(DIR, "sealed");
+                    if (!dir.exists()) {
+                        dir.mkdirs();
+                    }
+                    try (FileOutputStream out = new FileOutputStream(
+                            new File(dir, "contexts.jsonl"), true)) {
+                        out.write(bytes);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable t) {
+            HookEntry.log("saveSealedContext failed: " + t);
+        }
+    }
+
+    /** 存一条密封响应信封（v2.0.39）：追加到 sealed/vt0.jsonl，每行一次 d52.g 成功返回。
+     * vt0 是服务端响应里的密封信封：d() = responseNonce，e() = responseTimestamp，
+     * 只有这两项进 AAD；ciphertext/iv 本身已在密文备份的 sidecar 里（ivB64）。
+     * 每行带 observedAt（毫秒），解密器按时间就近配对 contexts.jsonl 的握手记录。 */
+    public static void noteSealedVt0(String nonce, long timestamp) {
+        if (!isWithinWindow()) {
+            return;
+        }
+        try {
+            String json = "{\"observedAt\":" + System.currentTimeMillis()
+                    + ",\"nonce\":\"" + esc(nonce == null ? "" : nonce) + "\""
+                    + ",\"timestamp\":" + timestamp + "}\n";
+            byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+            synchronized (CaptureStore.class) {
+                if (!hasCapacity(bytes.length + 1024)) {
+                    onCapacityHit();
+                    return;
+                }
+                dirBytes += bytes.length;
+                try {
+                    File dir = new File(DIR, "sealed");
+                    if (!dir.exists()) {
+                        dir.mkdirs();
+                    }
+                    try (FileOutputStream out = new FileOutputStream(
+                            new File(dir, "vt0.jsonl"), true)) {
+                        out.write(bytes);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable t) {
+            HookEntry.log("noteSealedVt0 failed: " + t);
+        }
+    }
+
     // ---- RPC 返回值抓取（v1.6，v2.0 全量） ----
 
     /**
@@ -2221,15 +2300,16 @@ public final class CaptureStore {
             "H5NetworkManager / HttpManager 等，请求/响应体",
             "Unity / Cocos 原生 SDK 的 HTTP 请求/响应体",
             "WebView 内 fetch / XHR / WebSocket 的请求体 + 响应体",
-            "XR 4.0.0 密封脚本：vo.d 解密后是明文脚本原文，nw4.r 返回解密后 String，executeSealed 是密封执行入口；抓到的记文本（XR脚本分类）。2.0.37 补：q32.j/l（密封预取实际走的 HTTP 入口）、getSealedModule 结果（Kind + 载荷元数据）、r86.w 预取结果（wc4 code/msg），预取失败时看得见断在哪。2.0.38 补：FOUND 时存密文备份（sealed/ 目录）、mw4.b 会话密钥备份（sealed/keys/），强制冷 miss 见 sealedForceMiss 点",
+            "XR 4.0.0 密封脚本：vo.d 解密后是明文脚本原文，nw4.r 返回解密后 String，executeSealed 是密封执行入口；抓到的记文本（XR脚本分类）。2.0.37 补：q32.j/l（密封预取实际走的 HTTP 入口）、getSealedModule 结果（Kind + 载荷元数据）、r86.w 预取结果（wc4 code/msg），预取失败时看得见断在哪。2.0.38 补：FOUND 时存密文备份（sealed/ 目录）、mw4.b 会话密钥备份（sealed/keys/），强制冷 miss 见 sealedForceMiss 点。2.0.39 补：mw4.b 握手上下文（wn4.a + ow4.a/b/c，sealed/contexts.jsonl）与 d52.g 响应信封（nonce + 时间戳，sealed/vt0.jsonl），离线解密拼 AAD 用",
             "强制密封脚本走冷加载：下次遇到没抓过的版本，先谎称快照里没有，逼 XR 重新拉取解密，vo.d 就能抓到明文。只对没逼过的版本生效一次，且只在最近一次预取成功（r86.w code=200）时才逼。默认关；开它会让 XR 每个新版本脚本多一次网络拉取，开关即时生效，不用重启支付宝"};
     /** 点所属来源（v2.0.35，设置页来源徽标用），与 HOOK_POINT_KEYS 对齐：
-     * XRadiant = XR 自己的类；支付宝 = 支付宝/系统侧的类。 */
+     * XR = XR 自己的类；支付宝 = 支付宝/系统侧的类。
+     * （v2.0.39：XRadiant 改 XR，徽标字少占地方，不然空间不足会被挤压。） */
     public static final String[] HOOK_POINT_SOURCES = {
-            "XRadiant", "XRadiant", "XRadiant", "XRadiant", "XRadiant", "XRadiant",
-            "XRadiant", "支付宝", "XRadiant", "XRadiant", "XRadiant", "XRadiant", "支付宝", "XRadiant",
-            "支付宝", "支付宝", "支付宝", "支付宝", "支付宝", "支付宝", "XRadiant",
-            "XRadiant"};
+            "XR", "XR", "XR", "XR", "XR", "XR",
+            "XR", "支付宝", "XR", "XR", "XR", "XR", "支付宝", "XR",
+            "支付宝", "支付宝", "支付宝", "支付宝", "支付宝", "支付宝", "XR",
+            "XR"};
     /** 当前点级判定结果（loadHooksLocked 算好），与 HOOK_POINT_KEYS 对齐。 */
     private static boolean[] hookPoints = HOOK_POINT_DEFAULTS.clone();
     /** 文件里是否写了该点的点键（points 对象里有没有该键）。 */

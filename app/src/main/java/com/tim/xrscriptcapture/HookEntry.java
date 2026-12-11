@@ -174,6 +174,9 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
      * mw4.b 返回 a42，a42.a 是 wn4，wn4.e 是密封 AES 密钥原文（dex 实证）。 */
     private static final String CLS_QJS3 = "com.whl.quickjs.wrapper.QuickJSContext$3";
     private static final String CLS_MW4 = "mw4";
+    /** v2.0.39：d52.g(wc4) 返回 vt0（密封响应信封），d() 是 responseNonce、
+     * e() 是 responseTimestamp，两项都进 vo.d 的 GCM AAD。 */
+    private static final String CLS_D52 = "d52";
     /** 最近一次 r86.w 预取结果的 code（v2.0.38，强制冷 miss 的健康门：
      * 只有最近一次预取成功（200）时才逼，避免传输正断时多害一次执行）。 */
     private static volatile int sLastSealedFetchCode = -1;
@@ -189,7 +192,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             // v2.0.35：XR 4.0.0 混淆新名（与 3.7.6 旧名并存，双版本兼容）。
             CLS_N44, CLS_O44, CLS_PW0, CLS_RD, CLS_Y24,
             CLS_Q32, CLS_V22, CLS_I34, CLS_VO, CLS_NW4, CLS_R86,
-            CLS_QJS3, CLS_MW4,
+            CLS_QJS3, CLS_MW4, CLS_D52,
             // v2.0.8：gr 小程序 hook 的 30 个目标类（见 MiniProgramCaptureHook）
             "okhttp3.RealCall",
             "okhttp3.internal.connection.RealCall",
@@ -735,7 +738,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             return "ri3";
         }
         if (CLS_VO.equals(name) || CLS_NW4.equals(name) || CLS_R86.equals(name)
-                || CLS_QJS3.equals(name) || CLS_MW4.equals(name)) {
+                || CLS_QJS3.equals(name) || CLS_MW4.equals(name) || CLS_D52.equals(name)) {
             return "sealed";
         }
         if (CLS_P01.equals(name)) {
@@ -882,6 +885,9 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             } else if (CLS_MW4.equals(name)) {
                 // v2.0.38：mw4.b 会话密钥备份。
                 hookMw4(clazz);
+            } else if (CLS_D52.equals(name)) {
+                // v2.0.39：d52.g 密封响应信封（nonce + 时间戳，供离线解密拼 AAD）。
+                hookD52(clazz);
             } else if (CLS_MTOP_SERVICE.equals(name)) {
                 hookMtopClass(clazz);
             } else if (NEBULA_WEBVIEW_CLIENT_CLASS.equals(name)) {
@@ -1327,6 +1333,25 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                     if (key != null && key.length > 0) {
                         CaptureStore.saveSealedKey(session, key);
                     }
+                    // v2.0.39：AAD 上下文（wn4.a + ow4.a/b/c）也存一份，
+                    // 离线解密拼 AAD 用；密钥本身仍走 saveSealedKey。
+                    try {
+                        String wn4a = null;
+                        Object a = findField(wn4.getClass(), "a").get(wn4);
+                        wn4a = a instanceof String ? (String) a : null;
+                        Object ow4 = findField(result.getClass(), "c").get(result);
+                        String ow4a = null, ow4b = null, ow4c = null;
+                        if (ow4 != null) {
+                            Object oa = findField(ow4.getClass(), "a").get(ow4);
+                            ow4a = oa instanceof String ? (String) oa : null;
+                            Object ob = findField(ow4.getClass(), "b").get(ow4);
+                            ow4b = ob instanceof String ? (String) ob : null;
+                            Object oc = findField(ow4.getClass(), "c").get(ow4);
+                            ow4c = oc instanceof String ? (String) oc : null;
+                        }
+                        CaptureStore.saveSealedContext(session, wn4a, ow4a, ow4b, ow4c);
+                    } catch (Throwable ignored) {
+                    }
                 } catch (Throwable ignored) {
                 }
             }
@@ -1336,6 +1361,47 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         } else {
             log("hook mw4.b failed: no method named b");
             hooked.remove(CLS_MW4);
+        }
+    }
+
+    /** v2.0.39：d52.g(wc4) 返回密封响应信封 vt0，after-hook 读 d()（responseNonce）
+     * 与 e()（responseTimestamp），记到 sealed/vt0.jsonl，供离线解密拼 AAD。
+     * d52.g 只在预取成功（wc4 code=200）时返回 vt0，失败时抛异常、没有返回值，
+     * 所以这里只处理正常返回。 */
+    private static void hookD52(final Class<?> clazz) {
+        int n = hookAllMethodsByName(clazz, "g", new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                try {
+                    Object result = param.getResult();
+                    if (result == null
+                            || !"vt0".equals(result.getClass().getName())) {
+                        return;
+                    }
+                    String nonce = null;
+                    long timestamp = 0;
+                    try {
+                        Object d = XposedHelpers.callMethod(result, "d");
+                        nonce = d instanceof String ? (String) d : null;
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        Object e = XposedHelpers.callMethod(result, "e");
+                        timestamp = e instanceof Long ? (Long) e : 0;
+                    } catch (Throwable ignored) {
+                    }
+                    if (nonce != null && timestamp != 0) {
+                        CaptureStore.noteSealedVt0(nonce, timestamp);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        if (n > 0) {
+            log("hooked d52.g (sealed vt0 nonce/timestamp capture)");
+        } else {
+            log("hook d52.g failed: no method named g");
+            hooked.remove(CLS_D52);
         }
     }
 
