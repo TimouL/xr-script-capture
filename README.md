@@ -25,13 +25,17 @@ XR 的类运行在 `LspModuleClassLoader` 下，模块自身看不到它们，�
 | `nn4.f()`（v2.0.5） | 脚本解密入口的返回值：完整脚本字节码（模块路 h=25 与任务路 h=15 的公共漏斗，见下） |
 | `vo.d(vo, vt0, wn4, ow4)`（v2.0.35，XR 4.0.0） | 密封解密的返回值：明文脚本原文（UTF-8 字节），记文本（XR脚本分类） |
 | `nw4.r`（v2.0.35，XR 4.0.0） | 密封加载协程的返回值：解密后脚本原文 String，记文本（XR脚本分类） |
-| `n44.getSealedModule(String)`（v2.0.35，XR 4.0.0） | 密封模块加载（只记事件：模块名） |
-| `QuickJSContext.executeSealed`（v2.0.35，XR 4.0.0） | 密封执行入口的 String 参数：像脚本的记文本（XR脚本分类） |
+| `n44.getSealedModule(String)`（v2.0.35，XR 4.0.0；v2.0.37 补结果） | 密封模块加载（只记事件：模块名）；v2.0.37 补 after-hook：返回值 Kind（FOUND / NOT_IN_SNAPSHOT / SEALED_FAILURE）+ 载荷元数据（taskId、taskRevision、sessionId 前 8 位、ciphertext/iv 长度），只记元数据不记密文 |
+| `QuickJSContext.executeSealed`（v2.0.35，XR 4.0.0） | 密封执行入口的 String 参数：像脚本的记文本（XR脚本分类）。v2.0.37 勘误：dex 实证 String 参数是模块名/会话类短字段、脚本在密封 byte[] 里，真正明文点是 vo.d / nw4.r |
+| `q32.j/l`（v2.0.37，XR 4.0.0） | 密封预取（r86.w）实际走的 HTTP 入口，带 Type 的泛型版；URL、方法、Type/Map 参数记 HTTP 记录 |
+| `r86.w`（v2.0.37，XR 4.0.0） | 密封预取的拉取协程，返回值 wc4（code / msg / symbolicCode）；挂起那次返回 COROUTINE_SUSPENDED 跳过，只记完成那次 |
 | WebView `loadUrl` / `setWebViewClient` → `shouldInterceptRequest`（v1.7，v2.0 全量） | 页面加载的 URL + HTTP 方法（只记 URL，不读内容；v2.0 起全量记录，见下） |
 
 v2.0.35（XR 4.0.0 适配）：XR 4.0.0 的混淆类名全变了——qj3→n44、rj3→o44、h25→pw0（方法 F→y）、ob→rd（方法 F→N）、ii3→y24（候选）、xs1→q32、es1→v22、ri3→i34（候选，方法名改从参数读）；p01.b / f14.H / nn4.f 在 4.0.0 里已消失，脚本改走密封路径（上面四行）。旧名保留，3.7.6 仍走旧路。密封抓到的是明文脚本，记 kind=`xrs`（与旧 .bin 同属“XR脚本”分类）。
 
 v2.0.36（清空加速 + 顶栏）：过万条清空改全选目录改名、后台慢慢删，按分类 4 线程并行删并去掉删后全量重扫；清空时先记原状态，正在抓取就再确认一次、暂停（hook 重读间隔 10 秒→2 秒）、等停稳（目录稳定）再删，删完恢复原状态，右上角图标全程同步，三条气泡“正在暂停抓包服务 / 开始清空文件 / 已清空（抓包已恢复）”；主页标题改“XR工具”，版本号与激活状态间距 6dp→4dp，版本号平时也有浅灰底，激活状态灰底加深（之前与页面底同色）。
+
+v2.0.37（密封预取诊断）：XR 4.0.0 密封预取报 `prefetch:transport_failed`，旧监控看不见断在哪——补三处：① q32.j/l（预取实际走的 HTTP 入口，之前只挂了 q32.c）；② n44.getSealedModule after-hook（返回值 Kind + 载荷元数据，缓存命中时唯一能看到载荷的点）；③ r86.w after-hook（预取结果 wc4 的 code/msg/symbolicCode）。三处都只读不改；不记密文本身。另勘误 executeSealed 的 String 参数不是脚本原文（dex 实证 n34.a 传的是短字段）。
 
 所有钩子体都包在 try/catch 里，出错也不会让支付宝崩溃；日志走 `XposedBridge.log`，标签 `[XRScriptCapture]`。
 

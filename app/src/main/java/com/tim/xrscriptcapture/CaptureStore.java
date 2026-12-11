@@ -615,6 +615,84 @@ public final class CaptureStore {
         enqueueWrite(null, null, indexBytes);
     }
 
+    /** 密封事件记一行（v2.0.37）：getSealedModule 结果 / r86.w 预取结果。
+     * 只记元数据，不记密文本身；不做 logTrigger 的 60 秒去重（同一模块
+     * 反复失败每次都重要）；仍受 isWithinWindow（暂停/时间窗）与容量
+     * 上限约束。index kind="trigger"，无文件。 */
+    public static void noteSealedModuleResult(String module, String kind, String reason,
+                                              String taskId, String taskRevision,
+                                              String sessionId, int cipherLen, int ivLen) {
+        StringBuilder name = new StringBuilder();
+        name.append(module == null ? "" : module);
+        name.append(" kind=").append(kind == null ? "?" : kind);
+        if (reason != null) {
+            name.append(" reason=").append(reason.length() > 200
+                    ? reason.substring(0, 200) + "…" : reason);
+        }
+        if (taskId != null) {
+            name.append(" task=").append(taskId);
+        }
+        if (taskRevision != null) {
+            name.append(" rev=").append(taskRevision);
+        }
+        if (sessionId != null) {
+            // 会话标识只留前 8 位作关联，不记全值。
+            name.append(" session=").append(sessionId.length() > 8
+                    ? sessionId.substring(0, 8) + "…" : sessionId);
+        }
+        if (cipherLen >= 0) {
+            name.append(" cipher=").append(cipherLen).append("B");
+        }
+        if (ivLen >= 0) {
+            name.append(" iv=").append(ivLen).append("B");
+        }
+        noteSealedEvent("n44.getSealedModule", name.toString());
+    }
+
+    /** r86.w 预取结果记一行（v2.0.37）：wc4 的 code/msg/symbolicCode。 */
+    public static void noteSealedFetch(String module, int code, String msg,
+                                       String symbolicCode) {
+        StringBuilder name = new StringBuilder();
+        if (module != null && !module.isEmpty()) {
+            String m = module.length() > 100
+                    ? module.substring(0, 100) + "…" : module;
+            name.append(m).append(" ");
+        }
+        name.append("code=").append(code);
+        if (msg != null) {
+            name.append(" msg=").append(msg.length() > 200
+                    ? msg.substring(0, 200) + "…" : msg);
+        }
+        if (symbolicCode != null) {
+            name.append(" sym=").append(symbolicCode);
+        }
+        noteSealedEvent("r86.w", name.toString());
+    }
+
+    private static void noteSealedEvent(String hook, String name) {
+        if (!isWithinWindow()) {
+            return;
+        }
+        if (name == null) {
+            name = "";
+        }
+        byte[] indexBytes;
+        synchronized (CaptureStore.class) {
+            try {
+                if (!hasCapacity(name.length() + 512)) {
+                    onCapacityHit();
+                    return;
+                }
+                indexBytes = buildIndexLineBytes(hook, name, 0, "", "trigger", "");
+                dirBytes += indexBytes.length;
+                capacityWarned = false;
+            } catch (Throwable ignored) {
+                return;
+            }
+        }
+        enqueueWrite(null, null, indexBytes);
+    }
+
     // ---- RPC 返回值抓取（v1.6，v2.0 全量） ----
 
     /**
@@ -1889,7 +1967,7 @@ public final class CaptureStore {
             "ri3.call",
             "loadUrl / shouldInterceptRequest", "rj3.E",
             "OkHttp HTTP / WS", "Ariver WS JSAPI", "JSAPI 网络与子进程 RPC",
-            "原生 H5 传输层", "HttpURLConnection", "页内 JS 注入", "vo.d / nw4.r / executeSealed"};
+            "原生 H5 传输层", "HttpURLConnection", "页内 JS 注入", "vo.d / nw4.r / executeSealed / r86.w"};
     /** 用途说明（spec §4.2 表的用途说明列），供 UI 用。 */
     public static final String[] HOOK_POINT_DESCS = {
             "3.7.6 解密漏斗，抓完整模块/任务脚本字节码；4.0.0 已无此点，改走密封（sealed）",
@@ -1912,7 +1990,7 @@ public final class CaptureStore {
             "H5NetworkManager / HttpManager 等，请求/响应体",
             "Unity / Cocos 原生 SDK 的 HTTP 请求/响应体",
             "WebView 内 fetch / XHR / WebSocket 的请求体 + 响应体",
-            "XR 4.0.0 密封脚本：vo.d 解密后是明文脚本原文，nw4.r 返回解密后 String，executeSealed 是密封执行入口；抓到的记文本（XR脚本分类）"};
+            "XR 4.0.0 密封脚本：vo.d 解密后是明文脚本原文，nw4.r 返回解密后 String，executeSealed 是密封执行入口；抓到的记文本（XR脚本分类）。2.0.37 补：q32.j/l（密封预取实际走的 HTTP 入口）、getSealedModule 结果（Kind + 载荷元数据）、r86.w 预取结果（wc4 code/msg），预取失败时看得见断在哪"};
     /** 点所属来源（v2.0.35，设置页来源徽标用），与 HOOK_POINT_KEYS 对齐：
      * XRadiant = XR 自己的类；支付宝 = 支付宝/系统侧的类。 */
     public static final String[] HOOK_POINT_SOURCES = {

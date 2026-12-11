@@ -166,6 +166,8 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
      * 协程（解密后转 UTF-8 String），n44.getSealedModule 是密封模块加载。 */
     private static final String CLS_VO = "vo";
     private static final String CLS_NW4 = "nw4";
+    /** v2.0.37：r86.w 是密封预取的拉取协程（nw4.r → r86.w → q32.j/l）。 */
+    private static final String CLS_R86 = "r86";
     /** 系统 WebView（既是现有 H5 类，也是 gr 小程序类的 m_js 通道，见 maybeHookClass）。 */
     private static final String CLS_ANDROID_WEBVIEW = "android.webkit.WebView";
     private static final String CLS_FASTJSON_OBJECT = "com.alibaba.fastjson.JSONObject";
@@ -177,7 +179,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             CLS_XS1, CLS_ES1, CLS_RI3, CLS_NN4, CLS_MTOP_SERVICE,
             // v2.0.35：XR 4.0.0 混淆新名（与 3.7.6 旧名并存，双版本兼容）。
             CLS_N44, CLS_O44, CLS_PW0, CLS_RD, CLS_Y24,
-            CLS_Q32, CLS_V22, CLS_I34, CLS_VO, CLS_NW4,
+            CLS_Q32, CLS_V22, CLS_I34, CLS_VO, CLS_NW4, CLS_R86,
             // v2.0.8：gr 小程序 hook 的 30 个目标类（见 MiniProgramCaptureHook）
             "okhttp3.RealCall",
             "okhttp3.internal.connection.RealCall",
@@ -722,7 +724,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         if (CLS_I34.equals(name)) {
             return "ri3";
         }
-        if (CLS_VO.equals(name) || CLS_NW4.equals(name)) {
+        if (CLS_VO.equals(name) || CLS_NW4.equals(name) || CLS_R86.equals(name)) {
             return "sealed";
         }
         if (CLS_P01.equals(name)) {
@@ -861,6 +863,8 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                 hookVo(clazz);
             } else if (CLS_NW4.equals(name)) {
                 hookNw4(clazz);
+            } else if (CLS_R86.equals(name)) {
+                hookR86(clazz);
             } else if (CLS_MTOP_SERVICE.equals(name)) {
                 hookMtopClass(clazz);
             } else if (NEBULA_WEBVIEW_CLIENT_CLASS.equals(name)) {
@@ -1079,8 +1083,15 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
     }
 
     // n44.getSealedModule(String): SealedModuleLoadResult — 密封模块加载。
-    // 只记事件（模块名），不拆返回值结构（SealedModuleLoadResult 的字段形态
-    // 未证实，脚本本身由 vo.d / nw4.r 抓）。与 qj3.getModuleBytecode 同点。
+    // before-hook 只记事件（模块名）。v2.0.37 补 after-hook：读返回值
+    // 的 kind（FOUND / NOT_IN_SNAPSHOT / SEALED_FAILURE）与 payload
+    // 元数据（taskId、taskRevision、sessionId、ciphertext/iv 长度），记
+    // noteSealedModuleResult。字段形态已由 4.0.0 dex 实证
+    // （SealedModuleLoadResult：kind/payload/reason；
+    // SealedModulePayload：bytecodeFormatId/ciphertext/hostId/iv/
+    // schemaVersion/sessionId/taskId/taskRevision）。缓存命中时这是唯一
+    // 能看到载荷的点（vo.d 不跑）；预取失败时 kind 与 reason 告诉你断
+    // 在哪。只记元数据，不记密文本身。与 qj3.getModuleBytecode 同点。
     private static void hookSealedModule(Class<?> clazz) {
         try {
             XposedHelpers.findAndHookMethod(clazz, "getSealedModule", String.class,
@@ -1094,6 +1105,85 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                             } catch (Throwable ignored) {
                             }
                         }
+
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                String module = param.args != null
+                                        && param.args.length > 0
+                                        && param.args[0] instanceof String
+                                        ? (String) param.args[0] : null;
+                                Object result = param.getResult();
+                                if (result == null) {
+                                    CaptureStore.noteSealedModuleResult(module,
+                                            "null", null, null, null, null, -1, -1);
+                                    return;
+                                }
+                                String kind = null;
+                                Object payload = null;
+                                String reason = null;
+                                try {
+                                    Object k = findField(result.getClass(),
+                                            "kind").get(result);
+                                    kind = k == null ? null : String.valueOf(k);
+                                } catch (Throwable ignored) {
+                                }
+                                try {
+                                    payload = findField(result.getClass(),
+                                            "payload").get(result);
+                                } catch (Throwable ignored) {
+                                }
+                                try {
+                                    Object r = findField(result.getClass(),
+                                            "reason").get(result);
+                                    reason = r instanceof String ? (String) r : null;
+                                } catch (Throwable ignored) {
+                                }
+                                String taskId = null;
+                                String taskRev = null;
+                                String sessionId = null;
+                                int cipherLen = -1;
+                                int ivLen = -1;
+                                if (payload != null) {
+                                    try {
+                                        Object t = findField(payload.getClass(),
+                                                "taskId").get(payload);
+                                        taskId = t instanceof String ? (String) t : null;
+                                    } catch (Throwable ignored) {
+                                    }
+                                    try {
+                                        Object t = findField(payload.getClass(),
+                                                "taskRevision").get(payload);
+                                        taskRev = t instanceof String ? (String) t : null;
+                                    } catch (Throwable ignored) {
+                                    }
+                                    try {
+                                        Object t = findField(payload.getClass(),
+                                                "sessionId").get(payload);
+                                        sessionId = t instanceof String ? (String) t : null;
+                                    } catch (Throwable ignored) {
+                                    }
+                                    try {
+                                        Object c = findField(payload.getClass(),
+                                                "ciphertext").get(payload);
+                                        cipherLen = c instanceof byte[]
+                                                ? ((byte[]) c).length : -1;
+                                    } catch (Throwable ignored) {
+                                    }
+                                    try {
+                                        Object v = findField(payload.getClass(),
+                                                "iv").get(payload);
+                                        ivLen = v instanceof byte[]
+                                                ? ((byte[]) v).length : -1;
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                                CaptureStore.noteSealedModuleResult(module, kind,
+                                        reason, taskId, taskRev, sessionId,
+                                        cipherLen, ivLen);
+                            } catch (Throwable ignored) {
+                            }
+                        }
                     });
             log("hooked n44.getSealedModule");
         } catch (Throwable t) {
@@ -1101,10 +1191,70 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         }
     }
 
+    // r86.w（v2.0.37）：密封预取的拉取协程（nw4.r → r86.w → q32.j/l），
+    // 完成时返回 wc4（code / data / msg / symbolicCode）。after-hook
+    // 只在完成那次调用记结果：挂起那次返回 COROUTINE_SUSPENDED，没有
+    // code/msg 字段，跳过（与 hookNw4 同款挂起函数处理）；失败时看
+    // code/msg/symbolicCode，比现在两眼一抹黑强。只读不改。归 sealed 点。
+    private static void hookR86(final Class<?> clazz) {
+        int n = hookAllMethodsByName(clazz, "w", new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                try {
+                    Object result = param.getResult();
+                    if (result == null) {
+                        return;
+                    }
+                    int code = -1;
+                    boolean hasCode = false;
+                    try {
+                        Object c = findField(result.getClass(), "code").get(result);
+                        if (c instanceof Integer) {
+                            code = (Integer) c;
+                            hasCode = true;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    if (!hasCode) {
+                        return; // 挂起返回值或非 wc4，无字段可读
+                    }
+                    String msg = null;
+                    String sym = null;
+                    try {
+                        Object m = findField(result.getClass(), "msg").get(result);
+                        msg = m instanceof String ? (String) m : null;
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        Object s = findField(result.getClass(),
+                                "symbolicCode").get(result);
+                        sym = s instanceof String ? (String) s : null;
+                    } catch (Throwable ignored) {
+                    }
+                    String module = null;
+                    if (param.args != null && param.args.length > 0
+                            && param.args[0] instanceof String) {
+                        module = (String) param.args[0];
+                    }
+                    CaptureStore.noteSealedFetch(module, code, msg, sym);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        if (n > 0) {
+            log("hooked r86.w (sealed prefetch result capture)");
+        } else {
+            log("hook r86.w failed: no method named w");
+            hooked.remove(CLS_R86);
+        }
+    }
+
     // QuickJSContext.executeSealed（v2.0.35，XR 4.0.0 密封执行入口）：
-    // 2 个重载，参数含多个 String（其一为脚本原文）与 2 个 byte[]（密封载荷/
-    // 密钥材料，不是脚本，不记）。before-hook 里扫 String 参数：像脚本的
-    // （够长且含 JS 标记）记 captureXrScript；短的第一个作名字。MD5 去重
+    // 2 个重载，参数含 5–6 个 String 与 2 个 byte[]。v2.0.37 勘误：
+    // dex 实证 n34.a 传的是模块名/会话类短字段，脚本在密封 byte[] 里、
+    // native 内解密，String 参数里没有脚本原文——这段 before-hook
+    // 只是兜底扫一遍（够长且含 JS 标记才记），指望它抓原文是指望错了，
+    // 真正的明文点是 vo.d / nw4.r。短的第一个 String 作名字。MD5 去重
     // 会把与 vo.d / nw4.r 同一份脚本的重复记掉。
     private static void hookExecuteSealed(Class<?> clazz) {
         int n = hookAllMethodsByName(clazz, "executeSealed", new XC_MethodHook() {
@@ -1526,6 +1676,51 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         } else {
             log("hook xs1.c failed: no method named c");
             hooked.remove(CLS_XS1); // 允许重试循环稍后再试
+        }
+        // v2.0.37：q32.j/l 是密封预取（r86.w）实际走的入口——带 Type 的
+        // 泛型版，参数（URL、方法、Type、Map、续体），c 只覆盖无 Type 的
+        // 调用。按名挂；3.7.6 的 xs1 没有 j/l 方法，返回 0、无害。
+        // 注意：j/l 是挂起函数，before-hook 在启动与每次续体时都会触发，
+        // 同一请求可能记两次（pending 槽后写的盖先写的，内容相同）；
+        // 响应不走 v22 构造器（走协程返回值 wc4，见 hookR86），pending
+        // 槽会在下一条请求到来时按“无响应”刷掉，不丢记录。
+        final XC_MethodHook prefetchHook = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                try {
+                    if (param.args == null || param.args.length < 2) {
+                        return;
+                    }
+                    String url = param.args[0] instanceof String
+                            ? (String) param.args[0] : null;
+                    String method = param.args[1] instanceof String
+                            ? (String) param.args[1] : null;
+                    if (url == null || url.isEmpty()) {
+                        return;
+                    }
+                    StringBuilder body = new StringBuilder();
+                    if (param.args.length > 2 && param.args[2] != null) {
+                        body.append("type=").append(String.valueOf(param.args[2]));
+                    }
+                    if (param.args.length > 3 && param.args[3] != null) {
+                        if (body.length() > 0) {
+                            body.append(" | ");
+                        }
+                        body.append("map=").append(String.valueOf(param.args[3]));
+                    }
+                    String b = body.toString();
+                    if (b.length() > 2000) {
+                        b = b.substring(0, 2000) + "…(truncated)";
+                    }
+                    CaptureStore.noteHttpRequest(url, method, b, null, null);
+                } catch (Throwable ignored) {
+                }
+            }
+        };
+        int nj = hookAllMethodsByName(clazz, "j", prefetchHook);
+        int nl = hookAllMethodsByName(clazz, "l", prefetchHook);
+        if (nj + nl > 0) {
+            log("hooked q32.j/l (sealed prefetch HTTP request capture)");
         }
     }
 
