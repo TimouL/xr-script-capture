@@ -39,7 +39,7 @@ public class SettingsActivity extends Activity {
             "脚本", "RPC", "Mtop", "xlight", "厂商 HTTP", "H5", "触发", "小程序"};
     /** 只抓脚本预设开的点（nn4.f + qj3.getModuleBytecode + 密封脚本），按 key 找下标。
      * v2.0.35：加上 sealed——4.0.0 的脚本全走密封路径，不开它“只抓脚本”会抓不到。 */
-    private static final String[] SCRIPT_ONLY_KEYS = {"nn4", "qj3", "sealed"};
+    private static final String[] SCRIPT_ONLY_KEYS = {"nn4", "qj3", "sealed", "xr40sealed"};
     /** 自动上传仓库名默认值（§6.5；用户可改，不写死在上传逻辑里）。 */
     private static final String DEFAULT_UPLOAD_REPO = "TimouL/xr-reverse-research";
 

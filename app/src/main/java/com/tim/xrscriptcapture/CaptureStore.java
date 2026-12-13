@@ -962,59 +962,6 @@ public final class CaptureStore {
         enqueueWrite(keyFile, key, indexBytes);
     }
 
-    /** v2.0.42：KEM 握手的另两个材料——kemCiphertext（KEM 密文）与 signKey（签名密钥）。
-     * 与 encKey 同一 session 归档到 sealed/keys/kem-<session>.kem / .sign。
-     * 会话级 key 动态变，三个材料必须成套按 session 落盘，解密器才能配对。
-     * 文件名算法与 saveSealedKemKey 完全一致（session 空时用 encKey 的 md5 前 8），
-     * 保证 .key/.kem/.sign 三份前缀相同、能配对。材料原文只落文件、不进 index/日志；
-     * 空数组跳过。 */
-    public static void saveSealedKemMaterials(String sessionId, byte[] encKey,
-                                              byte[] kemCiphertext, byte[] signKey) {
-        if (!isWithinWindow() || encKey == null || encKey.length == 0) {
-            return;
-        }
-        String fileName;
-        try {
-            fileName = "kem-" + ((sessionId == null || sessionId.isEmpty())
-                    ? md5Hex(encKey).substring(0, 8)
-                    : safeFilePart(sessionId));
-        } catch (Throwable ignored) {
-            fileName = "kem-unknown";
-        }
-        writeSealedKeyFile(fileName + ".kem", kemCiphertext);
-        writeSealedKeyFile(fileName + ".sign", signKey);
-    }
-
-    /** 写一份 sealed 密钥类材料到 sealed/keys/（v2.0.42，KEM 材料共用）。
-     * 原文只落盘、不进 index/日志，走 enqueueWrite 异步（与 saveSealedKemKey 一致）；
-     * 空或容量不足时跳过。 */
-    private static void writeSealedKeyFile(String name, byte[] data) {
-        if (data == null || data.length == 0 || !isWithinWindow()) {
-            return;
-        }
-        synchronized (CaptureStore.class) {
-            try {
-                if (!hasCapacity(data.length + 256)) {
-                    onCapacityHit();
-                    return;
-                }
-                dirBytes += data.length;
-            } catch (Throwable t) {
-                HookEntry.log("writeSealedKeyFile failed: " + t);
-                return;
-            }
-        }
-        try {
-            File dir = new File(DIR, "sealed/keys");
-            if (!dir.exists()) {
-                dir.mkdirs();
-            }
-            enqueueWrite(new File(dir, name), data, null);
-        } catch (Throwable t) {
-            HookEntry.log("writeSealedKeyFile enqueue failed: " + t);
-        }
-    }
-
     /** 存一条密封 AAD 上下文（v2.0.39）：追加到 sealed/contexts.jsonl，每行一次 mw4.b 握手。
      * vo.d 的 GCM AAD（dex 实证）= "XRADIANT-RESPONSE-V2\n" + wn4.a + "\n" + ow4.c
      * + "\n" + vt0.responseNonce + "\n" + vt0.responseTimestamp + "\n" + ow4.a + "\n" + ow4.b
@@ -1099,40 +1046,6 @@ public final class CaptureStore {
             }
         } catch (Throwable t) {
             HookEntry.log("noteSealedVt0 failed: " + t);
-        }
-    }
-
-    /** v2.0.42：记一条会话绑定时序（QuickJSContext.bindSealedSession(String)）。
-     * 追加到 sealed/session-bind.jsonl，每行 {observedAt, sessionId}。解密器据此
-     * 判断某份 key/密文属于哪个会话、是否过期。 */
-    public static void noteSealedSessionBind(String sessionId) {
-        if (!isWithinWindow()) {
-            return;
-        }
-        try {
-            String json = "{\"observedAt\":" + System.currentTimeMillis()
-                    + ",\"sessionId\":\"" + esc(sessionId == null ? "" : sessionId) + "\"}\n";
-            byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
-            synchronized (CaptureStore.class) {
-                if (!hasCapacity(bytes.length + 256)) {
-                    onCapacityHit();
-                    return;
-                }
-                dirBytes += bytes.length;
-                try {
-                    File dir = new File(DIR, "sealed");
-                    if (!dir.exists()) {
-                        dir.mkdirs();
-                    }
-                    try (FileOutputStream out = new FileOutputStream(
-                            new File(dir, "session-bind.jsonl"), true)) {
-                        out.write(bytes);
-                    }
-                } catch (Throwable ignored) {
-                }
-            }
-        } catch (Throwable t) {
-            HookEntry.log("noteSealedSessionBind failed: " + t);
         }
     }
 
@@ -2391,25 +2304,25 @@ public final class CaptureStore {
             "nn4", "qj3", "qexec", "p01", "h25", "qce",
             "ob", "mtop", "ii3", "xs1", "es1", "ri3", "h5", "rj3",
             "m_ok", "m_ws", "m_api", "m_h5", "m_huc", "m_js", "sealed",
-            "sealedForceMiss"};
+            "sealedForceMiss", "xr40sealed"};
     /** 点级默认值：Tier 1/2 为 true，Tier 3（qexec/p01/h25/qce/sealedForceMiss）为 false。 */
     public static final boolean[] HOOK_POINT_DEFAULTS = {
             true, true, false, false, false, false,
             true, true, true, true, true, true, true, true,
             true, true, true, true, true, true, true,
-            false};
+            false, true};
     /** 1=核心 / 2=常用 / 3=备用，与 HOOK_POINT_KEYS 对齐。 */
     public static final int[] HOOK_POINT_TIERS = {
             1, 2, 3, 3, 3, 3,
             1, 1, 1, 1, 1, 1, 2, 2,
             2, 2, 2, 2, 2, 2, 1,
-            3};
+            3, 1};
     /** 点所属大类 key（HOOK_KEYS 里的值），与 HOOK_POINT_KEYS 对齐。 */
     public static final String[] HOOK_POINT_CATEGORIES = {
             HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT,
             HOOK_RPC, HOOK_MTOP, HOOK_XLIGHT, HOOK_HTTP, HOOK_HTTP, HOOK_HTTP, HOOK_H5, HOOK_TRIGGER,
             HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_SCRIPT,
-            HOOK_SCRIPT};
+            HOOK_SCRIPT, HOOK_SCRIPT};
     /** 显示名（spec §4.2 表的 hook 点列），供 UI 用。 */
     public static final String[] HOOK_POINT_NAMES = {
             "nn4.f", "qj3.getModuleBytecode", "QuickJS.execute", "p01.b",
@@ -2419,7 +2332,7 @@ public final class CaptureStore {
             "loadUrl / shouldInterceptRequest", "rj3.E",
             "OkHttp HTTP / WS", "Ariver WS JSAPI", "JSAPI 网络与子进程 RPC",
             "原生 H5 传输层", "HttpURLConnection", "页内 JS 注入", "vo.d / nw4.r / executeSealed / r86.w",
-            "强制冷 miss（密封）"};
+            "强制冷 miss（密封）", "XR 4.0 四件套（executeSealed/握手）"};
     /** 用途说明（spec §4.2 表的用途说明列），供 UI 用。 */
     public static final String[] HOOK_POINT_DESCS = {
             "3.7.6 解密漏斗，抓完整模块/任务脚本字节码；4.0.0 已无此点，改走密封（sealed）",
@@ -2443,7 +2356,8 @@ public final class CaptureStore {
             "Unity / Cocos 原生 SDK 的 HTTP 请求/响应体",
             "WebView 内 fetch / XHR / WebSocket 的请求体 + 响应体",
             "XR 4.0.0 密封脚本：vo.d 解密后是明文脚本原文，nw4.r 返回解密后 String，executeSealed 是密封执行入口；抓到的记文本（XR脚本分类）。2.0.37 补：q32.j/l（密封预取实际走的 HTTP 入口）、getSealedModule 结果（Kind + 载荷元数据）、r86.w 预取结果（wc4 code/msg），预取失败时看得见断在哪。2.0.38 补：FOUND 时存密文备份（sealed/ 目录）、mw4.b 会话密钥备份（sealed/keys/），强制冷 miss 见 sealedForceMiss 点。2.0.39 补：mw4.b 握手上下文（wn4.a + ow4.a/b/c，sealed/contexts.jsonl）与 d52.g 响应信封（nonce + 时间戳，sealed/vt0.jsonl），离线解密拼 AAD 用。2.0.40 补：performSealedHandshake 的 KEM 会话密钥（sealed/keys/kem-*.key，native 解密用）；d52.g 再存 vt0 密文本身（vt0.jsonl 的 ciphertext/iv 字段），Java AAD 那条路离线能解了；解密器加 native AAD 模式（XRADIANT-SCRIPT-AAD-V1 + 5 串，见 tools/DecryptSealed.java）",
-            "强制密封脚本走冷加载：下次遇到没抓过的版本，先谎称快照里没有，逼 XR 重新拉取解密，vo.d 就能抓到明文。只对没逼过的版本生效一次，且只在最近一次预取成功（r86.w code=200）时才逼。默认关；开它会让 XR 每个新版本脚本多一次网络拉取，开关即时生效，不用重启支付宝"};
+            "强制密封脚本走冷加载：下次遇到没抓过的版本，先谎称快照里没有，逼 XR 重新拉取解密，vo.d 就能抓到明文。只对没逼过的版本生效一次，且只在最近一次预取成功（r86.w code=200）时才逼。默认关；开它会让 XR 每个新版本脚本多一次网络拉取，开关即时生效，不用重启支付宝",
+            "XR 4.0 sealed 四件套抓取：executeSealed 全重载抓 cipher/iv 与参数组、performSealedHandshake/kemHandshakeNative 抓 encKey，落盘 XR40Capture/data 并可自动上传 Web 服务离线验签解密。关此点则四件套不抓（原 sealed 点的明文/预取抓取不受影响）；与 4.0 设置页总开关两层都开才抓"};
     /** 点所属来源（v2.0.35，设置页来源徽标用），与 HOOK_POINT_KEYS 对齐：
      * XR = XR 自己的类；支付宝 = 支付宝/系统侧的类。
      * （v2.0.39：XRadiant 改 XR，徽标字少占地方，不然空间不足会被挤压。） */
@@ -2451,7 +2365,7 @@ public final class CaptureStore {
             "XR", "XR", "XR", "XR", "XR", "XR",
             "XR", "支付宝", "XR", "XR", "XR", "XR", "支付宝", "XR",
             "支付宝", "支付宝", "支付宝", "支付宝", "支付宝", "支付宝", "XR",
-            "XR"};
+            "XR", "XR"};
     /** 当前点级判定结果（loadHooksLocked 算好），与 HOOK_POINT_KEYS 对齐。 */
     private static boolean[] hookPoints = HOOK_POINT_DEFAULTS.clone();
     /** 文件里是否写了该点的点键（points 对象里有没有该键）。 */

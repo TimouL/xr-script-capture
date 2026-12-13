@@ -48,7 +48,7 @@ public class HookEntry4 implements IXposedHookLoadPackage {
         }
     }
 
-    private boolean enabled() { return Config.load().master; }
+    private boolean enabled() { return Config.load().master && com.tim.xrscriptcapture.CaptureStore.isHookPointEnabled("xr40sealed"); }
 
     private void install(ClassLoader cl) {
         // 类名候选全挂再排除：QuickJSContext 可能在不同 dex
