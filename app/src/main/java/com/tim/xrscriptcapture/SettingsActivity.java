@@ -21,6 +21,9 @@ import android.widget.TextView;
 import android.widget.TimePicker;
 import android.widget.Toast;
 
+import com.tim.xrscriptcapture.xr40.Config;
+import com.tim.xrscriptcapture.xr40.Paths;
+
 /** 设置页（v2.0.8）：Hook 配置成分层配置页——大类分组（平铺，不是卡片）
  * 下面展开 hook 点，每点一行开关 +
  * hook 名（等宽字体）+ 分级徽章 + 用途说明；顶部 3 个预设（全部开启 /
@@ -119,8 +122,24 @@ public class SettingsActivity extends Activity {
     /** v2.0.31：安装结果广播接收器（终态回写状态行）。 */
     private android.content.BroadcastReceiver installResultReceiver;
 
-    /** 设置页分块卡片（2026-12-10）：5 张卡，顺序 抓取开关/时间与容量/GitHub 同步/
-     * 目录维护/应用更新；默认只展开抓取开关，其余收起。 */
+    /** XR 4.0 四件套设置（v2.0.47 并入本页卡片，原单独 SettingsActivity4 页已删）：
+     * 总开关/自动上传/仅 Wi-Fi/服务地址/待上传数，读写 xr40 Config 不变。
+     * 两层开关：本卡总开关是 4.0 总闸，「抓取开关」卡里的 xr40sealed 是名册点开关，
+     * 两者都开才抓（hook 侧守门不变）。 */
+    private Config xr40Cfg;
+    private Switch xr40MasterSwitch;
+    private Switch xr40AutoUploadSwitch;
+    private Switch xr40WifiSwitch;
+    private EditText xr40ServerInput;
+    private TextView xr40Stat;
+    /** refreshXr40Ui 里 setChecked 会触发监听，用它防递归保存。 */
+    private boolean xr40UiUpdating;
+    /** 待上传文件数（后台算，-1=未算完）；卡头摘要与卡内行共用。 */
+    private int xr40PendingFiles = -1;
+
+    /** 设置页分块卡片（2026-12-10）：6 张卡，顺序 抓取开关/时间与容量/GitHub 同步/
+     * 目录维护/XR 4.0 四件套/应用更新；默认只展开抓取开关，其余收起。
+     * XR 4.0 卡在速跳片里不单列（chipIds 对应位为 0）。 */
     private android.widget.ScrollView settingsScroll;
     private android.view.View[] settingCardBodies = new android.view.View[0];
     private TextView[] settingCardSummaries = new TextView[0];
@@ -133,12 +152,7 @@ public class SettingsActivity extends Activity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_settings);
         setupSettingCards();
-        findViewById(R.id.chip_jump_xr40).setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                startActivity(new android.content.Intent(SettingsActivity.this,
-                        com.tim.xrscriptcapture.xr40.SettingsActivity4.class));
-            }
-        });
+        setupXr40Settings();
 
         // 定时抓取：开关默认关（全天抓取）；开时只在窗口内记录。
         schedSwitch = findViewById(R.id.sched_switch);
@@ -425,17 +439,18 @@ public class SettingsActivity extends Activity {
     private void setupSettingCards() {
         settingsScroll = findViewById(R.id.settings_scroll);
         int[] headIds = {R.id.card_hooks_head, R.id.card_time_head, R.id.card_github_head,
-                R.id.card_dir_head, R.id.card_update_head};
+                R.id.card_dir_head, R.id.card_xr40_head, R.id.card_update_head};
         int[] bodyIds = {R.id.card_hooks_body, R.id.card_time_body, R.id.card_github_body,
-                R.id.card_dir_body, R.id.card_update_body};
+                R.id.card_dir_body, R.id.card_xr40_body, R.id.card_update_body};
         int[] summaryIds = {R.id.card_hooks_summary, R.id.card_time_summary,
-                R.id.card_github_summary, R.id.card_dir_summary, R.id.card_update_summary};
+                R.id.card_github_summary, R.id.card_dir_summary, R.id.card_xr40_summary,
+                R.id.card_update_summary};
         int[] chevronIds = {R.id.card_hooks_chevron, R.id.card_time_chevron,
-                R.id.card_github_chevron, R.id.card_dir_chevron, R.id.card_update_chevron};
+                R.id.card_github_chevron, R.id.card_dir_chevron, R.id.card_xr40_chevron,
+                R.id.card_update_chevron};
+        // XR 4.0 卡没有速跳 chip（v2.0.47 去掉单独入口），对应位填 0。
         int[] chipIds = {R.id.chip_jump_hooks, R.id.chip_jump_time, R.id.chip_jump_github,
-                R.id.chip_jump_dir, R.id.chip_jump_update};
-        int[] cardIds = {R.id.card_hooks, R.id.card_time, R.id.card_github,
-                R.id.card_dir, R.id.card_update};
+                R.id.chip_jump_dir, 0, R.id.chip_jump_update};
         settingCardBodies = new android.view.View[headIds.length];
         settingCardSummaries = new TextView[headIds.length];
         settingCardChevrons = new TextView[headIds.length];
@@ -447,7 +462,7 @@ public class SettingsActivity extends Activity {
             settingCardBodies[i] = findViewById(bodyIds[i]);
             settingCardSummaries[i] = findViewById(summaryIds[i]);
             settingCardChevrons[i] = findViewById(chevronIds[i]);
-            settingCardChips[i] = findViewById(chipIds[i]);
+            settingCardChips[i] = chipIds[i] == 0 ? null : findViewById(chipIds[i]);
             android.view.View head = findViewById(headIds[i]);
             if (head != null) {
                 head.setOnClickListener(new View.OnClickListener() {
@@ -497,7 +512,7 @@ public class SettingsActivity extends Activity {
             return;
         }
         final int[] cardIds = {R.id.card_hooks, R.id.card_time, R.id.card_github,
-                R.id.card_dir, R.id.card_update};
+                R.id.card_dir, R.id.card_xr40, R.id.card_update};
         final android.view.View card = findViewById(cardIds[idx]);
         if (card == null) {
             return;
@@ -532,11 +547,181 @@ public class SettingsActivity extends Activity {
         if (settingCardSummaries[3] != null) {
             settingCardSummaries[3].setText("重新扫描目录");
         }
-        if (settingCardSummaries[4] != null) {
+        if (settingCardSummaries.length > 4 && settingCardSummaries[4] != null
+                && xr40Cfg != null) {
+            settingCardSummaries[4].setText(
+                    (xr40Cfg.master ? "总开关开" : "总开关关")
+                            + " · " + (xr40Cfg.autoUpload ? "自动上传开" : "自动上传关")
+                            + " · 待上传 " + (xr40PendingFiles < 0
+                                    ? "—" : xr40PendingFiles + " 个文件"));
+        }
+        if (settingCardSummaries.length > 5 && settingCardSummaries[5] != null) {
             String latest = AppUpdateChecker.getLastKnownLatest(this);
-            settingCardSummaries[4].setText("当前 v" + BuildConfig.VERSION_NAME
+            settingCardSummaries[5].setText("当前 v" + BuildConfig.VERSION_NAME
                     + " · 最新" + (latest == null || latest.isEmpty() ? "未检查" : " v" + latest));
         }
+    }
+
+    /** XR 4.0 四件套卡（v2.0.47）：逻辑原样搬自已删的 SettingsActivity4——
+     * Config 读写不变，保存失败 Toast 并回滚开关，服务地址 trim+格式校验、
+     * 失焦/onPause 保存。主/分身各装一份，无「抓主号/抓分身」开关，
+     * 来源按 user id 自动标记。不引用 HookEntry4（compileOnly）。 */
+    private void setupXr40Settings() {
+        xr40Cfg = Config.load();
+        xr40MasterSwitch = findViewById(R.id.xr40_master_switch);
+        xr40AutoUploadSwitch = findViewById(R.id.xr40_auto_upload_switch);
+        xr40WifiSwitch = findViewById(R.id.xr40_wifi_switch);
+        xr40ServerInput = findViewById(R.id.xr40_server_input);
+        xr40Stat = findViewById(R.id.xr40_stat);
+        TextView dirs = findViewById(R.id.xr40_dirs);
+        if (dirs != null) {
+            dirs.setText("目录：config/ 设置 · data/ 四件套 · queue/ 待上传批次（分离存放）\n"
+                    + Paths.base().getAbsolutePath());
+        }
+        xr40UiUpdating = true;
+        xr40MasterSwitch.setChecked(xr40Cfg.master);
+        xr40AutoUploadSwitch.setChecked(xr40Cfg.autoUpload);
+        xr40WifiSwitch.setChecked(xr40Cfg.wifiOnly);
+        xr40ServerInput.setText(xr40Cfg.server);
+        xr40UiUpdating = false;
+        xr40MasterSwitch.setOnCheckedChangeListener(
+                new CompoundButton.OnCheckedChangeListener() {
+                    @Override
+                    public void onCheckedChanged(CompoundButton b, boolean c) {
+                        onXr40SwitchChanged(0, c);
+                    }
+                });
+        xr40AutoUploadSwitch.setOnCheckedChangeListener(
+                new CompoundButton.OnCheckedChangeListener() {
+                    @Override
+                    public void onCheckedChanged(CompoundButton b, boolean c) {
+                        onXr40SwitchChanged(1, c);
+                    }
+                });
+        xr40WifiSwitch.setOnCheckedChangeListener(
+                new CompoundButton.OnCheckedChangeListener() {
+                    @Override
+                    public void onCheckedChanged(CompoundButton b, boolean c) {
+                        onXr40SwitchChanged(2, c);
+                    }
+                });
+        xr40ServerInput.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override
+            public void onFocusChange(View v, boolean hasFocus) {
+                if (!hasFocus) {
+                    saveXr40Server();
+                }
+            }
+        });
+        xr40ServerInput.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override
+            public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
+                if (actionId == EditorInfo.IME_ACTION_DONE
+                        || actionId == EditorInfo.IME_ACTION_GO) {
+                    saveXr40Server();
+                    return true;
+                }
+                return false;
+            }
+        });
+        refreshXr40StatAsync();
+    }
+
+    private void onXr40SwitchChanged(int idx, boolean checked) {
+        if (xr40UiUpdating || xr40Cfg == null) {
+            return;
+        }
+        boolean old = idx == 0 ? xr40Cfg.master
+                : idx == 1 ? xr40Cfg.autoUpload : xr40Cfg.wifiOnly;
+        if (idx == 0) {
+            xr40Cfg.master = checked;
+        } else if (idx == 1) {
+            xr40Cfg.autoUpload = checked;
+        } else {
+            xr40Cfg.wifiOnly = checked;
+        }
+        if (!xr40Cfg.save()) {
+            if (idx == 0) {
+                xr40Cfg.master = old;
+            } else if (idx == 1) {
+                xr40Cfg.autoUpload = old;
+            } else {
+                xr40Cfg.wifiOnly = old;
+            }
+            xr40UiUpdating = true;
+            (idx == 0 ? xr40MasterSwitch
+                    : idx == 1 ? xr40AutoUploadSwitch : xr40WifiSwitch).setChecked(old);
+            xr40UiUpdating = false;
+            Toast.makeText(this, "保存失败，设置未生效", Toast.LENGTH_SHORT).show();
+        }
+        refreshSettingCardSummaries();
+    }
+
+    private void saveXr40Server() {
+        if (xr40ServerInput == null || xr40Cfg == null) {
+            return;
+        }
+        String v = xr40ServerInput.getText().toString().trim();
+        if (!v.isEmpty() && !v.startsWith("http://") && !v.startsWith("https://")) {
+            Toast.makeText(this, "服务地址须以 http:// 或 https:// 开头，未保存",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (v.equals(xr40Cfg.server)) {
+            return;
+        }
+        String old = xr40Cfg.server;
+        xr40Cfg.server = v;
+        if (!xr40Cfg.save()) {
+            xr40Cfg.server = old;
+            Toast.makeText(this, "保存失败，服务地址未生效", Toast.LENGTH_SHORT).show();
+        } else {
+            Toast.makeText(this, v.isEmpty() ? "已保存：不上传" : "已保存服务地址",
+                    Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /** 待上传数：data + queue 文件数，后台线程算（目录大时不卡设置页）。 */
+    private void refreshXr40StatAsync() {
+        if (xr40Stat == null) {
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final int data = countXr40Files(Paths.dataDir());
+                int queue = 0;
+                java.io.File[] batches = Paths.queueDir().listFiles();
+                if (batches != null) {
+                    for (java.io.File batch : batches) {
+                        if (batch.isDirectory()) {
+                            queue += countXr40Files(batch);
+                        } else {
+                            queue++;
+                        }
+                    }
+                }
+                final int queueCount = queue;
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isFinishing() || xr40Stat == null) {
+                            return;
+                        }
+                        xr40PendingFiles = data + queueCount;
+                        xr40Stat.setText("待上传：data " + data + " 个文件 · queue "
+                                + queueCount + " 个文件（上传成功后自动删除）");
+                        refreshSettingCardSummaries();
+                    }
+                });
+            }
+        }, "XRScriptCapture-xr40-stat").start();
+    }
+
+    private static int countXr40Files(java.io.File dir) {
+        java.io.File[] fs = dir == null ? null : dir.listFiles(
+                (d, n) -> (n.endsWith(".bin") || n.endsWith(".txt")) && !n.contains(".tmp"));
+        return fs == null ? 0 : fs.length;
     }
 
     /** 应用更新区：已知最新版（上次查到的）+ 启动检查开关状态。
@@ -781,6 +966,14 @@ public class SettingsActivity extends Activity {
         refreshSchedUi();
         refreshUploadLast();
         refreshHookCountsAsync();
+        refreshXr40StatAsync();
+    }
+
+    @Override
+    protected void onPause() {
+        // XR 4.0 服务地址：离开页面时保存（与原单独页一致）。
+        saveXr40Server();
+        super.onPause();
     }
 
     /** 目录占用放后台线程算（见 onResume 注释）；算完回主线程刷新显示。 */

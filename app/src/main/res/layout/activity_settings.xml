@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 设置页分块卡片版（2026-12-10，预览已过）：5 类设置各成一张白卡，可折叠；
+<!-- 设置页分块卡片版（2026-12-10，预览已过）：6 类设置各成一张白卡，可折叠；
+     XR 4.0 四件套设置（v2.0.47）同页成卡，不再单独成页、速跳片里也不单列；
      顶栏下是一排速跳片，点一下定位并展开那张卡。内容、开关、文字与原来 1:1，
      只改结构。默认只展开「抓取开关」，其余收起。
      顶栏：返回 ‹ + 设置 + “实时保存”灰药丸；抓取开关卡里的大类分组由
@@ -127,22 +128,6 @@
                     android:paddingTop="6dp"
                     android:paddingBottom="6dp"
                     android:text="目录维护"
-                    android:textSize="13sp"
-                    android:textColor="#212121"
-                    android:clickable="true"
-                    android:focusable="true" />
-
-                <TextView
-                    android:id="@+id/chip_jump_xr40"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginEnd="8dp"
-                    android:background="@drawable/chip_grey_bg"
-                    android:paddingStart="12dp"
-                    android:paddingEnd="12dp"
-                    android:paddingTop="6dp"
-                    android:paddingBottom="6dp"
-                    android:text="XR 4.0 抓取"
                     android:textSize="13sp"
                     android:textColor="#212121"
                     android:clickable="true"
@@ -757,7 +742,213 @@
             </LinearLayout>
         </LinearLayout>
 
-        <!-- 卡 5：应用更新 -->
+        <!-- 卡 5：XR 4.0 四件套（v2.0.47 并入同页：与其它卡同风格，可折叠；
+             原单独 SettingsActivity4 页与速跳 chip 已去掉） -->
+        <LinearLayout
+            android:id="@+id/card_xr40"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:background="@drawable/card_bg"
+            android:orientation="vertical"
+            android:padding="12dp">
+
+            <LinearLayout
+                android:id="@+id/card_xr40_head"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:clickable="true"
+                android:focusable="true">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="XR 4.0 四件套"
+                    android:textSize="16sp"
+                    android:textStyle="bold"
+                    android:textColor="#212121" />
+
+                <TextView
+                    android:id="@+id/card_xr40_summary"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:layout_marginStart="8dp"
+                    android:ellipsize="end"
+                    android:gravity="end"
+                    android:maxLines="1"
+                    android:text="总开关 — · 待上传 —"
+                    android:textSize="12sp"
+                    android:textColor="#666666" />
+
+                <TextView
+                    android:id="@+id/card_xr40_chevron"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="6dp"
+                    android:text="›"
+                    android:textSize="16sp"
+                    android:textColor="#757575" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/card_xr40_body"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="四件套（cipher/iv/params/encKey）数据源 · 只抓取，不加工。两层开关都要开才抓：本卡「抓取总开关」是 4.0 总闸，上面「抓取开关」卡里的 xr40sealed 是名册点开关，任一关都不抓（原 sealed 明文抓取不受总闸影响）。另须未手动暂停、在定时窗口内、未超容量上限。"
+                    android:textSize="13sp"
+                    android:textColor="#666666" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="抓取总开关"
+                            android:textSize="14sp"
+                            android:textColor="#212121" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="关闭后四件套不抓（原 sealed 明文抓取不受影响）"
+                            android:textSize="12sp"
+                            android:textColor="#757575" />
+                    </LinearLayout>
+
+                    <Switch
+                        android:id="@+id/xr40_master_switch"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="自动上传"
+                            android:textSize="14sp"
+                            android:textColor="#212121" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="成组后上传 Web 服务（cipher/iv/params/encKey）"
+                            android:textSize="12sp"
+                            android:textColor="#757575" />
+                    </LinearLayout>
+
+                    <Switch
+                        android:id="@+id/xr40_auto_upload_switch"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="仅 Wi-Fi 上传"
+                            android:textSize="14sp"
+                            android:textColor="#212121" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="非 Wi-Fi 时攒在本地，下次触发再传"
+                            android:textSize="12sp"
+                            android:textColor="#757575" />
+                    </LinearLayout>
+
+                    <Switch
+                        android:id="@+id/xr40_wifi_switch"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content" />
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="Web 服务地址（留空=不上传）"
+                    android:textSize="13sp"
+                    android:textColor="#666666" />
+
+                <EditText
+                    android:id="@+id/xr40_server_input"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:paddingStart="12dp"
+                    android:hint="http://192.168.1.10:8000"
+                    android:inputType="textUri"
+                    android:textSize="15sp" />
+
+                <TextView
+                    android:id="@+id/xr40_stat"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="待上传：计算中…"
+                    android:textSize="12sp"
+                    android:textColor="#666666" />
+
+                <TextView
+                    android:id="@+id/xr40_dirs"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="目录：config/ 设置 · data/ 四件套 · queue/ 待上传批次（分离存放）"
+                    android:textSize="12sp"
+                    android:textColor="#757575" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- 卡 6：应用更新 -->
         <LinearLayout
             android:id="@+id/card_update"
             android:layout_width="match_parent"

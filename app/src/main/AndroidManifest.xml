@@ -67,7 +67,6 @@
         <activity
             android:name=".ScriptViewActivity"
             android:exported="false" />
-        <activity android:name=".xr40.SettingsActivity4" android:exported="false" />
         <activity
             android:name=".SettingsActivity"
             android:exported="false" />
