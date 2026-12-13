@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <string.h>
 #include <stdio.h>
+#include <errno.h>
 #include <sys/mman.h>
 #include <android/log.h>
 
@@ -34,10 +35,13 @@ extern uintptr_t g_resume_ptr;   /* trampoline 末尾 ldr 用的全局，安装�
 static uintptr_t find_so_base(const char *name, uintptr_t *size_out) {
     char line[512];
     FILE *f = fopen("/proc/self/maps", "r");
-    if (!f) return 0;
+    if (!f) { LOGE("fopen /proc/self/maps failed errno=%d", errno); return 0; }
     uintptr_t base = 0, end = 0;
+    int lines = 0, matches = 0;
     while (fgets(line, sizeof(line), f)) {
+        lines++;
         if (strstr(line, name)) {
+            matches++;
             uintptr_t start, e;
             if (sscanf(line, "%lx-%lx", &start, &e) == 2) {
                 if (!base || start < base) base = start;
@@ -46,6 +50,7 @@ static uintptr_t find_so_base(const char *name, uintptr_t *size_out) {
         }
     }
     fclose(f);
+    if (!base) LOGE("maps scan: lines=%d matches=%d name=%s", lines, matches, name);
     if (size_out) *size_out = base ? end - base : 0;
     return base;
 }

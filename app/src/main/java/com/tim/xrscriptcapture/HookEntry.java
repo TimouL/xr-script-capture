@@ -579,7 +579,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             @Override
             public void run() {
                 try {
-                    long[] delays = {10000, 30000, 60000, 120000};
+                    long[] delays = {10000, 30000, 60000, 120000, 300000, 600000}; // native so 可能数分钟后才加载，延长补装窗口
                     for (long d : delays) {
                         Thread.sleep(d);
                         hookAlreadyLoaded(cl);
