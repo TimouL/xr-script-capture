@@ -276,7 +276,8 @@ public final class AppUpdateChecker {
         if (v == null || v.isEmpty()) {
             return null;
         }
-        String[] parts = v.split("\\.");
+        String core = v.split("[-+]", 2)[0];
+        String[] parts = core.split("\\.");
         int[] out = new int[parts.length];
         for (int i = 0; i < parts.length; i++) {
             try {
@@ -293,6 +294,9 @@ public final class AppUpdateChecker {
     public static int compareVersions(String a, String b) {
         int[] av = parseVersion(a);
         int[] bv = parseVersion(b);
+        if (av == null && bv == null) return 0;
+        if (av == null) return -1;
+        if (bv == null) return 1;
         int len = Math.max(av.length, bv.length);
         for (int i = 0; i < len; i++) {
             int x = i < av.length ? av[i] : 0;

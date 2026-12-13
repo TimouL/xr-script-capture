@@ -15,8 +15,8 @@ android {
         applicationId 'com.tim.xrscriptcapture'
         minSdk 28
         targetSdk 34
-        versionCode 54
-        versionName '2.0.43-xr40'
+        versionCode 55
+        versionName '2.0.44-xr40'
     }
 
     compileOptions {
