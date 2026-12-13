@@ -130,19 +130,36 @@ public class HookEntry4 implements IXposedHookLoadPackage {
 
     private void reportState() { reportStateStatic(); }
 
+    /** data 目录里已落盘的 aead_key 组数（v2.0.53）。hook_status.json
+     * 各进程整文件覆盖，只看本进程计数会让子进程的黄灯盖掉主进程绿灯；
+     * 落盘文件是跨进程共享事实，有即绿，任一进程上报都不降级。 */
+    private static int aeadKeyOnDisk() {
+        try {
+            String[] names = Paths.dataDir().list((dir, name) ->
+                    name.startsWith("aead_key_") && name.endsWith(".bin"));
+            return names == null ? 0 : names.length;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
     static void reportStateStatic() {
         try {
             boolean on = Config.load().master
                     && CaptureStore.isHookPointEnabled("xr40sealed");
+            int onDisk = on ? aeadKeyOnDisk() : 0;
             if (!on) {
                 CaptureStore.setHookPointState("xr40sealed",
                         CaptureStore.HOOK_STATE_BLACK,
                         "disabled (4.0 master or xr40sealed off)");
-            } else if (isInstalled() && AeadKeySink.aeadKeyHits.get() > 0) {
+            } else if (onDisk > 0
+                    || (isInstalled() && AeadKeySink.aeadKeyHits.get() > 0)) {
                 CaptureStore.setHookPointState("xr40sealed",
                         CaptureStore.HOOK_STATE_GREEN,
                         "hooked executeSealed+handshake+aead_key, hits=" + hits.get()
-                                + " aeadKeyHits=" + AeadKeySink.aeadKeyHits.get());
+                                + " aeadKeyHits=" + AeadKeySink.aeadKeyHits.get()
+                                + " aeadKeyOnDisk=" + onDisk
+                                + " installed=" + isInstalled());
             } else if (isInstalled()) {
                 // Java 侧已挂但 aead_key 未接入/未命中：不假绿（线路2 待接入）
                 CaptureStore.setHookPointState("xr40sealed",

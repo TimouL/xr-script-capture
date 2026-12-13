@@ -704,6 +704,12 @@ public final class CaptureStore {
     }
 
     private static void noteSealedEvent(String hook, String name) {
+        noteSealedEvent(hook, name, "trigger");
+    }
+
+    /** v2.0.53：kind 由调用方定。旧 sealed 事件保持 trigger；
+     * XR 4.0 四件套/握手记录走 xrs，进主界面「XR脚本」分类。 */
+    private static void noteSealedEvent(String hook, String name, String kind) {
         if (!isWithinWindow()) {
             return;
         }
@@ -717,7 +723,7 @@ public final class CaptureStore {
                     onCapacityHit();
                     return;
                 }
-                indexBytes = buildIndexLineBytes(hook, name, 0, "", "trigger", "");
+                indexBytes = buildIndexLineBytes(hook, name, 0, "", kind, "");
                 dirBytes += indexBytes.length;
                 capacityWarned = false;
             } catch (Throwable ignored) {
@@ -1927,12 +1933,27 @@ public final class CaptureStore {
     }
 
     /** v2.0.46：四件套落盘后把字节计入目录占用累计，并记一行 index 事件
-     * （hook="xr40sealed"，供设置页计数与诊断；kind=trigger、无文件）。 */
+     * （hook="xr40sealed"，供设置页计数与诊断；无文件）。
+     * v2.0.53：kind 改 xrs 进「XR脚本」分类（此前误进 trigger），
+     * name 写人话，四件套/aead_key/握手一眼能分。 */
     public static void noteXr40Capture(String groupId, long bytes) {
         synchronized (CaptureStore.class) {
             dirBytes += Math.max(0, bytes);
         }
-        noteSealedEvent("xr40sealed", groupId == null ? "" : groupId);
+        String id = groupId == null ? "" : groupId;
+        String name;
+        if (id.startsWith("group")) {
+            name = "密封脚本四件套 " + id;
+        } else if (id.startsWith("aead_key")) {
+            name = "密封脚本 aead_key " + id.substring("aead_key".length());
+        } else if (id.startsWith("aad")) {
+            name = "密封脚本 aad " + id.substring("aad".length());
+        } else if (id.startsWith("key_")) {
+            name = "握手 enckey " + id.substring("key_".length());
+        } else {
+            name = "密封脚本 " + id;
+        }
+        noteSealedEvent("xr40sealed", name, "xrs");
     }
 
     // ---- 容量上限（v2.0） ----
