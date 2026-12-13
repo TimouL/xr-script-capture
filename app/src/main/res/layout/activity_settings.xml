@@ -276,7 +276,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:text="核心点默认开，备用点（pw0/强制冷 miss）默认关。开关实时保存到 hooks.json，保存失败会提示；改动需重启支付宝后生效（强制冷 miss 即时生效）。“全部开启”不含强制冷 miss；“只抓脚本”只开 qj3、sealed 与 xr40sealed 四件套（cipher/iv/params/encKey），不开 RPC/HTTP/小程序等。"
+                    android:text="核心点默认开，备用点（pw0/强制冷 miss）默认关。开关实时保存到 hooks.json，保存失败会提示；改动需重启支付宝后生效（强制冷 miss 即时生效）。“全部开启”不含强制冷 miss；“只抓脚本”只开 qj3、sealed 与 xr40sealed 四件套（cipher/iv/params/scriptKey），不开 RPC/HTTP/小程序等。"
                     android:textColor="#757575"
                     android:textSize="12sp" />
             </LinearLayout>
@@ -804,7 +804,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
-                    android:text="四件套（cipher/iv/params/encKey）数据源 · 只抓取，不加工。两层开关都要开才抓：本卡「抓取总开关」是 4.0 总闸，上面「抓取开关」卡里的 xr40sealed 是名册点开关，任一关都不抓（原 sealed 明文抓取不受总闸影响）。另须未手动暂停、在定时窗口内、未超容量上限。"
+                    android:text="四件套（cipher/iv/params/scriptKey）数据源 · 只抓取，不加工。两层开关都要开才抓：本卡「抓取总开关」是 4.0 总闸，上面「抓取开关」卡里的 xr40sealed 是名册点开关，任一关都不抓（原 sealed 明文抓取不受总闸影响）。另须未手动暂停、在定时窗口内、未超容量上限。"
                     android:textSize="13sp"
                     android:textColor="#666666" />
 
@@ -865,7 +865,7 @@
                         <TextView
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:text="成组后上传 Web 服务（cipher/iv/params/encKey）"
+                            android:text="成组后上传 Web 服务（cipher/iv/params/scriptKey）"
                             android:textSize="12sp"
                             android:textColor="#757575" />
                     </LinearLayout>

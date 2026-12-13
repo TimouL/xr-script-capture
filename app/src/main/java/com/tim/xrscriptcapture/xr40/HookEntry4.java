@@ -32,7 +32,11 @@ import java.util.concurrent.atomic.AtomicInteger;
  *   （文件名 <tag>_<seq>_<tid>_<ts>，后端 parse_name 取末两段 tid/ts 不变），
  *   tmp 写完 rename，上传只看完整文件；params 随组一起上传。
  * - 握手双挂去重：同一 encKey 2 秒内只存一次（perform 与 native 双触发）。
- * AAD native 内拼、Java 层无原文：上传参数组供后端重建候选（未证实逐字节一致）。
+ *   encKey 已证伪不是解密钥匙（兄弟分支），落盘改名 enckey_ 不进验签候选；
+ *   真钥匙 scriptKey 只在 native，接入落点见 ScriptKeySink（线路2）。
+ * - executeSealed before 按线程武装组后缀、after 解除，native 同线程命中
+ *   调 ScriptKeySink.onScriptKey(key) 即与本组 cipher/iv/params 同后缀落盘。
+ * AAD 由 params 重建（21:41 同轮实证与 native 原文逐字节一致）。
  */
 public class HookEntry4 implements IXposedHookLoadPackage {
     static final AtomicInteger hits = new AtomicInteger();
@@ -95,13 +99,22 @@ public class HookEntry4 implements IXposedHookLoadPackage {
     }
 
     private boolean enabled(long needBytes) {
+        return enabledForScriptKey(needBytes);
+    }
+
+    /** ScriptKeySink 共用同一守门：总开关 AND xr40sealed AND 窗口 AND 容量。 */
+    static boolean enabledForScriptKey(long needBytes) {
         return Config.load().master
                 && CaptureStore.isHookPointEnabled("xr40sealed")
                 && CaptureStore.isWithinWindow()
                 && CaptureStore.hasCapacityForXr40(needBytes);
     }
 
-    private void reportState() {
+    static android.content.Context appContext() { return appCtx; }
+
+    private void reportState() { reportStateStatic(); }
+
+    static void reportStateStatic() {
         try {
             boolean on = Config.load().master
                     && CaptureStore.isHookPointEnabled("xr40sealed");
@@ -109,10 +122,17 @@ public class HookEntry4 implements IXposedHookLoadPackage {
                 CaptureStore.setHookPointState("xr40sealed",
                         CaptureStore.HOOK_STATE_BLACK,
                         "disabled (4.0 master or xr40sealed off)");
-            } else if (isInstalled()) {
+            } else if (isInstalled() && ScriptKeySink.scriptKeyHits.get() > 0) {
                 CaptureStore.setHookPointState("xr40sealed",
                         CaptureStore.HOOK_STATE_GREEN,
-                        "hooked executeSealed+handshake, hits=" + hits.get());
+                        "hooked executeSealed+handshake+scriptKey, hits=" + hits.get()
+                                + " scriptKeyHits=" + ScriptKeySink.scriptKeyHits.get());
+            } else if (isInstalled()) {
+                // Java 侧已挂但 scriptKey 未接入/未命中：不假绿（线路2 待接入）
+                CaptureStore.setHookPointState("xr40sealed",
+                        CaptureStore.HOOK_STATE_YELLOW,
+                        "hooked executeSealed+handshake, awaiting scriptKey (native), hits="
+                                + hits.get() + " scriptKeyHits=0");
             } else {
                 CaptureStore.setHookPointState("xr40sealed",
                         CaptureStore.HOOK_STATE_YELLOW,
@@ -169,6 +189,7 @@ public class HookEntry4 implements IXposedHookLoadPackage {
                             int tid = Process.myTid();
                             int group = seq.incrementAndGet();
                             String suffix = "_" + group + "_" + tid + "_" + ts;
+                            ScriptKeySink.arm(suffix);
                             List<String> strs = new ArrayList<>();
                             int cipherIdx = 0;
                             int ivIdx = 0;
@@ -202,6 +223,9 @@ public class HookEntry4 implements IXposedHookLoadPackage {
                                     + t.getClass().getSimpleName() + ": " + t);
                         }
                     }
+                    @Override protected void afterHookedMethod(MethodHookParam p) {
+                        ScriptKeySink.disarm();
+                    }
                 });
                 n++;
             } catch (Throwable t) {
@@ -234,7 +258,7 @@ public class HookEntry4 implements IXposedHookLoadPackage {
                         }
                     }
                     int group = seq.incrementAndGet();
-                    save("aead_key_" + hash.substring(0, 8) + "_" + group + "_"
+                    save("enckey_" + hash.substring(0, 8) + "_" + group + "_"
                             + Process.myTid() + "_" + now + ".bin", key);
                     hits.incrementAndGet();
                     CaptureStore.noteXr40Capture("key_" + hash.substring(0, 8), key.length);
@@ -265,8 +289,12 @@ public class HookEntry4 implements IXposedHookLoadPackage {
 
     static File outDir() { return Paths.dataDir(); }
 
-    /** tmp 写完 rename：上传方永远只看到完整文件。 */
     private void save(String name, byte[] data) throws Exception {
+        saveAtomic(name, data);
+    }
+
+    /** tmp 写完 rename：上传方永远只看到完整文件。ScriptKeySink 共用。 */
+    static void saveAtomic(String name, byte[] data) throws Exception {
         File dir = outDir();
         File tmp = new File(dir, name + ".tmp-" + Process.myPid()
                 + "-" + Thread.currentThread().getId());
