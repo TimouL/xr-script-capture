@@ -94,6 +94,16 @@ public class HookEntry4 implements IXposedHookLoadPackage {
     /** HookEntry.scheduleRetry 周期调用（v2.0.46），装上后自动停。 */
     public static void retryInstall(ClassLoader cl) {
         if ((isInstalled() && installedNative) || cl == null) return;
+        // native 补装不依赖 QuickJSContext 类解析：初装时 so 常未进 maps，
+        // 重试的 cl 又解析不到 XR 的类，必须独立重试 native，否则永远装不上。
+        if (!installedNative) {
+            try {
+                installedNative = NativeAeadHook.install(AeadKeySink.class);
+                if (installedNative) reportStateStatic();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (isInstalled()) return;
         try {
             new HookEntry4().install(cl);
         } catch (Throwable ignored) {
