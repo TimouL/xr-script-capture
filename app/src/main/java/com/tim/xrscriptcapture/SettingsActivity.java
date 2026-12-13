@@ -133,6 +133,12 @@ public class SettingsActivity extends Activity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_settings);
         setupSettingCards();
+        findViewById(R.id.chip_jump_xr40).setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startActivity(new android.content.Intent(SettingsActivity.this,
+                        com.tim.xrscriptcapture.xr40.SettingsActivity4.class));
+            }
+        });
 
         // 定时抓取：开关默认关（全天抓取）；开时只在窗口内记录。
         schedSwitch = findViewById(R.id.sched_switch);

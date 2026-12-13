@@ -133,6 +133,22 @@
                     android:focusable="true" />
 
                 <TextView
+                    android:id="@+id/chip_jump_xr40"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="8dp"
+                    android:background="@drawable/chip_grey_bg"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:paddingTop="6dp"
+                    android:paddingBottom="6dp"
+                    android:text="XR 4.0 抓取"
+                    android:textSize="13sp"
+                    android:textColor="#212121"
+                    android:clickable="true"
+                    android:focusable="true" />
+
+                <TextView
                     android:id="@+id/chip_jump_update"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
