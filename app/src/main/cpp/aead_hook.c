@@ -1,10 +1,13 @@
 #define _GNU_SOURCE
 #include "aead_hook.h"
 #include <dlfcn.h>
+#include <link.h>
+#include <elf.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <errno.h>
 #include <sys/mman.h>
 #include <android/log.h>
@@ -30,15 +33,42 @@ static volatile int g_compare_done = 0; /* 只 dump 一次 */
 extern void aead_trampoline(void);
 extern uintptr_t g_resume_ptr;   /* trampoline 末尾 ldr 用的全局，安装时赋值 */
 
-/* 从 /proc/self/maps 找 so 的加载基址（第一个 r-xp 映射的起始）。
- * Android so 通常整段映射，基址 = 首个含 so 名的映射 start。 */
+/* 找 so 加载基址。主进程实测 /proc/self/maps 自扫描 5270 行 matches=0，
+ * 而外部 root 读同一进程 maps 明明有该 so（子进程自扫描却能匹配）——
+ * 主进程内 maps 路径不可靠（疑似被 hook/重定向）。改以 dl_iterate_phdr
+ * 为主（linker 自己的登记，不读 maps），maps 动态行长扫描兜底。 */
+struct find_ctx { const char *name; uintptr_t base; uintptr_t size; };
+static int find_cb(struct dl_phdr_info *info, size_t sz, void *data) {
+    (void)sz;
+    struct find_ctx *c = (struct find_ctx *)data;
+    if (!info->dlpi_name || !strstr(info->dlpi_name, c->name)) return 0;
+    uintptr_t end = 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *p = &info->dlpi_phdr[i];
+        if (p->p_type == PT_LOAD) {
+            uintptr_t e = (uintptr_t)p->p_vaddr + (uintptr_t)p->p_memsz;
+            if (e > end) end = e;
+        }
+    }
+    c->base = (uintptr_t)info->dlpi_addr;
+    c->size = end;
+    return 1;
+}
 static uintptr_t find_so_base(const char *name, uintptr_t *size_out) {
-    char line[512];
+    struct find_ctx c = { name, 0, 0 };
+    dl_iterate_phdr(find_cb, &c);
+    if (c.base) {
+        if (size_out) *size_out = c.size;
+        return c.base;
+    }
+    /* 兜底：maps 扫描，getline 动态行长防长路径截断 */
+    char *line = NULL;
+    size_t cap = 0;
     FILE *f = fopen("/proc/self/maps", "r");
     if (!f) { LOGE("fopen /proc/self/maps failed errno=%d", errno); return 0; }
     uintptr_t base = 0, end = 0;
     int lines = 0, matches = 0;
-    while (fgets(line, sizeof(line), f)) {
+    while (getline(&line, &cap, f) > 0) {
         lines++;
         if (strstr(line, name)) {
             matches++;
@@ -49,8 +79,9 @@ static uintptr_t find_so_base(const char *name, uintptr_t *size_out) {
             }
         }
     }
+    free(line);
     fclose(f);
-    if (!base) LOGE("maps scan: lines=%d matches=%d name=%s", lines, matches, name);
+    if (!base) LOGE("phdr+maps scan: lines=%d matches=%d name=%s", lines, matches, name);
     if (size_out) *size_out = base ? end - base : 0;
     return base;
 }
