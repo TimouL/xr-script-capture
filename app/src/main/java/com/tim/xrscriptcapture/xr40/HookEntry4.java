@@ -52,6 +52,7 @@ public class HookEntry4 implements IXposedHookLoadPackage {
     private static final Set<String> hookedMethods = new HashSet<>();
     private static volatile boolean installedExecute;
     private static volatile boolean installedHandshake;
+    private static volatile boolean installedNative;
     /** encKey md5 → 上次落盘时间，握手双触发去重。 */
     private static final ConcurrentHashMap<String, Long> recentKeys =
             new ConcurrentHashMap<>();
@@ -92,7 +93,7 @@ public class HookEntry4 implements IXposedHookLoadPackage {
 
     /** HookEntry.scheduleRetry 周期调用（v2.0.46），装上后自动停。 */
     public static void retryInstall(ClassLoader cl) {
-        if (isInstalled() || cl == null) return;
+        if ((isInstalled() && installedNative) || cl == null) return;
         try {
             new HookEntry4().install(cl);
         } catch (Throwable ignored) {
@@ -149,7 +150,7 @@ public class HookEntry4 implements IXposedHookLoadPackage {
     }
 
     private synchronized void install(ClassLoader cl) {
-        if (isInstalled()) return;
+        if (isInstalled() && installedNative) return;
         try {
             Class<?> c = XposedHelpers.findClass(
                     "com.whl.quickjs.wrapper.QuickJSContext", cl);
@@ -166,7 +167,7 @@ public class HookEntry4 implements IXposedHookLoadPackage {
         // native aead_key hook：QuickJSContext 加载卡点装 0xf33d4 hook，
         // 命中经 AeadKeySink.onAeadKey 交付；so 未加载时失败由 retryInstall 补装。
         try {
-            NativeAeadHook.install(AeadKeySink.class);
+            installedNative = NativeAeadHook.install(AeadKeySink.class);
         } catch (Throwable t) {
             XposedBridge.log("xr40 native install: " + t.getClass().getSimpleName());
         }

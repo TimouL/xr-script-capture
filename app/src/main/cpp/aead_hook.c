@@ -38,28 +38,28 @@ static uintptr_t find_so_base(const char *name, uintptr_t *size_out) {
     uintptr_t base = 0, end = 0;
     while (fgets(line, sizeof(line), f)) {
         if (strstr(line, name)) {
-            uintptr_t start;
-            if (sscanf(line, "%lx-%lx", &start, &end) == 2) {
-                base = start;   /* 取第一个匹配映射起始 = 加载基址 */
-                break;
+            uintptr_t start, e;
+            if (sscanf(line, "%lx-%lx", &start, &e) == 2) {
+                if (!base || start < base) base = start;
+                if (e > end) end = e;
             }
         }
     }
     fclose(f);
-    if (size_out) *size_out = end - base;
+    if (size_out) *size_out = base ? end - base : 0;
     return base;
 }
 
 /* 页对齐 */
-static uintptr_t page_align_down(uintptr_t x) { return x & ~(uintptr_t)4095; }
-
 /* 校验 0xf33d4 首 4 字节指纹，防 so 漂移。 */
 static int verify_fingerprint(uintptr_t hook) {
-    uint32_t w;
-    memcpy(&w, (void *)hook, 4);
-    if (w != AEAD_FIRST_WORD) {
-        LOGE("fingerprint mismatch @0xf33d4: got %08x expect %08x, refuse patch",
-             w, AEAD_FIRST_WORD);
+    static const uint32_t expect[4] = {
+        0xa9ba7bfdu, 0xf9000bfcu, 0xa90267fau, 0xa9035ff8u };
+    uint32_t w[4];
+    memcpy(w, (void *)hook, sizeof(w));
+    if (memcmp(w, expect, sizeof(w)) != 0) {
+        LOGE("fingerprint mismatch @0xf33d4: got %08x %08x %08x %08x, refuse patch",
+             w[0], w[1], w[2], w[3]);
         return -1;
     }
     return 0;
@@ -124,14 +124,16 @@ int aead_hook_install(void) {
     memcpy(&patch[2], &tramp, sizeof(uintptr_t));
 
     /* mprotect 页 RWX，写 patch，清 icache，恢复 RX。 */
-    uintptr_t page = page_align_down(g_hook_addr);
     long ps = sysconf(_SC_PAGESIZE);
-    if (mprotect((void*)page, (size_t)ps * 2, PROT_READ|PROT_WRITE|PROT_EXEC) != 0) {
+    if (ps <= 0) ps = 4096;
+    uintptr_t page = g_hook_addr & ~(uintptr_t)(ps - 1);
+    if (mprotect((void*)page, (size_t)ps, PROT_READ|PROT_WRITE|PROT_EXEC) != 0) {
         LOGE("mprotect RWX failed"); return -3;
     }
     memcpy((void*)g_hook_addr, patch, 16);
     __builtin___clear_cache((char*)g_hook_addr, (char*)(g_hook_addr + 16));
-    mprotect((void*)page, (size_t)ps * 2, PROT_READ|PROT_EXEC);
+    if (mprotect((void*)page, (size_t)ps, PROT_READ|PROT_EXEC) != 0)
+        LOGE("mprotect restore RX failed (page left RWX)");
 
     g_installed = 1;
     LOGI("installed @%p (base=%p size=%lx tramp=%p)",

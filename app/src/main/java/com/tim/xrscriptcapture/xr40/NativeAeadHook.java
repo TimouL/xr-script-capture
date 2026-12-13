@@ -26,6 +26,7 @@ public final class NativeAeadHook {
     /** 安装 native hook；sinkCls 传 AeadKeySink.class 供 JNI 缓存方法ID。
      *  返回 true=已安装（或此前已安装），false=失败（so 未加载/漂移/权限）。 */
     public static boolean install(Class<?> sinkCls) {
+        if (isInstalled()) return true;
         try {
             int rc = nativeInstall(sinkCls);
             if (rc == 0) {

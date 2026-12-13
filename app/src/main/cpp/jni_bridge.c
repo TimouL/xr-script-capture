@@ -32,16 +32,21 @@ JNIEXPORT jint JNICALL
 Java_com_tim_xrscriptcapture_xr40_NativeAeadHook_nativeInstall(JNIEnv *env,
         jclass clazz, jclass sinkCls) {
     (void)clazz;
-    if (g_sink_cls) (*env)->DeleteGlobalRef(env, g_sink_cls);
-    g_sink_cls = (jclass)(*env)->NewGlobalRef(env, sinkCls);
+    if (!g_sink_cls)
+        g_sink_cls = (jclass)(*env)->NewGlobalRef(env, sinkCls);
     if (!g_sink_cls) { LOGE("NewGlobalRef failed"); return -1; }
 
-    g_on_aead = (*env)->GetStaticMethodID(env, g_sink_cls, "onAeadKey", "([B)Z");
+    if (!g_on_aead)
+        g_on_aead = (*env)->GetStaticMethodID(env, g_sink_cls, "onAeadKey", "([B)Z");
     if (!g_on_aead) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
         LOGE("onAeadKey([B)Z not found");
         g_on_aead_suffix = (*env)->GetStaticMethodID(env, g_sink_cls,
                 "onAeadKey", "([BLjava/lang/String;)Z");
-        if (!g_on_aead_suffix) { LOGE("onAeadKey suffix overload not found either"); return -2; }
+        if (!g_on_aead_suffix) {
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+            LOGE("onAeadKey suffix overload not found either"); return -2;
+        }
     }
     LOGI("sink class cached, onAeadKey=%p suffix=%p", (void*)g_on_aead, (void*)g_on_aead_suffix);
     return aead_hook_install();
@@ -79,9 +84,17 @@ int jni_deliver_key(const uint8_t *key32, const uint8_t *iv24) {
     do {
         if (!g_sink_cls || !g_on_aead) { LOGE("sink not ready"); break; }
         jbyteArray arr = (*env)->NewByteArray(env, 32);
-        if (!arr) { LOGE("NewByteArray failed"); break; }
+        if (!arr) {
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+            LOGE("NewByteArray failed"); break;
+        }
         (*env)->SetByteArrayRegion(env, arr, 0, 32, (const jbyte *)key32);
         jboolean ok = (*env)->CallStaticBooleanMethod(env, g_sink_cls, g_on_aead, arr);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            LOGE("onAeadKey threw, cleared");
+            ok = JNI_FALSE;
+        }
         (*env)->DeleteLocalRef(env, arr);
         rc = ok ? 0 : -2;   /* false=被守门拒，原因已由 Java 写 log */
         if (!ok) LOGI("onAeadKey returned false (gate/write rejected)");
