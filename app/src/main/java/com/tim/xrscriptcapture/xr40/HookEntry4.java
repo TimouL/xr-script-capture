@@ -2,6 +2,7 @@ package com.tim.xrscriptcapture.xr40;
 
 import android.content.Context;
 import android.os.Process;
+import com.tim.xrscriptcapture.CaptureStore;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -10,21 +11,41 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.lang.reflect.Method;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * XR 4.0 插件（数据源）：只抓四件套落盘+上传，零业务判断。
- * 主/分身各装一份，来源由 user id 决定并随上传标记；只留总开关。
- * hook 点（审计表）：executeSealed 全重载（cipher/iv + 参数组）、
+ * XR 4.0 四件套抓取：executeSealed 全重载（cipher/iv + 参数组 params）、
  * performSealedHandshake + kemHandshakeNative 全挂（encKey）。
+ * v2.0.46 自审修复：
+ * - 安装不再只靠 Application.onCreate 一次：HookEntry 类加载卡点见到
+ *   QuickJSContext 时补装，scheduleRetry 也周期重试；按方法签名去重，
+ *   重复补装不会重复挂。
+ * - 守门：4.0 总开关 AND xr40sealed 点 AND 手动暂停/定时窗口 AND 容量上限。
+ * - 成组落盘：同一次 executeSealed 的 cipher/iv/params 共用 groupId
+ *   （文件名 <tag>_<seq>_<tid>_<ts>，后端 parse_name 取末两段 tid/ts 不变），
+ *   tmp 写完 rename，上传只看完整文件；params 随组一起上传。
+ * - 握手双挂去重：同一 encKey 2 秒内只存一次（perform 与 native 双触发）。
  * AAD native 内拼、Java 层无原文：上传参数组供后端重建候选（未证实逐字节一致）。
  */
 public class HookEntry4 implements IXposedHookLoadPackage {
     static final AtomicInteger hits = new AtomicInteger();
     static final AtomicInteger crashes = new AtomicInteger();
     private static volatile Context appCtx;
+    private static final AtomicInteger seq = new AtomicInteger();
+    /** 已挂方法签名（类名+方法名+参数类型），补装去重。 */
+    private static final Set<String> hookedMethods = new HashSet<>();
+    private static volatile boolean installedExecute;
+    private static volatile boolean installedHandshake;
+    /** encKey md5 → 上次落盘时间，握手双触发去重。 */
+    private static final ConcurrentHashMap<String, Long> recentKeys =
+            new ConcurrentHashMap<>();
 
     /** 4.0 并入主线：由原 HookEntry.handleLoadPackage 调用，不另起 xposed_init。 */
     public static void installFrom(XC_LoadPackage.LoadPackageParam lp) {
@@ -42,92 +63,228 @@ public class HookEntry4 implements IXposedHookLoadPackage {
                             install(lp.classLoader);
                         }
                     });
+            // onCreate 可能已过/类已加载：立刻也试一次，失败由卡点与重试补装
+            install(lp.classLoader);
         } catch (Throwable t) {
             crashes.incrementAndGet();
             XposedBridge.log("xr40 install failed: " + t.getClass().getSimpleName() + ": " + t);
+            reportState();
         }
     }
 
-    private boolean enabled() { return Config.load().master && com.tim.xrscriptcapture.CaptureStore.isHookPointEnabled("xr40sealed"); }
+    /** HookEntry 类加载卡点见到 QuickJSContext 时调用（v2.0.46）。 */
+    public static void onQuickJsClass(Class<?> clazz) {
+        try {
+            new HookEntry4().installOnClass(clazz);
+        } catch (Throwable t) {
+            XposedBridge.log("xr40 onQuickJsClass: " + t.getClass().getSimpleName());
+        }
+    }
 
-    private void install(ClassLoader cl) {
-        // 类名候选全挂再排除：QuickJSContext 可能在不同 dex
-        for (String cls : new String[]{"com.whl.quickjs.wrapper.QuickJSContext"}) {
-            try {
-                Class<?> c = XposedHelpers.findClass(cls, cl);
-                hookExecuteSealed(c);
-                hookHandshake(c);
-            } catch (Throwable t) {
-                XposedBridge.log("xr40 class " + cls + ": " + t.getClass().getSimpleName());
+    /** HookEntry.scheduleRetry 周期调用（v2.0.46），装上后自动停。 */
+    public static void retryInstall(ClassLoader cl) {
+        if (isInstalled() || cl == null) return;
+        try {
+            new HookEntry4().install(cl);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static boolean isInstalled() {
+        return installedExecute && installedHandshake;
+    }
+
+    private boolean enabled(long needBytes) {
+        return Config.load().master
+                && CaptureStore.isHookPointEnabled("xr40sealed")
+                && CaptureStore.isWithinWindow()
+                && CaptureStore.hasCapacityForXr40(needBytes);
+    }
+
+    private void reportState() {
+        try {
+            boolean on = Config.load().master
+                    && CaptureStore.isHookPointEnabled("xr40sealed");
+            if (!on) {
+                CaptureStore.setHookPointState("xr40sealed",
+                        CaptureStore.HOOK_STATE_BLACK,
+                        "disabled (4.0 master or xr40sealed off)");
+            } else if (isInstalled()) {
+                CaptureStore.setHookPointState("xr40sealed",
+                        CaptureStore.HOOK_STATE_GREEN,
+                        "hooked executeSealed+handshake, hits=" + hits.get());
+            } else {
+                CaptureStore.setHookPointState("xr40sealed",
+                        CaptureStore.HOOK_STATE_YELLOW,
+                        "install pending/retrying (execute=" + installedExecute
+                                + " handshake=" + installedHandshake + ")");
             }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private synchronized void install(ClassLoader cl) {
+        if (isInstalled()) return;
+        try {
+            Class<?> c = XposedHelpers.findClass(
+                    "com.whl.quickjs.wrapper.QuickJSContext", cl);
+            installOnClass(c);
+        } catch (Throwable t) {
+            XposedBridge.log("xr40 class not ready: " + t.getClass().getSimpleName());
+            reportState();
+        }
+    }
+
+    private synchronized void installOnClass(Class<?> clazz) {
+        hookExecuteSealed(clazz);
+        hookHandshake(clazz);
+        reportState();
+    }
+
+    private static boolean markHooked(Method m) {
+        StringBuilder sb = new StringBuilder(m.getDeclaringClass().getName());
+        sb.append('#').append(m.getName());
+        for (Class<?> t : m.getParameterTypes()) sb.append('/').append(t.getName());
+        synchronized (hookedMethods) {
+            return hookedMethods.add(sb.toString());
         }
     }
 
     private void hookExecuteSealed(Class<?> clazz) {
+        int n = 0;
         for (Method m : clazz.getDeclaredMethods()) {
             if (!"executeSealed".equals(m.getName())) continue;
-            XposedBridge.hookMethod(m, new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam p) {
-                    if (!enabled()) return;
-                    try {
-                        long ts = System.currentTimeMillis();
-                        int tid = Process.myTid();
-                        List<String> strs = new ArrayList<>();
-                        for (Object a : p.args) {
-                            if (a instanceof String) strs.add((String) a);
-                            else if (a instanceof byte[]) {
-                                byte[] b = (byte[]) a;
-                                // iv=24B，其余为 cipher（审计表口径）
-                                String tag = b.length == 24 ? "aead_iv" : "jfull_cipher";
-                                save(tag + "_" + tid + "_" + ts + ".bin", b);
+            if (!markHooked(m)) { n++; continue; }
+            try {
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        try {
+                            long total = 0;
+                            for (Object a : p.args) {
+                                if (a instanceof byte[]) total += ((byte[]) a).length;
+                                else if (a instanceof String) total += ((String) a).length() * 2L;
                             }
+                            if (!enabled(total)) return;
+                            long ts = System.currentTimeMillis();
+                            int tid = Process.myTid();
+                            int group = seq.incrementAndGet();
+                            String suffix = "_" + group + "_" + tid + "_" + ts;
+                            List<String> strs = new ArrayList<>();
+                            int cipherIdx = 0;
+                            int ivIdx = 0;
+                            long bytes = 0;
+                            for (Object a : p.args) {
+                                if (a instanceof String) {
+                                    strs.add((String) a);
+                                } else if (a instanceof byte[]) {
+                                    byte[] b = (byte[]) a;
+                                    // iv=24B，其余为 cipher（审计表口径）；多份时加序号防覆盖
+                                    String tag;
+                                    if (b.length == 24) {
+                                        tag = "aead_iv" + (ivIdx++ == 0 ? "" : String.valueOf(ivIdx));
+                                    } else {
+                                        tag = "jfull_cipher" + (cipherIdx++ == 0 ? "" : String.valueOf(cipherIdx));
+                                    }
+                                    save(tag + suffix + ".bin", b);
+                                    bytes += b.length;
+                                }
+                            }
+                            byte[] params = String.join("\n", strs).getBytes("UTF-8");
+                            save("params" + suffix + ".txt", params);
+                            bytes += params.length;
+                            hits.incrementAndGet();
+                            CaptureStore.noteXr40Capture("group" + suffix, bytes);
+                            reportState();
+                            Uploader.maybeUpload(appCtx);
+                        } catch (Throwable t) {
+                            crashes.incrementAndGet();
+                            XposedBridge.log("xr40 executeSealed: "
+                                    + t.getClass().getSimpleName() + ": " + t);
                         }
-                        save(("params_" + tid + "_" + ts + ".txt"),
-                                String.join("\n", strs).getBytes("UTF-8"));
-                        hits.incrementAndGet();
-                        Uploader.maybeUpload(appCtx);
-                    } catch (Throwable t) {
-                        crashes.incrementAndGet();
-                        XposedBridge.log("xr40 executeSealed: "
-                                + t.getClass().getSimpleName() + ": " + t);
                     }
-                }
-            });
+                });
+                n++;
+            } catch (Throwable t) {
+                XposedBridge.log("xr40 hook executeSealed failed: "
+                        + t.getClass().getSimpleName());
+            }
         }
+        if (n > 0) installedExecute = true;
     }
 
     private void hookHandshake(Class<?> clazz) {
         XC_MethodHook hook = new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam p) {
-                if (!enabled()) return;
                 try {
                     Object r = p.getResult();
                     if (r == null) return;
                     Object k = XposedHelpers.callMethod(r, "getEncKey");
-                    if (k instanceof byte[] && ((byte[]) k).length > 0) {
-                        long ts = System.currentTimeMillis();
-                        save("aead_key_" + Process.myTid() + "_" + ts + ".bin", (byte[]) k);
-                        hits.incrementAndGet();
-                        Uploader.maybeUpload(appCtx);
+                    if (!(k instanceof byte[]) || ((byte[]) k).length == 0) return;
+                    byte[] key = (byte[]) k;
+                    if (!enabled(key.length)) return;
+                    // performSealedHandshake 内部调 kemHandshakeNative，双挂会双触发：
+                    // 同一钥匙 2 秒内只存一次；之后的新会话照常存（后端按时间配组）。
+                    String hash = md5Hex(key);
+                    long now = System.currentTimeMillis();
+                    Long last = recentKeys.put(hash, now);
+                    if (last != null && now - last < 2000) return;
+                    if (recentKeys.size() > 64) {
+                        for (java.util.Map.Entry<String, Long> e : recentKeys.entrySet()) {
+                            if (now - e.getValue() > 60000) recentKeys.remove(e.getKey());
+                        }
                     }
+                    int group = seq.incrementAndGet();
+                    save("aead_key_" + hash.substring(0, 8) + "_" + group + "_"
+                            + Process.myTid() + "_" + now + ".bin", key);
+                    hits.incrementAndGet();
+                    CaptureStore.noteXr40Capture("key_" + hash.substring(0, 8), key.length);
+                    reportState();
+                    Uploader.maybeUpload(appCtx);
                 } catch (Throwable t) {
                     crashes.incrementAndGet();
                     XposedBridge.log("xr40 handshake: " + t.getClass().getSimpleName() + ": " + t);
                 }
             }
         };
+        int n = 0;
         for (String name : new String[]{"performSealedHandshake", "kemHandshakeNative"}) {
             for (Method m : clazz.getDeclaredMethods()) {
-                if (name.equals(m.getName())) XposedBridge.hookMethod(m, hook);
+                if (!name.equals(m.getName())) continue;
+                if (!markHooked(m)) { n++; continue; }
+                try {
+                    XposedBridge.hookMethod(m, hook);
+                    n++;
+                } catch (Throwable t) {
+                    XposedBridge.log("xr40 hook " + name + " failed: "
+                            + t.getClass().getSimpleName());
+                }
             }
         }
+        if (n > 0) installedHandshake = true;
     }
 
     static File outDir() { return Paths.dataDir(); }
 
+    /** tmp 写完 rename：上传方永远只看到完整文件。 */
     private void save(String name, byte[] data) throws Exception {
-        try (FileOutputStream o = new FileOutputStream(new File(outDir(), name))) {
+        File dir = outDir();
+        File tmp = new File(dir, name + ".tmp-" + Process.myPid()
+                + "-" + Thread.currentThread().getId());
+        try (FileOutputStream o = new FileOutputStream(tmp)) {
             o.write(data);
+            o.flush();
+            try { o.getFD().sync(); } catch (Exception ignored) { }
         }
+        if (!tmp.renameTo(new File(dir, name))) {
+            tmp.delete();
+            throw new java.io.IOException("rename failed: " + name);
+        }
+    }
+
+    private static String md5Hex(byte[] data) throws Exception {
+        byte[] h = MessageDigest.getInstance("MD5").digest(data);
+        StringBuilder sb = new StringBuilder(32);
+        for (byte b : h) sb.append(String.format(Locale.US, "%02x", b & 0xff));
+        return sb.toString();
     }
 }

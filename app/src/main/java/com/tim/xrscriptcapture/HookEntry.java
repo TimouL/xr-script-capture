@@ -77,20 +77,8 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  * request/response it sees (no whitelist, no sampling); see
  * CaptureStore.noteHttpRequest/captureHttpResponse.
  *
- * v2.0.5: a script-decrypt hook was added — nn4.f() (see hookNn4). The
- * v2.0.4 hooks only ever captured 4 complete shared modules; the 38 task
- * scripts were never captured as complete modules. qj3/p01 only cover the
- * module-loader path, which task scripts never take; the QuickJS.execute
- * hook captures the complete bytecode passed at execution time, duplicating
- * nn4.f()'s output (2026-12-04 full comparison: 41 execute bins, all complete
- * execution units, 90% byte-identical to nn4 captures — the "fragment" theory
- * was disproved, see v2.0.8-spec §2.1). nn4.f() is the one
- * common funnel of both paths: the module path (h=25) and the task path
- * (h=15, rh1's {type:'Foundation'} query dispatching on nn4.type
- * containing 'script') both end at nn4.f(), whose return value is the
- * complete decrypted script bytecode (AES-GCM over resultExample). The
- * task path never goes through ti3 and calls nn4.f() on every run, so
- * there is no cache problem. See task-script-loading-report.md.
+ * v2.0.46: 3.7.6 专用脚本点（nn4/p01/qexec/qce/h25/f14 旧名）下线；
+ * 脚本走 qj3/n44 + sealed + xr40sealed 四件套，pw0.y 为解码字符串点。
  *
  * v2.0.6: hook categories can be toggled (hooks.json in the capture dir,
  * written by the app's UI, read here at install time). maybeHookClass
@@ -103,20 +91,16 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  * v2.0.8: gr 小程序 hook 移植（MiniProgramCaptureHook，30 个目标类，6 个新点
  * m_ok/m_ws/m_api/m_h5/m_huc/m_js）；开关改为点级（pointForClass +
  * CaptureStore.isHookPointEnabled），categoryForClass 保留只用于重试汇总
- * 排除已关类别；QuickJS 一类两点（qexec/qce）按方法守门；hookNn4 上方
- * execute 相关的旧注释已按实测改写（见 v2.0.8-spec §2.1）。
+ * 排除已关类别；QuickJS 只挂 executeSealed 与密封握手（sealed 守门）。
  */
 public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
     private static final String TAG = "[XRScriptCapture]";
     private static final String HOST_PKG = "com.eg.android.AlipayGphone";
 
-    private static final String CLS_P01 = "p01";
     private static final String CLS_QJ3 = "qj3";
     private static final String CLS_RJ3 = "rj3";
     private static final String CLS_QJS = "com.whl.quickjs.wrapper.QuickJSContext";
-    private static final String CLS_H25 = "h25";
-    private static final String CLS_F14 = "f14";
     /** XR 共享 RPC 执行入口 ob.F（v1.6，见 hookOb）。 */
     private static final String CLS_OB = "ob";
     /** XR 的 JS 函数分发器 ii3.call（v1.7，见 hookIi3）：字段 a 是函数 id，
@@ -145,18 +129,15 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
      * 0 厂商包，xs1.c 已装却不触发，补 ri3.call 才能定性是 JS 没调
      * Http 还是下游没走 xs1.c。方法签名 call(Object[])。 */
     private static final String CLS_RI3 = "ri3";
-    /** XR 脚本解密入口 nn4.f（v2.0.5，见 hookNn4）：模块路（h=25）与
-     * 任务路（h=15）唯一的公共漏斗，解密后的完整字节码就是返回值。 */
-    private static final String CLS_NN4 = "nn4";
     /** xs1.c 参数里 OkHttpClient 与续体的混淆类名（与 hookOb 解析 g64/jv3
      * 同一做法，从 XR 自己的 classloader 里按名解析）。 */
     private static final String CLS_C13 = "c13";
     private static final String CLS_DM0 = "dm0";
-    /** XR 4.0.0 混淆新名（v2.0.35，见 hook-check-4.0.0.md）：3.7.6 的类名
-     * 全部改名，方法名大多不变；旧名保留，3.7.6 仍走旧路，双版本兼容。 */
+    /** XR 4.0.0 混淆新名（v2.0.35）：v2.0.46 起只保留 4.0 点与双版本仍有
+     * 记录的点（qj3/rj3/ob/ii3/xs1/es1/ri3 旧名类仍挂，映射同一开关）。 */
     private static final String CLS_N44 = "n44";   // 4.0.0 的 qj3
     private static final String CLS_O44 = "o44";   // 4.0.0 的 rj3
-    private static final String CLS_PW0 = "pw0";   // 4.0.0 的 h25（方法 F→y）
+    private static final String CLS_PW0 = "pw0";   // 解码字符串 pw0.y
     private static final String CLS_RD = "rd";     // 4.0.0 的 ob（方法 F→N）
     private static final String CLS_Y24 = "y24";   // 4.0.0 的 ii3（候选）
     private static final String CLS_Q32 = "q32";   // 4.0.0 的 xs1
@@ -192,8 +173,8 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             "com.alipay.mobile.framework.LauncherApplicationAgent";
 
     private static final String[] TARGETS = {
-            CLS_P01, CLS_QJ3, CLS_RJ3, CLS_QJS, CLS_H25, CLS_F14, CLS_OB, CLS_II3,
-            CLS_XS1, CLS_ES1, CLS_RI3, CLS_NN4, CLS_MTOP_SERVICE,
+            CLS_QJ3, CLS_RJ3, CLS_QJS, CLS_OB, CLS_II3,
+            CLS_XS1, CLS_ES1, CLS_RI3, CLS_MTOP_SERVICE,
             // v2.0.35：XR 4.0.0 混淆新名（与 3.7.6 旧名并存，双版本兼容）。
             CLS_N44, CLS_O44, CLS_PW0, CLS_RD, CLS_Y24,
             CLS_Q32, CLS_V22, CLS_I34, CLS_VO, CLS_NW4, CLS_R86,
@@ -603,6 +584,8 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                         Thread.sleep(d);
                         hookAlreadyLoaded(cl);
                         tryHookMtop(cl);
+                        // v2.0.46：xr40 四件套 hook 随同一重试节奏补装
+                        com.tim.xrscriptcapture.xr40.HookEntry4.retryInstall(cl);
                     }
                     StringBuilder missing = new StringBuilder();
                     for (String name : TARGETS) {
@@ -614,13 +597,11 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                             }
                             // v2.0.8：点级开关同理，点关掉的不算“缺失”。
                             String point = pointForClass(name);
-                            if (point != null && !CaptureStore.isHookPointEnabled(point)) {
+                            if (point != null && !CaptureStore.isHookPointEnabled(point)
+                                    && !CLS_N44.equals(name) && !CLS_Q32.equals(name)) {
                                 continue;
                             }
-                            // QuickJS 一类两点（类级无单点）：两点都关时不算“缺失”。
-                            if (CLS_QJS.equals(name)
-                                    && !CaptureStore.isHookPointEnabled("qexec")
-                                    && !CaptureStore.isHookPointEnabled("qce")) {
+                            if (isClassDisabled(name)) {
                                 continue;
                             }
                             if (missing.length() > 0) {
@@ -641,12 +622,11 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                                     continue;
                                 }
                                 String point = pointForClass(name);
-                                if (point != null && !CaptureStore.isHookPointEnabled(point)) {
+                                if (point != null && !CaptureStore.isHookPointEnabled(point)
+                                        && !CLS_N44.equals(name) && !CLS_Q32.equals(name)) {
                                     continue;
                                 }
-                                if (CLS_QJS.equals(name)
-                                        && !CaptureStore.isHookPointEnabled("qexec")
-                                        && !CaptureStore.isHookPointEnabled("qce")) {
+                                if (isClassDisabled(name)) {
                                     continue;
                                 }
                                 if (point != null
@@ -672,9 +652,11 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                     // mtop 没装上时继续每 60 秒重试，直到装上。框架 ready 的时间不定，
                     // 之前 4 次（220 秒）就放弃，导致主进程里也一直灰灯；现在不设上限，
                     // 装上即停（60 秒睡一次，后台线程，开销可忽略）。
-                    while (!mtopHooked) {
+                    while (!mtopHooked
+                            || !com.tim.xrscriptcapture.xr40.HookEntry4.isInstalled()) {
                         Thread.sleep(60000);
                         tryHookMtop(cl);
+                        com.tim.xrscriptcapture.xr40.HookEntry4.retryInstall(cl);
                     }
                 } catch (Throwable ignored) {
                 }
@@ -683,14 +665,14 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
     }
 
     /** 目标类属于哪个 Hook 类别（v2.0.6，hooks.json 开关用）；未分类返回 null。
-     * 脚本 = p01/qj3/QuickJS/h25/f14/nn4（字节码与源码的全部抓取点）；
+     * 脚本 = qj3/n44/QuickJS/pw0/密封类；
      * 触发 = rj3.E；RPC = ob.F；xlight = ii3.call；厂商 HTTP = xs1/es1；
      * H5 = 三种 WebView + Nebula client。 */
     private static String categoryForClass(String name) {
-        if (CLS_P01.equals(name) || CLS_QJ3.equals(name) || CLS_QJS.equals(name)
-                || CLS_H25.equals(name) || CLS_F14.equals(name) || CLS_NN4.equals(name)
+        if (CLS_QJ3.equals(name) || CLS_QJS.equals(name)
                 || CLS_N44.equals(name) || CLS_PW0.equals(name)
-                || CLS_VO.equals(name) || CLS_NW4.equals(name)) {
+                || CLS_VO.equals(name) || CLS_NW4.equals(name) || CLS_R86.equals(name)
+                || CLS_QJS3.equals(name) || CLS_MW4.equals(name) || CLS_D52.equals(name)) {
             return CaptureStore.HOOK_SCRIPT;
         }
         if (CLS_RJ3.equals(name) || CLS_O44.equals(name)) {
@@ -712,68 +694,56 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         return null;
     }
 
-    /** 类名 → hooks.json 点 key（v2.0.8-spec §4.3，maybeHookClass 点级守门用）。
-     * QuickJS 一类两点按方法分（execute→qexec，compile/evaluate→qce），类级
-     * 返回 null，由 hookQuickJS 内按方法守门；未知类返回 null。 */
-    private static String pointForClass(String name) {
-        if (CLS_NN4.equals(name)) {
-            return "nn4";
-        }
-        // v2.0.35：4.0.0 新名映射到同一个点（与 3.7.6 旧名共用开关与状态）。
+    /** v2.0.46：多点共用一个类的禁用判定。n44=qj3+sealed、q32=xs1+sealed、
+     * QuickJSContext=sealed+xr40sealed；两部分都关才算整类禁用。 */
+    private static boolean isClassDisabled(String name) {
         if (CLS_N44.equals(name)) {
+            return !CaptureStore.isHookPointEnabled("qj3")
+                    && !CaptureStore.isHookPointEnabled("sealed");
+        }
+        if (CLS_Q32.equals(name)) {
+            return !CaptureStore.isHookPointEnabled("xs1")
+                    && !CaptureStore.isHookPointEnabled("sealed");
+        }
+        if (CLS_QJS.equals(name)) {
+            return !CaptureStore.isHookPointEnabled("sealed")
+                    && !CaptureStore.isHookPointEnabled("xr40sealed");
+        }
+        return false;
+    }
+
+    /** 类名 → hooks.json 点 key（maybeHookClass 点级守门用）；多点共用类
+     * 返回主点，另一部分在 maybeHookClass 内单独守门；未知类返回 null。 */
+    private static String pointForClass(String name) {
+        // n44 主点 qj3（getModuleBytecode）；getSealedModule 部分归 sealed，
+        // maybeHookClass 内分开守门。q32 主点 xs1（c）；j/l 预取归 sealed。
+        if (CLS_N44.equals(name) || CLS_QJ3.equals(name)) {
             return "qj3";
         }
-        if (CLS_O44.equals(name)) {
+        if (CLS_O44.equals(name) || CLS_RJ3.equals(name)) {
             return "rj3";
         }
         if (CLS_PW0.equals(name)) {
-            return "h25";
+            return "pw0";
         }
-        if (CLS_RD.equals(name)) {
+        if (CLS_RD.equals(name) || CLS_OB.equals(name)) {
             return "ob";
         }
-        if (CLS_Y24.equals(name)) {
+        if (CLS_Y24.equals(name) || CLS_II3.equals(name)) {
             return "ii3";
         }
-        if (CLS_Q32.equals(name)) {
+        if (CLS_Q32.equals(name) || CLS_XS1.equals(name)) {
             return "xs1";
         }
-        if (CLS_V22.equals(name)) {
+        if (CLS_V22.equals(name) || CLS_ES1.equals(name)) {
             return "es1";
         }
-        if (CLS_I34.equals(name)) {
+        if (CLS_I34.equals(name) || CLS_RI3.equals(name)) {
             return "ri3";
         }
         if (CLS_VO.equals(name) || CLS_NW4.equals(name) || CLS_R86.equals(name)
                 || CLS_QJS3.equals(name) || CLS_MW4.equals(name) || CLS_D52.equals(name)) {
             return "sealed";
-        }
-        if (CLS_P01.equals(name)) {
-            return "p01";
-        }
-        if (CLS_QJ3.equals(name)) {
-            return "qj3";
-        }
-        if (CLS_H25.equals(name) || CLS_F14.equals(name)) {
-            return "h25";
-        }
-        if (CLS_RJ3.equals(name)) {
-            return "rj3";
-        }
-        if (CLS_OB.equals(name)) {
-            return "ob";
-        }
-        if (CLS_II3.equals(name)) {
-            return "ii3";
-        }
-        if (CLS_XS1.equals(name)) {
-            return "xs1";
-        }
-        if (CLS_ES1.equals(name)) {
-            return "es1";
-        }
-        if (CLS_RI3.equals(name)) {
-            return "ri3";
         }
         if (CLS_MTOP_SERVICE.equals(name)) {
             return "mtop";
@@ -781,6 +751,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         if (isWebViewClass(name) || NEBULA_WEBVIEW_CLIENT_CLASS.equals(name)) {
             return "h5";
         }
+        // QuickJSContext 类级无单点（sealed + xr40sealed 分开守门）。
         // gr 30 类按通道（映射单一来源在 MiniProgramCaptureHook.pointKeyForClass）。
         return MiniProgramCaptureHook.pointKeyForClass(name);
     }
@@ -831,21 +802,41 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                 return;
             }
             String point = pointForClass(name);
-            if (point != null && !CaptureStore.isHookPointEnabled(point)) {
+            // v2.0.46：多点共用类（n44/q32/QuickJSContext）两部分都关才整类跳过；
+            // 只关一部分时另一部分照装（n44.getSealedModule 归 sealed 不归 qj3，
+            // q32.j/l 归 sealed 不归 xs1）。
+            boolean multiPoint = CLS_N44.equals(name) || CLS_Q32.equals(name)
+                    || CLS_QJS.equals(name);
+            if (multiPoint && isClassDisabled(name)) {
+                log("hook skipped (disabled in hooks.json): " + name);
+                if (point != null) {
+                    CaptureStore.setHookPointState(point, CaptureStore.HOOK_STATE_BLACK,
+                            "disabled in hooks.json");
+                }
+                return;
+            }
+            if (!multiPoint && point != null && !CaptureStore.isHookPointEnabled(point)) {
                 log("hook skipped (disabled in hooks.json): " + name + " [" + point + "]");
                 // 诊断：点关了就是黑灯（未启用），排最后、不闪烁。
                 CaptureStore.setHookPointState(point, CaptureStore.HOOK_STATE_BLACK,
                         "disabled in hooks.json");
                 return;
             }
-            if (CLS_P01.equals(name)) {
-                hookP01(clazz);
-            } else if (CLS_QJ3.equals(name)) {
+            if (CLS_QJ3.equals(name)) {
                 hookQj3(clazz);
             } else if (CLS_N44.equals(name)) {
-                // 4.0.0 的 qj3：getModuleBytecode 同名复用 + 密封模块加载。
-                hookQj3(clazz);
-                hookSealedModule(clazz);
+                if (CaptureStore.isHookPointEnabled("qj3")) {
+                    hookQj3(clazz);
+                } else {
+                    log("hook skipped (disabled in hooks.json): n44.getModuleBytecode [qj3]");
+                }
+                if (CaptureStore.isHookPointEnabled("sealed")) {
+                    hookSealedModule(clazz);
+                    CaptureStore.setHookPointState("sealed", CaptureStore.HOOK_STATE_GREEN,
+                            "hooked n44.getSealedModule");
+                } else {
+                    log("hook skipped (disabled in hooks.json): n44.getSealedModule [sealed]");
+                }
             } else if (CLS_QJS3.equals(name)) {
                 // v2.0.38：另一个 BytecodeModuleLoader，同款密封加载逻辑。
                 hookSealedModule3(clazz);
@@ -855,16 +846,13 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                 hookRj3(clazz);
             } else if (CLS_QJS.equals(name)) {
                 hookQuickJS(clazz);
-                // v2.0.40/2.0.41：KEM 握手 hook 也挂在这里。不要另起 else-if
-                // 分支——CLS_QJS 就是 QuickJSContext，同一个类，先匹配者胜，
-                // 另起分支永远轮不到（2.0.40 的教训，见 183 行）。
+                // KEM 握手 hook 也挂在这里（同一类，先匹配者胜，勿另起分支）。
                 hookPerformSealedHandshake(clazz);
-            } else if (CLS_H25.equals(name)) {
-                hookH25(clazz);
+                // v2.0.46：xr40 四件套接类加载卡点，类一出现就补装（不再只靠
+                // Application.onCreate 那一次尝试）。
+                com.tim.xrscriptcapture.xr40.HookEntry4.onQuickJsClass(clazz);
             } else if (CLS_PW0.equals(name)) {
                 hookPw0(clazz);
-            } else if (CLS_F14.equals(name)) {
-                hookF14(clazz);
             } else if (CLS_OB.equals(name)) {
                 hookOb(clazz);
             } else if (CLS_RD.equals(name)) {
@@ -885,8 +873,6 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                 hookRi3(clazz);
             } else if (CLS_I34.equals(name)) {
                 hookI34(clazz);
-            } else if (CLS_NN4.equals(name)) {
-                hookNn4(clazz);
             } else if (CLS_VO.equals(name)) {
                 hookVo(clazz);
             } else if (CLS_NW4.equals(name)) {
@@ -907,7 +893,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                 hooked.remove(name); // not a target; allow a later re-check
             }
             // 诊断：装上了就是绿灯；没装上（hook 方法内部失败已摘掉）就是黄灯（重试中）。
-            if (point != null) {
+            if (point != null && CaptureStore.isHookPointEnabled(point)) {
                 if (hooked.contains(name)) {
                     CaptureStore.setHookPointState(point, CaptureStore.HOOK_STATE_GREEN,
                             "hooked " + name);
@@ -919,25 +905,6 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         } catch (Throwable t) {
             log("hook install failed for " + name + ": " + t);
         }
-    }
-
-    // p01.b(String, byte[]): script bytes entering the cache — earliest point.
-    private static void hookP01(Class<?> clazz) {
-        XposedHelpers.findAndHookMethod(clazz, "b", String.class, byte[].class,
-                new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        try {
-                            String name = (String) param.args[0];
-                            byte[] data = (byte[]) param.args[1];
-                            if (data != null) {
-                                CaptureStore.capture("p01.b", name, data);
-                            }
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                });
-        log("hooked p01.b");
     }
 
     // qj3.getModuleBytecode(String): bytecode fetch by module name.
@@ -957,78 +924,6 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                     }
                 });
         log("hooked qj3.getModuleBytecode");
-    }
-
-    // ---- 脚本解密入口 hook（v2.0.5） ----
-    //
-    // 为什么需要它：v2.0.4 的钩子只能抓到 4 个完整共享模块，38 个任务
-    // 脚本从未以完整模块被抓到。qj3/p01 只覆盖模块加载器那条路，任务脚
-    // 本不走它；QuickJS.execute 钩子抓到的是执行时传入的完整字节码，与
-    // nn4.f 解密的同一份内容重复——2026-12-04 全量比对证实：41 个 execute
-    // bin 全是完整执行单元，90% 与 nn4 逐字节相同；“碎片”理论已被证伪
-    // （2026-12-03 11:22 勘误：炼金 nn4.f 块与 execute 块字节完全一致，
-    // execute 当时抓到的就是完整模块，见 v2.0.8-spec §2.1）。
-    //
-    // 哪一层（深挖报告 task-script-loading-report.md，XR 3.7.6 dex +
-    // x5 反汇编 + rh1/nn4 全链实证）：
-    //   模块路：qj3.getModuleBytecode → ti3(h=1) → 查 p01 缓存 → 未命中
-    //     调 x5(h=25) → pj3 查 nn4 → app/v2/task/list（type="module"）
-    //     → nn4.f() 解密。
-    //   任务路：rh1 的 {type:'Foundation'} 查询 → 逐个 nn4 按 type 字段
-    //     含 'script' 分发执行（h=15）→ nn4.f() 解密 → QuickJS.execute。
-    //   两条路最终都汇到 nn4.f()：resultExample 为空返回 null，否则取
-    //     p().m('data-vivi') 作 IV、密钥 g14.e、AES/GCM/NoPadding 解密，
-    //     返回完整脚本字节码。任务路不走 ti3、每次执行都调 nn4.f()，没
-    //     有缓存问题；模块路首次加载也一定走它。
-    //
-    // 挂哪个点（只读不改）：nn4.f() 的 after-hook。f() 无参数、返回
-    // byte[]，返回值就是解密后的完整字节码。本体名字取 r()=name，取不
-    // 到再试 t()=reqMethod，仍取不到用 "nn4"。记录复用 CaptureStore.capture
-    // （与 qj3/p01 同格式：.bin + index kind="bin"，hook="nn4.f"）。
-    //
-    // 安装时机：与 ob/ii3/xs1 同一路——类加载卡点 + hookAlreadyLoaded +
-    // scheduleRetry 后台重试。安装本身只是 findAndHookMethod（改方法入
-    // 口，不调业务代码、不取 LauncherApplicationAgent.getInstance()），
-    // 不会触发 v2.0.3 那种 CountDownLatch 死锁。解析不到方法时把类从
-    // hooked 集里摘掉、等重试循环再试（与 hookXs1/hookOb 同款）。
-    private static void hookNn4(final Class<?> clazz) {
-        try {
-            XposedHelpers.findAndHookMethod(clazz, "f",
-                    new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) {
-                            try {
-                                byte[] data = (byte[]) param.getResult();
-                                if (data == null) {
-                                    return;
-                                }
-                                String name = null;
-                                try {
-                                    name = (String) XposedHelpers.callMethod(
-                                            param.thisObject, "r");
-                                } catch (Throwable ignored) {
-                                }
-                                if (name == null || name.isEmpty()) {
-                                    try {
-                                        name = (String) XposedHelpers.callMethod(
-                                                param.thisObject, "t");
-                                    } catch (Throwable ignored) {
-                                    }
-                                }
-                                if (name == null || name.isEmpty()) {
-                                    name = "nn4";
-                                }
-                                CaptureStore.capture("nn4.f", name, data);
-                            } catch (Throwable ignored) {
-                            }
-                        }
-                    });
-        } catch (Throwable t) {
-            log("hook nn4.f failed: " + t);
-            hooked.remove(CLS_NN4); // 允许重试循环稍后再试
-            return;
-        }
-        log("hooked nn4.f (script bytecode decrypt capture)");
     }
 
     // ---- XR 4.0.0 密封脚本 hook（v2.0.35） ----
@@ -1125,7 +1020,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
     // SealedModulePayload：bytecodeFormatId/ciphertext/hostId/iv/
     // schemaVersion/sessionId/taskId/taskRevision）。缓存命中时这是唯一
     // 能看到载荷的点（vo.d 不跑）；预取失败时 kind 与 reason 告诉你断
-    // 在哪。只记元数据，不记密文本身。与 qj3.getModuleBytecode 同点。
+    // 在哪。只记元数据，不记密文本身。归 sealed 点守门（v2.0.46 起不再归 qj3）。
     private static void hookSealedModule(Class<?> clazz) {
         try {
             XposedHelpers.findAndHookMethod(clazz, "getSealedModule", String.class,
@@ -1621,96 +1516,18 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         log("hooked rj3.E");
     }
 
-    // QuickJSContext compile/evaluate (String overloads carry source text)
-    // and execute(byte[]) (bytecode).
-    // v2.0.8：QuickJS 一类两点，按方法守门（execute→qexec，compile/evaluate→qce）。
+    // QuickJSContext.executeSealed（密封执行入口）：只归 sealed 点守门
+    //（v2.0.46 下线 qexec/qce，旧 execute/compile/evaluate 不再挂）。
     private static void hookQuickJS(Class<?> clazz) {
-        boolean anyHooked = false;
-        if (CaptureStore.isHookPointEnabled("qce")) {
-            String[] textMethods = {"compile", "compileModule", "evaluate", "evaluateModule"};
-            for (final String m : textMethods) {
-                hookQjsText(clazz, m, new Class<?>[]{String.class});
-                hookQjsText(clazz, m, new Class<?>[]{String.class, String.class});
-            }
-            anyHooked = true;
-        } else {
-            log("hook skipped (disabled in hooks.json): QuickJS compile/evaluate [qce]");
-        }
-        if (CaptureStore.isHookPointEnabled("qexec")) {
-            try {
-                XposedHelpers.findAndHookMethod(clazz, "execute", byte[].class,
-                        new XC_MethodHook() {
-                            @Override
-                            protected void beforeHookedMethod(MethodHookParam param) {
-                                try {
-                                    byte[] data = (byte[]) param.args[0];
-                                    if (data != null) {
-                                        CaptureStore.capture("QuickJS.execute", "execute", data);
-                                    }
-                                } catch (Throwable ignored) {
-                                }
-                            }
-                        });
-                anyHooked = true;
-            } catch (Throwable t) {
-                log("hook QuickJS.execute failed: " + t);
-            }
-        } else {
-            log("hook skipped (disabled in hooks.json): QuickJS.execute [qexec]");
-        }
-        // v2.0.35：executeSealed（4.0.0 密封执行入口）与 execute 同属执行路，
-        // qexec 或 sealed 任一开即挂；两个点都开时只挂一次。
-        if (CaptureStore.isHookPointEnabled("qexec")
-                || CaptureStore.isHookPointEnabled("sealed")) {
+        if (CaptureStore.isHookPointEnabled("sealed")) {
             hookExecuteSealed(clazz);
-            anyHooked = true;
-        }
-        if (anyHooked) {
-            log("hooked QuickJSContext");
-        }
-    }
-
-    private static void hookQjsText(Class<?> clazz, final String method, Class<?>[] params) {
-        try {
-            XposedHelpers.findAndHookMethod(clazz, method, params,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            try {
-                                String src = (String) param.args[0];
-                                if (src != null && !src.isEmpty()) {
-                                    CaptureStore.captureText("QuickJS." + method, "quickjs", src);
-                                }
-                            } catch (Throwable ignored) {
-                            }
-                        }
-                    });
-        } catch (Throwable t) {
-            log("hook QuickJS." + method + " failed: " + t);
+            log("hooked QuickJSContext.executeSealed [sealed]");
+        } else {
+            log("hook skipped (disabled in hooks.json): QuickJS.executeSealed [sealed]");
         }
     }
 
-    // h25.F(long): decode helper, returns a String. Capture the result if it
-    // looks like script text.
-    private static void hookH25(Class<?> clazz) {
-        XposedHelpers.findAndHookMethod(clazz, "F", long.class,
-                new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        try {
-                            String out = (String) param.getResult();
-                            if (out != null && out.length() > 20) {
-                                CaptureStore.captureText("h25.F", "h25.F#" + param.args[0], out);
-                            }
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                });
-        log("hooked h25.F");
-    }
-
-    // pw0.y(long): XR 4.0.0 的 h25.F（v2.0.35，解码算法逐行一致）。
-    // 与 hookH25 同款 after-hook，返回值是解码后的字符串。
+    // pw0.y(long): XR 4.0 解码字符串，after-hook 记返回值（pw0 点，默认关）。
     private static void hookPw0(Class<?> clazz) {
         XposedHelpers.findAndHookMethod(clazz, "y", long.class,
                 new XC_MethodHook() {
@@ -1726,24 +1543,6 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                     }
                 });
         log("hooked pw0.y");
-    }
-
-    // f14.H(String): decode helper, returns a String.
-    private static void hookF14(Class<?> clazz) {
-        XposedHelpers.findAndHookMethod(clazz, "H", String.class,
-                new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        try {
-                            String out = (String) param.getResult();
-                            if (out != null && out.length() > 20) {
-                                CaptureStore.captureText("f14.H", "f14.H", out);
-                            }
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                });
-        log("hooked f14.H");
     }
 
     // ob.F(ob, g64, jv3, long, int): String — XR 的共享 RPC 执行入口。
@@ -1957,7 +1756,12 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         // Kotlin 协程 Continuation（挂起函数的回调/状态机），都不是 RealCall
         //（RealCall 是 dm3）。旧写法 Class.forName(c13/dm0) 在 XR 类还没进类加载器
         // 视野时抛 ClassNotFoundException，钩子装不上；按名挂则不依赖参数类加载。
-        int n = hookAllMethodsByName(clazz, "c", new XC_MethodHook() {
+        // v2.0.46 守门拆分：c 归 xs1 点，j/l（密封预取）归 sealed 点，
+        // 与点名册说明对齐；只开 sealed 也能抓到 q32.j/l。
+        boolean xs1On = CaptureStore.isHookPointEnabled("xs1");
+        boolean sealedOn = CaptureStore.isHookPointEnabled("sealed");
+        final String cLabel = clazz.getName() + ".c";
+        int n = !xs1On ? -1 : hookAllMethodsByName(clazz, "c", new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
                 try {
@@ -1969,16 +1773,18 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                     java.util.Map<?, ?> headers =
                             (java.util.Map<?, ?>) param.args[4];
                     CaptureStore.noteHttpRequest(url, method, body,
-                            query, headers);
+                            query, headers, cLabel);
                 } catch (Throwable ignored) {
                 }
             }
         });
         if (n > 0) {
-            log("hooked xs1.c (vendor HTTP request capture)");
+            log("hooked " + cLabel + " (vendor HTTP request capture) [xs1]");
+        } else if (n == 0) {
+            log("hook " + cLabel + " failed: no method named c");
+            hooked.remove(clazz.getName()); // 允许重试循环稍后再试
         } else {
-            log("hook xs1.c failed: no method named c");
-            hooked.remove(CLS_XS1); // 允许重试循环稍后再试
+            log("hook skipped (disabled in hooks.json): " + cLabel + " [xs1]");
         }
         // v2.0.37：q32.j/l 是密封预取（r86.w）实际走的入口——带 Type 的
         // 泛型版，参数（URL、方法、Type、Map、续体），c 只覆盖无 Type 的
@@ -2015,15 +1821,19 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                     if (b.length() > 2000) {
                         b = b.substring(0, 2000) + "…(truncated)";
                     }
-                    CaptureStore.noteHttpRequest(url, method, b, null, null);
+                    CaptureStore.noteHttpRequest(url, method, b, null, null, "q32.j/l");
                 } catch (Throwable ignored) {
                 }
             }
         };
-        int nj = hookAllMethodsByName(clazz, "j", prefetchHook);
-        int nl = hookAllMethodsByName(clazz, "l", prefetchHook);
+        int nj = sealedOn ? hookAllMethodsByName(clazz, "j", prefetchHook) : 0;
+        int nl = sealedOn ? hookAllMethodsByName(clazz, "l", prefetchHook) : 0;
         if (nj + nl > 0) {
-            log("hooked q32.j/l (sealed prefetch HTTP request capture)");
+            log("hooked q32.j/l (sealed prefetch HTTP request capture) [sealed]");
+            CaptureStore.setHookPointState("sealed", CaptureStore.HOOK_STATE_GREEN,
+                    "hooked q32.j/l");
+        } else if (!sealedOn) {
+            log("hook skipped (disabled in hooks.json): q32.j/l [sealed]");
         }
     }
 
@@ -2056,7 +1866,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
     }
 
     /** ri3.call(Object[])（v2.0.9，v2.0.16 加响应）：JS 的 Http.get/post/postForm/
-     * exchange 的原生入口。a 字段是方法区分码（反汇编 + h25_decode 实证：
+     * exchange 的原生入口。a 字段是方法区分码（反汇编实证：
      * 3=GET_ASSIST_LIST，4=postJson，5=put，6=postForm，7=post，8=get，
      * 9=exchange）。before 记请求（JS 层调用意图：区分码 + 原始参数）；
      * after 记响应——ri3.call 经 rj3.O → ow3.L 同步跑完任务取结果返回，

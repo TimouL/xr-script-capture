@@ -71,7 +71,8 @@ public class CaptureIndexDb extends SQLiteOpenHelper {
     /** 抓取目录里不是抓取内容的文件（与旧 scanDir 的跳过名单一致）。 */
     private static final String[] SKIP_NAMES = {
             "index.jsonl", "status.log", "capture_settings.json", "hooks.json",
-            "hook_status.json", "upload_settings.json"
+            "hook_status.json", "upload_settings.json", "sealed_forced.txt",
+            "uploaded_md5.txt", "upload_pending.txt"
     };
 
     private static volatile CaptureIndexDb instance;
@@ -463,7 +464,13 @@ public class CaptureIndexDb extends SQLiteOpenHelper {
                 while (c.moveToNext()) {
                     String file = c.getString(0);
                     String indexFile = c.getString(1);
-                    if (file != null && (!onDisk.contains(file) || isSkipFile(file))) {
+                    // v2.0.46：index-only 行（file 空，如 trigger/xr40sealed 事件）
+                    // 与子目录文件（sealed/ 密文密钥，file 含 /）不参与顶层对账，
+                    // 旧版会把它们当“文件已不存在”误删。
+                    if (file == null || file.isEmpty() || file.contains("/")) {
+                        continue;
+                    }
+                    if (!onDisk.contains(file) || isSkipFile(file)) {
                         removed += db.delete(TABLE_ENTRIES,
                                 COL_FILE + "=? AND " + COL_INDEX_FILE + "=?",
                                 new String[]{file, indexFile});
@@ -594,6 +601,9 @@ public class CaptureIndexDb extends SQLiteOpenHelper {
             return true;
         }
         if (name.startsWith("index-") && name.endsWith(".jsonl")) {
+            return true;
+        }
+        if (name.contains(".tmp")) {
             return true;
         }
         return false;

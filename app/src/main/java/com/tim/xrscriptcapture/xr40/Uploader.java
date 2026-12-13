@@ -5,50 +5,170 @@ import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
 import android.os.Process;
 import java.io.File;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.List;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
-/** 上传四件套到 Web 服务，带来源标记（main/clone 由 user id 决定）。 */
+/**
+ * 上传四件套到 Web 服务，带来源标记（main/clone 由 user id 决定）。
+ * v2.0.46 自审修复：
+ * - 单线程调度器 + 2 秒合并窗口：不再每次命中开一条线程边写边传；
+ *   握手钥匙与紧随其后的 cipher/iv/params 能攒进同一次上传成组。
+ * - .bin 与 params_*.txt 成对上传（旧版只传 .bin，params 永不上传）；
+ *   .tmp 半成品不传。上传前把 data 快照 rename 进 queue/batch-*，
+ *   成功删批、失败留批下次重试（queue 目录真正用起来）。
+ * - 连接/读取超时；失败自动重试（同轮最多 3 次，间隔递增），
+ *   仍失败保留文件等下一次命中/启动触发。
+ * - 来源按 uid/100000 判 user id（旧版 UserHandle.hashCode 不可靠）。
+ */
 public class Uploader {
+    private static final ScheduledExecutorService EXEC =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "xr40-uploader");
+                t.setDaemon(true);
+                return t;
+            });
+    private static final AtomicBoolean scheduled = new AtomicBoolean(false);
+    private static volatile Context appCtx;
+
     public static void maybeUpload(Context ctx) {
-        if (ctx == null) return;
-        Config cfg = Config.load();
-        if (!cfg.autoUpload) return;
-        if (cfg.wifiOnly && !onWifi(ctx)) return;
-        String base = cfg.server;
-        if (base == null || base.isEmpty()) return;
-        new Thread(() -> {
+        if (ctx != null) appCtx = ctx.getApplicationContext();
+        if (appCtx == null) return;
+        if (!scheduled.compareAndSet(false, true)) return; // 已排队，合并
+        EXEC.schedule(() -> {
+            scheduled.set(false);
             try {
-                File[] fs = Paths.dataDir().listFiles((d, n) -> n.endsWith(".bin"));
-                if (fs == null || fs.length == 0) return;
-                String source = Process.myUserHandle().hashCode() == 0 ? "main" : "clone";
-                String boundary = "xr40" + System.currentTimeMillis();
-                HttpURLConnection c = (HttpURLConnection)
-                        new URL(base + "/api/upload").openConnection();
-                c.setDoOutput(true);
-                c.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
-                try (OutputStream o = c.getOutputStream()) {
-                    o.write(("--" + boundary + "\r\nContent-Disposition: form-data; "
-                            + "name=\"source\"\r\n\r\n" + source + "\r\n").getBytes("UTF-8"));
-                    for (File f : fs) {
-                        o.write(("--" + boundary + "\r\nContent-Disposition: form-data; "
-                                + "name=\"files\"; filename=\"" + f.getName()
-                                + "\"\r\nContent-Type: application/octet-stream\r\n\r\n")
-                                .getBytes("UTF-8"));
-                        o.write(Files.readAllBytes(f.toPath()));
-                        o.write("\r\n".getBytes("UTF-8"));
-                    }
-                    o.write(("--" + boundary + "--\r\n").getBytes("UTF-8"));
-                }
-                if (c.getResponseCode() == 200) {
-                    for (File f : fs) f.delete();
-                }
+                uploadOnceWithRetry();
             } catch (Exception e) {
                 android.util.Log.e("xr40", "upload: " + e.getClass().getSimpleName() + ": " + e);
             }
-        }).start();
+        }, 2, TimeUnit.SECONDS);
+    }
+
+    private static void uploadOnceWithRetry() {
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            if (tryUpload()) return;
+            if (attempt < 3) {
+                try { Thread.sleep(attempt * 5000L); } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
+    }
+
+    /** 返回 true=无需再试（已传/没东西/配置关）；false=可重试失败。 */
+    private static boolean tryUpload() {
+        Context ctx = appCtx;
+        if (ctx == null) return true;
+        Config cfg = Config.load();
+        if (!cfg.autoUpload) return true;
+        String base = cfg.server == null ? "" : cfg.server.trim();
+        if (base.isEmpty()) return true;
+        while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
+        if (!base.startsWith("http://") && !base.startsWith("https://")) {
+            android.util.Log.e("xr40", "upload: server url invalid");
+            return true;
+        }
+        if (cfg.wifiOnly && !onWifi(ctx)) return true; // 留文件，等 Wi-Fi 时下次触发
+
+        List<File> batches = collectBatches();
+        List<File> files = new ArrayList<>();
+        for (File batch : batches) {
+            File[] fs = batch.listFiles((d, n) -> isUploadable(n));
+            if (fs != null) files.addAll(Arrays.asList(fs));
+        }
+        if (files.isEmpty()) {
+            for (File batch : batches) batch.delete();
+            return true;
+        }
+        files.sort(Comparator.comparing(File::getName));
+        String source = Process.myUid() / 100000 == 0 ? "main" : "clone";
+        String boundary = "xr40" + System.currentTimeMillis();
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(base + "/api/upload").openConnection();
+            c.setConnectTimeout(10000);
+            c.setReadTimeout(30000);
+            c.setDoOutput(true);
+            c.setRequestMethod("POST");
+            c.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
+            try (OutputStream o = c.getOutputStream()) {
+                o.write(("--" + boundary + "\r\nContent-Disposition: form-data; "
+                        + "name=\"source\"\r\n\r\n" + source + "\r\n").getBytes("UTF-8"));
+                for (File f : files) {
+                    o.write(("--" + boundary + "\r\nContent-Disposition: form-data; "
+                            + "name=\"files\"; filename=\"" + f.getName()
+                            + "\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+                            .getBytes("UTF-8"));
+                    o.write(Files.readAllBytes(f.toPath()));
+                    o.write("\r\n".getBytes("UTF-8"));
+                }
+                o.write(("--" + boundary + "--\r\n").getBytes("UTF-8"));
+            }
+            int code = c.getResponseCode();
+            drain(c);
+            if (code >= 200 && code < 300) {
+                for (File f : files) f.delete();
+                for (File batch : batches) batch.delete();
+                return true;
+            }
+            android.util.Log.e("xr40", "upload HTTP " + code + ", keep " + files.size() + " files");
+            return code < 500 && code != 429 ? true : false;
+        } catch (Exception e) {
+            android.util.Log.e("xr40", "upload: " + e.getClass().getSimpleName() + ": " + e);
+            return false;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    private static boolean isUploadable(String n) {
+        return (n.endsWith(".bin") || n.endsWith(".txt")) && !n.contains(".tmp");
+    }
+
+    /** data 里的完整文件 rename 进 queue 新批 + 已有旧批，一起上传。 */
+    private static List<File> collectBatches() {
+        List<File> batches = new ArrayList<>();
+        File queue = Paths.queueDir();
+        File[] old = queue.listFiles(f -> f.isDirectory() && f.getName().startsWith("batch-"));
+        if (old != null) batches.addAll(Arrays.asList(old));
+        File[] fs = Paths.dataDir().listFiles((d, n) -> isUploadable(n));
+        if (fs != null && fs.length > 0) {
+            File batch = new File(queue, "batch-" + System.currentTimeMillis()
+                    + "-" + Process.myPid());
+            if (batch.mkdirs() || batch.exists()) {
+                int moved = 0;
+                for (File f : fs) {
+                    if (f.renameTo(new File(batch, f.getName()))) moved++;
+                }
+                if (moved > 0) batches.add(batch);
+                else batch.delete();
+            }
+        }
+        return batches;
+    }
+
+    private static void drain(HttpURLConnection c) {
+        try {
+            InputStream in = c.getErrorStream() != null ? c.getErrorStream() : c.getInputStream();
+            if (in != null) {
+                byte[] buf = new byte[4096];
+                while (in.read(buf) >= 0) { }
+                in.close();
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     private static boolean onWifi(Context ctx) {

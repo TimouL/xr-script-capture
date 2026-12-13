@@ -24,7 +24,7 @@ import android.widget.Toast;
 /** 设置页（v2.0.8）：Hook 配置成分层配置页——大类分组（平铺，不是卡片）
  * 下面展开 hook 点，每点一行开关 +
  * hook 名（等宽字体）+ 分级徽章 + 用途说明；顶部 3 个预设（全部开启 /
- * 只抓脚本 / 全部关闭）+ 汇总行“已开启 X / 21 个 hook 点”。卡片与行由
+ * 只抓脚本 / 全部关闭）+ 汇总行“已开启 X / HOOK_POINT_KEYS.length 个 hook 点”。卡片与行由
  * CaptureStore.HOOK_POINT_* 表驱动；开关改动实时保存到 hooks.json
  *（点级读写），重启支付宝后生效。其余设置：定时抓取、容量上限、
  * 自动上传（§6.5：开关 + 仓库名 + Token + 测试连接 + 上次上传状态）。
@@ -37,9 +37,9 @@ public class SettingsActivity extends Activity {
             "script", "rpc", "mtop", "xlight", "http", "h5", "trigger", "mini"};
     private static final String[] CATEGORY_NAMES = {
             "脚本", "RPC", "Mtop", "xlight", "厂商 HTTP", "H5", "触发", "小程序"};
-    /** 只抓脚本预设开的点（nn4.f + qj3.getModuleBytecode + 密封脚本），按 key 找下标。
-     * v2.0.35：加上 sealed——4.0.0 的脚本全走密封路径，不开它“只抓脚本”会抓不到。 */
-    private static final String[] SCRIPT_ONLY_KEYS = {"nn4", "qj3", "sealed", "xr40sealed"};
+    /** 只抓脚本预设开的点：qj3（模块字节码）+ sealed（密封明文/预取）
+     * + xr40sealed（四件套，含 cipher/iv/params/encKey）。文案须明说含四件套。 */
+    private static final String[] SCRIPT_ONLY_KEYS = {"qj3", "sealed", "xr40sealed"};
     /** 自动上传仓库名默认值（§6.5；用户可改，不写死在上传逻辑里）。 */
     private static final String DEFAULT_UPLOAD_REPO = "TimouL/xr-reverse-research";
 
@@ -47,7 +47,7 @@ public class SettingsActivity extends Activity {
     private static final int TIER_COMMON = 2;
     // Tier 3（备用）无常量：HOOK_POINT_TIERS 里除 1/2 外一律按备用处理。
 
-    /** Hook 点开关：19 点，顺序与 CaptureStore.HOOK_POINT_KEYS 一致。 */
+    /** Hook 点开关，长度与顺序与 CaptureStore.HOOK_POINT_KEYS 一致。 */
     private boolean[] pointEnabled = new boolean[0];
     /** 各 hook 点的已抓条数（countHookPoints 口径：点的 hook 字段等于该点
      * hook 名的记入该点），后台线程算，mtime 未变时用缓存。 */
@@ -180,8 +180,9 @@ public class SettingsActivity extends Activity {
                     return;
                 }
                 unlimited = isChecked;
-                writeSchedSettings();
+                boolean ok = writeSchedSettings();
                 refreshSchedUi();
+                if (!ok) return;
                 Toast.makeText(SettingsActivity.this, unlimited
                         ? "已保存：抓取容量不限制"
                         : "已保存：抓取容量上限 " + capacityMb + "MB", Toast.LENGTH_SHORT).show();
@@ -210,7 +211,7 @@ public class SettingsActivity extends Activity {
         refreshDirBytesAsync();
         refreshSchedUi();
 
-        // Hook 配置页：大类卡片 + 22 个点行，由 HOOK_POINT_* 表驱动。
+        // Hook 配置页：大类卡片 + 点行（总数 HOOK_POINT_KEYS.length），由 HOOK_POINT_* 表驱动。
         hookSummary = findViewById(R.id.hook_summary);
         pointEnabled = CaptureStore.readHookPointSettings();
         buildHookCards();
@@ -226,7 +227,10 @@ public class SettingsActivity extends Activity {
             public void onClick(View v) {
                 boolean[] preset = new boolean[CaptureStore.HOOK_POINT_KEYS.length];
                 java.util.Arrays.fill(preset, true);
-                applyHookPreset(preset, "全部开启");
+                // v2.0.46：“全部开启”不含强制冷 miss（会改 XR 行为，须单独开）
+                int fm = indexOfPointKey("sealedForceMiss");
+                if (fm >= 0) preset[fm] = false;
+                applyHookPreset(preset, "全部开启（不含强制冷 miss）");
             }
         });
         findViewById(R.id.preset_script).setOnClickListener(new View.OnClickListener() {
@@ -239,7 +243,7 @@ public class SettingsActivity extends Activity {
                         preset[idx] = true;
                     }
                 }
-                applyHookPreset(preset, "只抓脚本");
+                applyHookPreset(preset, "只抓脚本（含四件套）");
             }
         });
         findViewById(R.id.preset_none).setOnClickListener(new View.OnClickListener() {
@@ -289,7 +293,11 @@ public class SettingsActivity extends Activity {
                 if (uploadUiUpdating) {
                     return;
                 }
-                RepoUploader.setUploadEnabled(isChecked);
+                if (!RepoUploader.setUploadEnabled(isChecked)) {
+                    Toast.makeText(SettingsActivity.this, "保存失败，自动上传开关未生效",
+                            Toast.LENGTH_SHORT).show();
+                    return;
+                }
                 Toast.makeText(SettingsActivity.this, isChecked
                         ? "已开启自动上传：有新 bin 时上传到仓库"
                         : "已关闭自动上传", Toast.LENGTH_SHORT).show();
@@ -301,7 +309,11 @@ public class SettingsActivity extends Activity {
                 if (uploadUiUpdating) {
                     return;
                 }
-                RepoUploader.setProxyEnabled(isChecked);
+                if (!RepoUploader.setProxyEnabled(isChecked)) {
+                    Toast.makeText(SettingsActivity.this, "保存失败，代理开关未生效",
+                            Toast.LENGTH_SHORT).show();
+                    return;
+                }
                 proxyAddressInput.setEnabled(isChecked);
                 Toast.makeText(SettingsActivity.this, isChecked
                         ? "已开启代理：GitHub 上传与测试走代理地址"
@@ -1010,7 +1022,7 @@ public class SettingsActivity extends Activity {
         sw.setTrackTintList(new android.content.res.ColorStateList(states, trackColors));
     }
 
-    /** Hook 开关 UI：开关状态 + 汇总行“已开启 X / 21 个 hook 点” +
+    /** Hook 开关 UI：开关状态 + 汇总行“已开启 X / HOOK_POINT_KEYS.length 个 hook 点” +
      * 各大类“n/m 开”计数 + 各点用途说明（含已抓条数）。 */
     private void refreshHookUi() {
         hookUiUpdating = true;
@@ -1058,7 +1070,7 @@ public class SettingsActivity extends Activity {
     }
 
     /** 预设分段药丸：当前开关状态与哪个预设一致，就把哪个标成浅蓝药丸底。
-     * 全部开→全部开启；仅脚本类开→只抓脚本；全关→全部关闭；都不一致则都不选中。 */
+     * 除强制冷 miss 外全开→全部开启；仅 qj3/sealed/xr40sealed 开→只抓脚本；全关→全部关闭。 */
     private void updatePresetButtons() {
         int n = CaptureStore.HOOK_POINT_KEYS.length;
         boolean allOn = true;
@@ -1068,7 +1080,12 @@ public class SettingsActivity extends Activity {
             boolean on = i < pointEnabled.length && pointEnabled[i];
             if (on) {
                 allOff = false;
-            } else {
+            }
+            // “全部开启”预设不含 sealedForceMiss：它关着不影响 allOn 判定，
+            // 它开着则不算命中该预设。
+            if ("sealedForceMiss".equals(CaptureStore.HOOK_POINT_KEYS[i])) {
+                if (on) allOn = false;
+            } else if (!on) {
                 allOn = false;
             }
             boolean inScript = false;
@@ -1110,16 +1127,26 @@ public class SettingsActivity extends Activity {
         return desc + " · 已抓 " + count + " 条";
     }
 
-    /** 点开关改动实时保存到 hooks.json；不弹 Toast（页脚已写明实时保存）。 */
+    /** 点开关改动实时保存到 hooks.json；保存失败弹 Toast 并回读旧值刷新，
+     * 不让界面显示“已开”而文件里没生效（v2.0.46）。 */
     private void saveHookPointSettings() {
-        CaptureStore.saveHookPointSettings(pointEnabled);
+        if (!CaptureStore.saveHookPointSettings(pointEnabled)) {
+            Toast.makeText(this, "保存失败，开关未生效", Toast.LENGTH_SHORT).show();
+            pointEnabled = CaptureStore.readHookPointSettings();
+            refreshHookUi();
+        }
     }
 
-    /** 一键预设：一次设好 22 个点开关并保存。 */
+    /** 一键预设：一次设好全部点开关并保存。 */
     private void applyHookPreset(boolean[] preset, String name) {
         hookEditSeq++;
         pointEnabled = preset.clone();
-        CaptureStore.saveHookPointSettings(pointEnabled);
+        if (!CaptureStore.saveHookPointSettings(pointEnabled)) {
+            Toast.makeText(this, "预设保存失败，未生效", Toast.LENGTH_SHORT).show();
+            pointEnabled = CaptureStore.readHookPointSettings();
+            refreshHookUi();
+            return;
+        }
         refreshHookUi();
         Toast.makeText(this, "已应用预设“" + name + "”，重启支付宝后生效",
                 Toast.LENGTH_SHORT).show();
@@ -1211,9 +1238,12 @@ public class SettingsActivity extends Activity {
      * 不记日志、不在界面上明文显示（输入框本身是密码式掩码）。 */
     private void saveUploadInputs() {
         String repo = uploadRepoInput.getText().toString().trim();
-        RepoUploader.setRepo(repo);
-        RepoUploader.setToken(uploadTokenInput.getText().toString());
-        RepoUploader.setProxyAddress(proxyAddressInput.getText().toString());
+        boolean ok = RepoUploader.setRepo(repo);
+        ok = RepoUploader.setToken(uploadTokenInput.getText().toString()) && ok;
+        ok = RepoUploader.setProxyAddress(proxyAddressInput.getText().toString()) && ok;
+        if (!ok) {
+            Toast.makeText(this, "保存失败，上传设置未生效", Toast.LENGTH_SHORT).show();
+        }
     }
 
     /** “测试连接”：后台线程调 RepoUploader.testConnection，只显示结果。 */
@@ -1352,15 +1382,19 @@ public class SettingsActivity extends Activity {
     }
 
     /** 改动立即写文件；支付宝进程里的 hook 最迟 10 秒后读到新值。 */
-    private void writeSchedSettings() {
-        CaptureStore.saveSettings(schedEnabled,
+    private boolean writeSchedSettings() {
+        boolean ok = CaptureStore.saveSettings(schedEnabled,
                 CaptureStore.formatTimeMin(schedStartMin),
                 CaptureStore.formatTimeMin(schedEndMin), capacityMb, unlimited);
+        if (!ok) {
+            Toast.makeText(this, "保存失败，设置未生效", Toast.LENGTH_SHORT).show();
+        }
+        return ok;
     }
 
     /** 改动立即写文件并提示窗口；支付宝进程里的 hook 最迟 10 秒后读到新值。 */
     private void saveSchedSettings() {
-        writeSchedSettings();
+        if (!writeSchedSettings()) return;
         Toast.makeText(this, schedEnabled
                 ? "已保存：只在 " + CaptureStore.formatTimeMin(schedStartMin)
                         + "–" + CaptureStore.formatTimeMin(schedEndMin) + " 抓取（1 分钟内生效）"
@@ -1383,9 +1417,10 @@ public class SettingsActivity extends Activity {
         }
         if (v != capacityMb) {
             capacityMb = v;
-            writeSchedSettings();
-            Toast.makeText(this, "已保存：抓取容量上限 " + capacityMb + "MB",
-                    Toast.LENGTH_SHORT).show();
+            if (writeSchedSettings()) {
+                Toast.makeText(this, "已保存：抓取容量上限 " + capacityMb + "MB",
+                        Toast.LENGTH_SHORT).show();
+            }
         }
         refreshSchedUi();
     }

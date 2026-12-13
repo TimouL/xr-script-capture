@@ -38,7 +38,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  *
  * v2.0.8：① 新增 minihttp 记录（gr 小程序 hook 的结构化落点，
  * 每条独立事件、不做 MD5 去重，响应体超 64KB 截断）；② hook 开关细化为
- * 21 个点（HOOK_POINT_*，大类 + tier 默认值判定，见 §4.3），新增“小程序”与“密封脚本”
+ * HOOK_POINT_KEYS.length 个点（大类 + tier 默认值判定，见 §4.3；v2.0.46 已下线 3.7.6 专用点）
  * 大类 mini；③ 跨重启去重修复（选 §2.2 方案 b：capture() 先等
  * indexLoaded 置位再查 seenMd5，2s 超时兜底放行）；④ 索引轮转
  * （超 5,000 行或 5MB 时归档为 index-YYYYMMDD-HHmmss.jsonl）；⑤ 新 bin
@@ -160,11 +160,18 @@ public final class CaptureStore {
         final File file;
         final byte[] fileBytes;
         final byte[] indexBytes;
+        /** v2.0.46：写盘成功后才跑的回调（bin 上传用，防文件还没落盘就上传）。 */
+        final Runnable onWritten;
 
         WriteTask(File file, byte[] fileBytes, byte[] indexBytes) {
+            this(file, fileBytes, indexBytes, null);
+        }
+
+        WriteTask(File file, byte[] fileBytes, byte[] indexBytes, Runnable onWritten) {
             this.file = file;
             this.fileBytes = fileBytes;
             this.indexBytes = indexBytes;
+            this.onWritten = onWritten;
         }
     }
 
@@ -209,8 +216,11 @@ public final class CaptureStore {
                 if (task.indexBytes != null) {
                     appendIndexBytes(task.indexBytes);
                 }
+                if (task.onWritten != null) {
+                    try { task.onWritten.run(); } catch (Throwable ignored) { }
+                }
             } catch (Throwable ignored) {
-                // 单条写盘失败不杀写盘线程，其余记录继续写
+                // 单条写盘失败不杀写盘线程，其余记录继续写；回调不跑（文件没落盘不上传）
             }
         }
     }
@@ -283,8 +293,13 @@ public final class CaptureStore {
      * 写盘线程卡住超过 2s 的兜底是调用线程直接写（仍不丢记录，实测不应触发）。
      */
     private static void enqueueWrite(File file, byte[] fileBytes, byte[] indexBytes) {
+        enqueueWrite(file, fileBytes, indexBytes, null);
+    }
+
+    private static void enqueueWrite(File file, byte[] fileBytes, byte[] indexBytes,
+                                     Runnable onWritten) {
         ensureWriterStarted();
-        WriteTask task = new WriteTask(file, fileBytes, indexBytes);
+        WriteTask task = new WriteTask(file, fileBytes, indexBytes, onWritten);
         long waitedMs = 0;
         for (;;) {
             try {
@@ -306,6 +321,9 @@ public final class CaptureStore {
                     }
                     if (indexBytes != null) {
                         appendIndexBytes(indexBytes);
+                    }
+                    if (onWritten != null) {
+                        try { onWritten.run(); } catch (Throwable ignored) { }
                     }
                 } catch (Throwable ignored) {
                 }
@@ -458,7 +476,7 @@ public final class CaptureStore {
         return f.format(new java.util.Date(epochMs));
     }
 
-    /** Capture raw bytes (from p01.b / getModuleBytecode / execute).
+    /** Capture raw bytes (from getModuleBytecode / decode helpers).
      * v2.0.2：调用线程只做内存里的事（md5/去重/文件名/index 行），写盘走后台队列。
      * v2.0.8：去重检查前先等 indexLoaded（方案 b，见 awaitIndexLoaded）；
      * 新 bin（kind="bin"）记入 index 后调 RepoUploader.onNewBin（§6.4）。
@@ -519,14 +537,22 @@ public final class CaptureStore {
                 return;
             }
         }
-        enqueueWrite(file, data, indexBytes);
         if (newMd5 != null) {
-            // v2.0.8 §6.4：新完整脚本触发上传；RepoUploader 内部自己开后台
-            // 线程，这里只管调，任何异常不得影响抓取/写盘。
-            try {
-                RepoUploader.onNewBin(file, name, xrVersion(), newMd5);
-            } catch (Throwable ignored) {
-            }
+            // v2.0.46：上传挂到写盘成功回调，文件真正落盘后才触发
+            // （旧版 enqueue 后立刻上传，后台读文件时可能还没写/写一半）。
+            final File upFile = file;
+            final String upName = name;
+            final String upMd5 = newMd5;
+            enqueueWrite(file, data, indexBytes, new Runnable() {
+                @Override public void run() {
+                    try {
+                        RepoUploader.onNewBin(upFile, upName, xrVersion(), upMd5);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+        } else {
+            enqueueWrite(file, data, indexBytes);
         }
     }
 
@@ -1227,11 +1253,19 @@ public final class CaptureStore {
     private static String pendingHttpBody;
     private static String pendingHttpQuery;
     private static String pendingHttpHeaders;
+    /** v2.0.46：待定请求的 hook 标签（xs1.c / q32.c / q32.j/l），计数与守门对齐用。 */
+    private static String pendingHttpHook;
 
     /** Lxs1.c before-hook 调用：记下请求（URL/方法/请求体/查询参数/请求头）。 */
     public static void noteHttpRequest(String url, String method, String body,
                                        java.util.Map<?, ?> query,
                                        java.util.Map<?, ?> headers) {
+        noteHttpRequest(url, method, body, query, headers, "xs1.c");
+    }
+
+    public static void noteHttpRequest(String url, String method, String body,
+                                       java.util.Map<?, ?> query,
+                                       java.util.Map<?, ?> headers, String hookLabel) {
         if (url == null || url.isEmpty() || !isWithinWindow()) {
             return;
         }
@@ -1242,13 +1276,14 @@ public final class CaptureStore {
                     // 上一条请求没等到响应：先按“无响应”记一条，不丢记录
                     flushed = buildHttpRecordLocked(pendingHttpUrl, pendingHttpMethod,
                             pendingHttpBody, pendingHttpQuery, pendingHttpHeaders,
-                            -1, "", "", "");
+                            -1, "", "", "", pendingHttpHook);
                 }
                 pendingHttpUrl = url;
                 pendingHttpMethod = method == null ? "" : method;
                 pendingHttpBody = body == null ? "" : body;
                 pendingHttpQuery = mapToJson(query);
                 pendingHttpHeaders = mapToJson(headers);
+                pendingHttpHook = hookLabel == null || hookLabel.isEmpty() ? "xs1.c" : hookLabel;
             } catch (Throwable ignored) {
             }
         }
@@ -1277,7 +1312,9 @@ public final class CaptureStore {
                 pendingHttpMethod = null;
                 pendingHttpBody = null;
                 pendingHttpQuery = null;
+                String hookLabel = pendingHttpHook;
                 pendingHttpHeaders = null;
+                pendingHttpHook = null;
                 record = buildHttpRecordLocked(
                         url == null ? "" : url,
                         method == null ? "" : method,
@@ -1285,7 +1322,7 @@ public final class CaptureStore {
                         query == null ? "{}" : query,
                         headers == null ? "{}" : headers,
                         status, respBody == null ? "" : respBody,
-                        mapToJson(respHeaders), listToJson(setCookie));
+                        mapToJson(respHeaders), listToJson(setCookie), hookLabel);
             } catch (Throwable ignored) {
             }
         }
@@ -1385,7 +1422,7 @@ public final class CaptureStore {
                                                   String queryJson, String headersJson,
                                                   int status, String respBody,
                                                   String respHeadersJson,
-                                                  String setCookieJson) {
+                                                  String setCookieJson, String hookLabel) {
         try {
             StringBuilder sb = new StringBuilder();
             sb.append("{\"url\":\"").append(jsonEsc(url)).append("\"");
@@ -1407,7 +1444,9 @@ public final class CaptureStore {
             String fileName = httpFileName(url);
             String name = (method == null || method.isEmpty() ? "?" : method)
                     + " " + url;
-            byte[] indexBytes = buildIndexLineBytes("xs1.c", name, data.length,
+            byte[] indexBytes = buildIndexLineBytes(
+                    hookLabel == null || hookLabel.isEmpty() ? "xs1.c" : hookLabel,
+                    name, data.length,
                     md5, "http", fileName);
             File file = new File(DIR, fileName);
             dirBytes += data.length + indexBytes.length;
@@ -1872,6 +1911,30 @@ public final class CaptureStore {
         }
     }
 
+    /** v2.0.46：XR 4.0 四件套的容量判定（与普通抓取共用暂停/时间窗/容量上限）。
+     * needBytes 为本组文件总字节估算；容量满时记一行提示并返回 false。 */
+    public static boolean hasCapacityForXr40(long needBytes) {
+        synchronized (CaptureStore.class) {
+            if (!capacityInit) {
+                ensureWriterStarted();
+            }
+            if (!hasCapacity(Math.max(0, needBytes) + 512)) {
+                onCapacityHit();
+                return false;
+            }
+            return true;
+        }
+    }
+
+    /** v2.0.46：四件套落盘后把字节计入目录占用累计，并记一行 index 事件
+     * （hook="xr40sealed"，供设置页计数与诊断；kind=trigger、无文件）。 */
+    public static void noteXr40Capture(String groupId, long bytes) {
+        synchronized (CaptureStore.class) {
+            dirBytes += Math.max(0, bytes);
+        }
+        noteSealedEvent("xr40sealed", groupId == null ? "" : groupId);
+    }
+
     // ---- 容量上限（v2.0） ----
 
     /**
@@ -2026,60 +2089,77 @@ public final class CaptureStore {
         if (mtime == settingsFileMtime) {
             return;
         }
-        settingsFileMtime = mtime;
-        settingsEnabled = false;
-        settingsPaused = false;
-        settingsCapacityMb = DEFAULT_CAPACITY_MB;
-        settingsUnlimited = false;
-        settingsStartMin = 0;
-        settingsEndMin = 0;
         if (mtime < 0) {
+            settingsFileMtime = mtime;
+            settingsEnabled = false;
+            settingsPaused = false;
+            settingsCapacityMb = DEFAULT_CAPACITY_MB;
+            settingsUnlimited = false;
+            settingsStartMin = 0;
+            settingsEndMin = 0;
             logSettingsLocked(); // 文件被删：回到全天抓取
             return;
         }
         try {
             String json = new String(readAllBytes(SETTINGS_FILE), StandardCharsets.UTF_8);
+            String trimmed = json.trim();
+            if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
+                // v2.0.46：解析失败不推进 mtime、不覆盖旧值，下次检查重读
+                //（跨进程写一半/文件损坏时不把设置误清成默认）。
+                return;
+            }
+            boolean enabled = false;
+            boolean paused = false;
+            int capacityMb = DEFAULT_CAPACITY_MB;
+            boolean unlimited = false;
+            int startMin = 0;
+            int endMin = 0;
             int i = json.indexOf("\"enabled\"");
             if (i >= 0) {
                 int c = json.indexOf(':', i + 9);
                 if (c >= 0) {
-                    settingsEnabled = json.substring(c + 1).trim().startsWith("true");
+                    enabled = json.substring(c + 1).trim().startsWith("true");
                 }
             }
             int pi = json.indexOf("\"paused\"");
             if (pi >= 0) {
                 int c = json.indexOf(':', pi + 8);
                 if (c >= 0) {
-                    settingsPaused = json.substring(c + 1).trim().startsWith("true");
+                    paused = json.substring(c + 1).trim().startsWith("true");
                 }
             }
             int cap = extractNumber(json, "capacityMb", DEFAULT_CAPACITY_MB);
             if (cap > 0) {
-                settingsCapacityMb = cap;
+                capacityMb = cap;
             }
             int ui = json.indexOf("\"unlimited\"");
             if (ui >= 0) {
                 int c = json.indexOf(':', ui + 11);
                 if (c >= 0) {
-                    settingsUnlimited = json.substring(c + 1).trim().startsWith("true");
+                    unlimited = json.substring(c + 1).trim().startsWith("true");
                 }
             }
             int sm = parseTimeMin(extractField(json, "start"));
             int em = parseTimeMin(extractField(json, "end"));
-            if (settingsEnabled && (sm < 0 || em < 0)) {
-                settingsEnabled = false; // 时间写坏了就放行，不静默停抓
+            if (enabled && (sm < 0 || em < 0)) {
+                enabled = false; // 时间写坏了就放行，不静默停抓
             } else {
                 if (sm >= 0) {
-                    settingsStartMin = sm;
+                    startMin = sm;
                 }
                 if (em >= 0) {
-                    settingsEndMin = em;
+                    endMin = em;
                 }
             }
+            settingsFileMtime = mtime;
+            settingsEnabled = enabled;
+            settingsPaused = paused;
+            settingsCapacityMb = capacityMb;
+            settingsUnlimited = unlimited;
+            settingsStartMin = startMin;
+            settingsEndMin = endMin;
         } catch (Throwable ignored) {
-            settingsEnabled = false;
-            settingsCapacityMb = DEFAULT_CAPACITY_MB;
-            settingsUnlimited = false;
+            return; // 读失败：保留旧值、不推进 mtime，下次重读
         }
         logSettingsLocked();
     }
@@ -2166,7 +2246,7 @@ public final class CaptureStore {
     }
 
     /** UI 侧设置手动暂停（v2.0.29）：立即写文件，保留定时/容量设置；hook 侧最迟 2 秒后读到。 */
-    public static void setPaused(boolean paused) {
+    public static boolean setPaused(boolean paused) {
         synchronized (CaptureStore.class) {
             try {
                 ensureDir();
@@ -2180,15 +2260,17 @@ public final class CaptureStore {
                 } catch (Throwable ignored) {
                 }
                 boolean unlimited = Boolean.parseBoolean(s[4]);
-                writeSettingsFile(enabled, start, end, capacityMb, unlimited, paused);
+                boolean ok = writeSettingsFile(enabled, start, end, capacityMb, unlimited, paused);
                 settingsLastCheckMs = 0; // 本进程下次判定立即重读
+                return ok;
             } catch (Throwable ignored) {
+                return false;
             }
         }
     }
 
     /** UI 侧保存设置：立即写文件；hook 侧最迟 2 秒后读到新值。 */
-    public static void saveSettings(boolean enabled, String start, String end,
+    public static boolean saveSettings(boolean enabled, String start, String end,
                                     int capacityMb, boolean unlimited) {
         synchronized (CaptureStore.class) {
             try {
@@ -2198,15 +2280,17 @@ public final class CaptureStore {
                 }
                 // 保留手动暂停状态：改定时设置不该把顶栏的开始/暂停开关复位。
                 boolean paused = readPaused();
-                writeSettingsFile(enabled, start, end, capacityMb, unlimited, paused);
+                boolean ok = writeSettingsFile(enabled, start, end, capacityMb, unlimited, paused);
                 settingsLastCheckMs = 0; // 本进程下次判定立即重读
+                return ok;
             } catch (Throwable ignored) {
+                return false;
             }
         }
     }
 
     /** 写 capture_settings.json 全量字段（含 v2.0.29 的 paused）。 */
-    private static void writeSettingsFile(boolean enabled, String start, String end,
+    private static boolean writeSettingsFile(boolean enabled, String start, String end,
                                           int capacityMb, boolean unlimited, boolean paused) {
         try {
             String json = "{\"enabled\":" + enabled
@@ -2215,8 +2299,10 @@ public final class CaptureStore {
                     + ",\"capacityMb\":" + capacityMb
                     + ",\"unlimited\":" + unlimited
                     + ",\"paused\":" + paused + "}";
-            writeFile(SETTINGS_FILE, json.getBytes(StandardCharsets.UTF_8));
+            writeFileAtomic(SETTINGS_FILE, json.getBytes(StandardCharsets.UTF_8));
+            return true;
         } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -2291,78 +2377,68 @@ public final class CaptureStore {
     private static long hooksFileMtime = -2; // -2 = 从未读过
     private static boolean[] hooksEnabled = {true, true, true, true, true, true, true, true};
 
-    // ---- Hook 点模型（v2.0.8，§4.2/§4.3） ----
+    // ---- Hook 点模型（v2.0.8，§4.2/§4.3；v2.0.46 下线 3.7.6 专用点） ----
     //
-    // 22 个点，分三级：Tier 1 核心 8 个、Tier 2 常用 9 个、Tier 3 备用 5 个。
-    // 默认开 17 个、关 5 个（Tier 3 全关）。顺序与 spec §4.2 的表一致，
-    // 所有点级数组都按此顺序对齐。
-    // v2.0.38：末尾加 sealedForceMiss（强制冷 miss 开关，Tier 3、默认关）。
-    // 老 hooks.json 里没有这个点键时，按“大类 AND tier 默认值”算出关；
-    // 新装机（文件缺失）同样走 tier 默认值关。只抓脚本/全部开启等预设
-    // 不含它（SCRIPT_ONLY_KEYS 未加），不会被预设悄悄打开。
+    // v2.0.46（Tim 定）：下线仅 3.7.6 的 nn4/p01、疑似废弃的 qexec（nn4 下游
+    // 复述）、0 记录的 qce；h25/f14 旧名子钩删除，点改名 pw0（只挂 pw0.y）。
+    // 总数一律以 HOOK_POINT_KEYS.length 为准，界面/文案不许再写死数字。
+    // sealedForceMiss 默认关；预设“全部开启”不含它（见 SettingsActivity）。
     public static final String[] HOOK_POINT_KEYS = {
-            "nn4", "qj3", "qexec", "p01", "h25", "qce",
+            "qj3", "pw0",
             "ob", "mtop", "ii3", "xs1", "es1", "ri3", "h5", "rj3",
             "m_ok", "m_ws", "m_api", "m_h5", "m_huc", "m_js", "sealed",
             "sealedForceMiss", "xr40sealed"};
-    /** 点级默认值：Tier 1/2 为 true，Tier 3（qexec/p01/h25/qce/sealedForceMiss）为 false。 */
+    /** 点级默认值：Tier 1/2 为 true，Tier 3（pw0/sealedForceMiss）为 false。 */
     public static final boolean[] HOOK_POINT_DEFAULTS = {
-            true, true, false, false, false, false,
+            true, false,
             true, true, true, true, true, true, true, true,
             true, true, true, true, true, true, true,
             false, true};
     /** 1=核心 / 2=常用 / 3=备用，与 HOOK_POINT_KEYS 对齐。 */
     public static final int[] HOOK_POINT_TIERS = {
-            1, 2, 3, 3, 3, 3,
+            2, 3,
             1, 1, 1, 1, 1, 1, 2, 2,
             2, 2, 2, 2, 2, 2, 1,
             3, 1};
     /** 点所属大类 key（HOOK_KEYS 里的值），与 HOOK_POINT_KEYS 对齐。 */
     public static final String[] HOOK_POINT_CATEGORIES = {
-            HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT, HOOK_SCRIPT,
+            HOOK_SCRIPT, HOOK_SCRIPT,
             HOOK_RPC, HOOK_MTOP, HOOK_XLIGHT, HOOK_HTTP, HOOK_HTTP, HOOK_HTTP, HOOK_H5, HOOK_TRIGGER,
             HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_MINI, HOOK_SCRIPT,
             HOOK_SCRIPT, HOOK_SCRIPT};
-    /** 显示名（spec §4.2 表的 hook 点列），供 UI 用。 */
+    /** 显示名，供 UI 用；4.0 新名优先，旧名只在说明里标注。 */
     public static final String[] HOOK_POINT_NAMES = {
-            "nn4.f", "qj3.getModuleBytecode", "QuickJS.execute", "p01.b",
-            "h25.F / f14.H", "QuickJS compile / evaluate",
-            "ob.F", "MtopService.syncRequestFastJson", "ii3.call", "xs1.c", "es1",
-            "ri3.call",
-            "loadUrl / shouldInterceptRequest", "rj3.E",
+            "qj3.getModuleBytecode / n44", "pw0.y",
+            "ob.F / rd.N", "MtopService.syncRequestFastJson", "ii3.call / y24", "xs1.c / q32.c", "es1 / v22",
+            "ri3.call / i34.call",
+            "loadUrl / shouldInterceptRequest", "rj3.E / o44",
             "OkHttp HTTP / WS", "Ariver WS JSAPI", "JSAPI 网络与子进程 RPC",
             "原生 H5 传输层", "HttpURLConnection", "页内 JS 注入", "vo.d / nw4.r / executeSealed / r86.w",
             "强制冷 miss（密封）", "XR 4.0 四件套（executeSealed/握手）"};
-    /** 用途说明（spec §4.2 表的用途说明列），供 UI 用。 */
+    /** 用途说明，供 UI 用。守门归属写清：n44.getSealedModule 与 q32.j/l 归 sealed。 */
     public static final String[] HOOK_POINT_DESCS = {
-            "3.7.6 解密漏斗，抓完整模块/任务脚本字节码；4.0.0 已无此点，改走密封（sealed）",
-            "模块按名取字节码，模块加载入口；4.0.0 类名 n44，方法同名",
-            "执行时传入的字节码；nn4 的下游复述，90% 与 nn4 逐字节相同；4.0.0 旧路径疑似废弃，改走 executeSealed",
-            "模块缓存字节；4/4 与 nn4 相同；4.0.0 已无此点，改走密封（sealed）",
-            "解码字符串；2,102 条，96% 是噪声（类名/异常/URL/SQL）；4.0.0 类名 pw0、方法 y",
-            "源码文本；至今 0 条记录",
-            "XR 的共享 RPC 执行器，全部 XR RPC 的 op 与请求/响应；4.0.0 类名 rd、方法 N",
+            "模块按名取字节码，模块加载入口；4.0 类名 n44、方法同名。n44.getSealedModule 不归本点，归 sealed 点守门",
+            "XR 4.0 解码字符串（pw0.y）；多为类名/异常/URL/SQL 噪声，默认关，专门调试再开",
+            "XR 的共享 RPC 执行器，全部 XR RPC 的 op 与请求/响应；4.0 类名 rd、方法 N",
             "XR 的 Mtop 调用",
-            "xlight 插件调用（id=8），广告互动；4.0.0 候选类名 y24，id=8 映射待真机验证",
-            "XR 的厂商 HTTP 请求（gamesapi2 等）：URL、方法、请求体、请求头；4.0.0 类名 q32",
-            "厂商 HTTP 响应，与 xs1.c 配对；4.0.0 类名 v22",
-            "JS 厂商 HTTP 桥入口，Http.get/post/postForm 的原生入口；xs1.c 的上游，定性 JS 调没调 Http；4.0.0 候选类名 i34，方法名改从参数读",
+            "xlight 插件调用（id=8），广告互动；4.0 候选类名 y24，id=8 映射待真机验证",
+            "XR 的厂商 HTTP 请求（gamesapi2 等）：URL、方法、请求体、请求头；4.0 类名 q32、方法 c。密封预取 q32.j/l 不归本点，归 sealed 点守门",
+            "厂商 HTTP 响应，与 xs1.c/q32.c 配对；4.0 类名 v22",
+            "JS 厂商 HTTP 桥入口，Http.get/post/postForm 的原生入口；xs1/q32 的上游，定性 JS 调没调 Http；4.0 候选类名 i34，方法名改从参数读",
             "WebView 加载与拦截，只记 URL，不碰 body",
-            "任务触发日志；4.0.0 类名 o44",
+            "任务触发日志；4.0 类名 o44",
             "支付宝侧经 OkHttp 的流量，带请求/响应体",
             "小程序 WS 的 JSAPI 调用与回调",
             "小程序 JSAPI 的 request/上传/RPC/mtop 调用参数 + 响应",
             "H5NetworkManager / HttpManager 等，请求/响应体",
             "Unity / Cocos 原生 SDK 的 HTTP 请求/响应体",
             "WebView 内 fetch / XHR / WebSocket 的请求体 + 响应体",
-            "XR 4.0.0 密封脚本：vo.d 解密后是明文脚本原文，nw4.r 返回解密后 String，executeSealed 是密封执行入口；抓到的记文本（XR脚本分类）。2.0.37 补：q32.j/l（密封预取实际走的 HTTP 入口）、getSealedModule 结果（Kind + 载荷元数据）、r86.w 预取结果（wc4 code/msg），预取失败时看得见断在哪。2.0.38 补：FOUND 时存密文备份（sealed/ 目录）、mw4.b 会话密钥备份（sealed/keys/），强制冷 miss 见 sealedForceMiss 点。2.0.39 补：mw4.b 握手上下文（wn4.a + ow4.a/b/c，sealed/contexts.jsonl）与 d52.g 响应信封（nonce + 时间戳，sealed/vt0.jsonl），离线解密拼 AAD 用。2.0.40 补：performSealedHandshake 的 KEM 会话密钥（sealed/keys/kem-*.key，native 解密用）；d52.g 再存 vt0 密文本身（vt0.jsonl 的 ciphertext/iv 字段），Java AAD 那条路离线能解了；解密器加 native AAD 模式（XRADIANT-SCRIPT-AAD-V1 + 5 串，见 tools/DecryptSealed.java）",
-            "强制密封脚本走冷加载：下次遇到没抓过的版本，先谎称快照里没有，逼 XR 重新拉取解密，vo.d 就能抓到明文。只对没逼过的版本生效一次，且只在最近一次预取成功（r86.w code=200）时才逼。默认关；开它会让 XR 每个新版本脚本多一次网络拉取，开关即时生效，不用重启支付宝",
-            "XR 4.0 sealed 四件套抓取：executeSealed 全重载抓 cipher/iv 与参数组、performSealedHandshake/kemHandshakeNative 抓 encKey，落盘 XR40Capture/data 并可自动上传 Web 服务离线验签解密。关此点则四件套不抓（原 sealed 点的明文/预取抓取不受影响）；与 4.0 设置页总开关两层都开才抓"};
-    /** 点所属来源（v2.0.35，设置页来源徽标用），与 HOOK_POINT_KEYS 对齐：
-     * XR = XR 自己的类；支付宝 = 支付宝/系统侧的类。
-     * （v2.0.39：XRadiant 改 XR，徽标字少占地方，不然空间不足会被挤压。） */
+            "XR 4.0 密封脚本：vo.d 解密明文、nw4.r 解密后 String、executeSealed 执行入口、n44/QuickJSContext$3 的 getSealedModule 结果与密文备份、r86.w 预取结果、q32.j/l 预取 HTTP、mw4.b 会话密钥与上下文、d52.g 响应信封、performSealedHandshake/kemHandshakeNative 的 KEM 密钥。以上全部由本点守门",
+            "强制密封脚本走冷加载：下次遇到没抓过的版本，先谎称快照里没有，逼 XR 重新拉取解密，vo.d 就能抓到明文。只对没逼过的版本生效一次，且只在最近一次预取成功（r86.w code=200）时才逼。默认关，预设“全部开启”也不开它；开它会让 XR 每个新版本脚本多一次网络拉取，开关即时生效，不用重启支付宝",
+            "XR 4.0 sealed 四件套抓取：executeSealed 全重载抓 cipher/iv 与参数组（params）、performSealedHandshake/kemHandshakeNative 抓 encKey，成组落盘 XR40Capture/data 并可自动上传 Web 服务离线验签解密。受 4.0 设置页总开关、本点、手动暂停/定时窗口与容量上限共同控制；原 sealed 点的明文/预取抓取不受影响"};
+    /** 点所属来源（设置页来源徽标用），与 HOOK_POINT_KEYS 对齐。 */
     public static final String[] HOOK_POINT_SOURCES = {
-            "XR", "XR", "XR", "XR", "XR", "XR",
+            "XR", "XR",
             "XR", "支付宝", "XR", "XR", "XR", "XR", "支付宝", "XR",
             "支付宝", "支付宝", "支付宝", "支付宝", "支付宝", "支付宝", "XR",
             "XR", "XR"};
@@ -2395,12 +2471,13 @@ public final class CaptureStore {
      * 例外（§4.4 的验收要求压过规则 ③ 的字面读法）：mini 是 v2.0.8
      * 新增大类，老文件里根本没有 mini 键；若按规则 ③ 把缺失的 mini
      * 键读作 true，6 个小程序点会随升级悄悄全开，老“只抓脚本”文件
-     * 就不再是“只开 nn4.f + qj3”。所以文件存在、但没有 mini 键时，
+     * 就会悄悄多开小程序点。所以文件存在、但没有 mini 键时，
      * mini 大类读作 false（升级不悄悄开新功能）；文件缺失/损坏时
      * 仍按规则 ④ 走 tier 默认值（新装机默认开，见 loadHooksLocked）。
-     * 关键情形：老文件只有 7 个大类键时，主应用“只抓脚本”配置
-     * （script:true 其余 false）解析出来仍是只开 nn4.f + qj3
-     * （qexec/p01/h25/qce 属脚本大类但 tier 默认关，所以仍关）。
+     * 关键情形：老文件只有大类键时，script:true 其余 false 解析为
+     * 脚本大类里 tier 默认开的点（qj3/sealed/xr40sealed；pw0 与
+     * sealedForceMiss tier 默认关，仍关）。老文件 points 里的已下线
+     * 点键（nn4/qexec/p01/h25/qce）直接忽略，不再出现在名册里。
      */
     public static boolean isHookPointEnabled(String pointKey) {
         synchronized (CaptureStore.class) {
@@ -2414,7 +2491,7 @@ public final class CaptureStore {
         }
     }
 
-    /** UI 侧读取当前点级勾选：boolean[21]，顺序与 HOOK_POINT_KEYS 一致。 */
+    /** UI 侧读取当前点级勾选，长度与顺序与 HOOK_POINT_KEYS 一致。 */
     public static boolean[] readHookPointSettings() {
         synchronized (CaptureStore.class) {
             loadHooksLocked();
@@ -2499,12 +2576,7 @@ public final class CaptureStore {
             }
             sb.append("}}");
             byte[] data = sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            java.io.FileOutputStream out = new java.io.FileOutputStream(HOOK_STATUS_FILE);
-            try {
-                out.write(data);
-            } finally {
-                out.close();
-            }
+            writeFileAtomic(HOOK_STATUS_FILE, data);
         } catch (Throwable ignored) {
         }
     }
@@ -2537,7 +2609,7 @@ public final class CaptureStore {
      * 保持老版本可读）；本进程下次判定立即重读。
      * 大类键的写法：该大类任一点开着，大类键即为 true（OR）；新版本读
      * 点时以 points 对象为准，大类键只供老版本与规则 ② 的回退用。 */
-    public static void saveHookPointSettings(boolean[] values) {
+    public static boolean saveHookPointSettings(boolean[] values) {
         synchronized (CaptureStore.class) {
             try {
                 ensureDir();
@@ -2553,7 +2625,9 @@ public final class CaptureStore {
                 java.util.Arrays.fill(exp, true);
                 hookPointExplicit = exp;
                 hooksFileMtime = -2; // 强制下次重读
+                return true;
             } catch (Throwable ignored) {
+                return false;
             }
         }
     }
@@ -2602,9 +2676,9 @@ public final class CaptureStore {
 
     /** UI 侧保存勾选：立即写 hooks.json；本进程下次判定立即重读。
      * v2.0.8：兼容入口，内部转调点级实现——按 §4.3 规则 ② 把 7 个大类
-     * 值派生为 22 个点值（大类值 AND tier 默认值），再与大类键一起写入；
+     * 值派生为点值（大类值 AND tier 默认值），再与大类键一起写入；
      * 第 8 个大类 mini 旧入口没有，写 true（默认开）。 */
-    public static void saveHookSettings(boolean[] enabled) {
+    public static boolean saveHookSettings(boolean[] enabled) {
         synchronized (CaptureStore.class) {
             try {
                 ensureDir();
@@ -2628,13 +2702,15 @@ public final class CaptureStore {
                 java.util.Arrays.fill(exp, true);
                 hookPointExplicit = exp;
                 hooksFileMtime = -2; // 强制下次重读
+                return true;
             } catch (Throwable ignored) {
+                return false;
             }
         }
     }
 
     /** 调用方已持有 CaptureStore.class 锁。写 hooks.json：8 个大类键 +
-     * points 对象（22 个点键），一次写完。 */
+     * points 对象（点键与 HOOK_POINT_KEYS 等长），一次写完。 */
     private static void writeHooksFileLocked(boolean[] cats, boolean[] pts)
             throws Exception {
         StringBuilder sb = new StringBuilder("{");
@@ -2654,7 +2730,7 @@ public final class CaptureStore {
                     .append(pts != null && i < pts.length && pts[i]);
         }
         sb.append("}}");
-        writeFile(HOOKS_FILE, sb.toString().getBytes(StandardCharsets.UTF_8));
+        writeFileAtomic(HOOKS_FILE, sb.toString().getBytes(StandardCharsets.UTF_8));
     }
 
     /** 各 Hook 类别已抓条数 int[8]，顺序同 HOOK_KEYS；供设置页勾选框标签用。
@@ -2719,20 +2795,14 @@ public final class CaptureStore {
         return counts;
     }
 
-    /** 各 hook 点已抓条数 int[19]，顺序同 HOOK_POINT_KEYS；供新配置页用。
-     * 口径：index 里 hook 字段等于该点 hook 名的记入该点（只读当前索引，
-     * 不做文件存在性校验，与 countHookCategories 的文件校验口径不同——
-     * 点级计数只关心“该 hook 触发过几次”，文件在不在不影响）。
-     * 特殊映射（index 的 hook 字段写法与点 key 不完全相同）：
-     * h25 点同时认 "h25.F" 与 "f14.H"；qce 点认 "QuickJS.compile" 与
-     * "QuickJS.evaluate"；ii3 点认 captureXlight 写死的 "xlightPlugin"；
-     * h5 点认 captureH5 写死的 "H5"；m_* 点认 hook 为同名点 key 的
-     * minihttp 记录（kind 须为 "minihttp"）。
-     * es1 的说明：请求与响应共用一条 http 记录（hook 均为 "xs1.c"，
-     * kind="http"，index 里没有状态字段可区分），严格按 hook 相等则
-     * es1 恒为 0；这里把同一条 http 记录同时计入 xs1 与 es1——每条
-     * 完整记录都是一次 xs1 请求 + 一次 es1 响应配对的结果，两点计数
-     * 相等即表示配对完整。 */
+    /** 各 hook 点已抓条数，长度与顺序同 HOOK_POINT_KEYS；供配置页用。
+     * 口径：index 里 hook 字段按 hookMatchesPoint 映射记入该点（只读当前
+     * 索引，不做文件存在性校验——点级计数只关心“该 hook 触发过几次”）。
+     * v2.0.46 补齐 ri3/sealed/sealedForceMiss/xr40sealed 与 4.0 新名
+     * （rd.N/q32.c/i34 经 ri3.call 标签/q32.j/l 归 sealed/pw0.y）；
+     * pw0 另认旧 index 的 h25.F/f14.H（历史记录计数不丢，hook 本身已删）。
+     * es1 与 xs1 共享同一条 http 记录（请求+响应配对，hook 为 xs1.c/q32.c）；
+     * q32.j/l 的预取记录 hook 为 "q32.j/l"，只计 sealed、不计 xs1/es1。 */
     public static int[] countHookPoints() {
         int[] counts = new int[HOOK_POINT_KEYS.length];
         File index = new File(DIR, "index.jsonl");
@@ -2768,15 +2838,10 @@ public final class CaptureStore {
     private static boolean hookMatchesPoint(String hook, String kind, int pointIdx) {
         String key = HOOK_POINT_KEYS[pointIdx];
         if (key.startsWith("m_")) {
-            // 小程序点：hook 为同名点 key 的 minihttp 记录
             return "minihttp".equals(kind) && key.equals(hook);
         }
-        if ("h25".equals(key)) {
-            return "h25.F".equals(hook) || "f14.H".equals(hook)
-                    || "h25".equals(hook) || "f14".equals(hook);
-        }
-        if ("qce".equals(key)) {
-            return "QuickJS.compile".equals(hook) || "QuickJS.evaluate".equals(hook);
+        if ("pw0".equals(key)) {
+            return "pw0.y".equals(hook) || "h25.F".equals(hook) || "f14.H".equals(hook);
         }
         if ("ii3".equals(key)) {
             return "xlightPlugin".equals(hook);
@@ -2784,34 +2849,37 @@ public final class CaptureStore {
         if ("h5".equals(key)) {
             return "H5".equals(hook);
         }
-        if ("es1".equals(key)) {
-            // 与 xs1 共享同一条 http 记录（见 countHookPoints 注释）
-            return "xs1.c".equals(hook) && "http".equals(kind);
-        }
-        if ("xs1".equals(key)) {
-            return "xs1.c".equals(hook) && "http".equals(kind);
-        }
-        // 其余点：hook 名即 HOOK_POINT_NAMES 对应的 index 写法
-        if ("nn4".equals(key)) {
-            return "nn4.f".equals(hook);
+        if ("xs1".equals(key) || "es1".equals(key)) {
+            return ("xs1.c".equals(hook) || "q32.c".equals(hook)) && "http".equals(kind);
         }
         if ("qj3".equals(key)) {
             return "qj3.getModuleBytecode".equals(hook);
         }
-        if ("qexec".equals(key)) {
-            return "QuickJS.execute".equals(hook);
-        }
-        if ("p01".equals(key)) {
-            return "p01.b".equals(hook);
-        }
         if ("ob".equals(key)) {
-            return "ob.F".equals(hook);
+            return "ob.F".equals(hook) || "rd.N".equals(hook);
         }
         if ("mtop".equals(key)) {
             return "Mtop.syncRequestFastJson".equals(hook);
         }
+        if ("ri3".equals(key)) {
+            return "ri3.call".equals(hook);
+        }
         if ("rj3".equals(key)) {
             return "rj3.E".equals(hook);
+        }
+        if ("sealed".equals(key)) {
+            return "vo.d".equals(hook) || "nw4.r".equals(hook)
+                    || "QuickJS.executeSealed".equals(hook) || "r86.w".equals(hook)
+                    || "n44.getSealedModule".equals(hook)
+                    || "qjs3.getSealedModule".equals(hook)
+                    || "q32.j/l".equals(hook)
+                    || "sealed-cipher".equals(hook) || "sealed-key".equals(hook);
+        }
+        if ("sealedForceMiss".equals(key)) {
+            return "sealed-forcemiss".equals(hook);
+        }
+        if ("xr40sealed".equals(key)) {
+            return "xr40sealed".equals(hook);
         }
         return false;
     }
@@ -2885,15 +2953,19 @@ public final class CaptureStore {
         if (mtime == hooksFileMtime) {
             return;
         }
-        hooksFileMtime = mtime;
         boolean[] def = {true, true, true, true, true, true, true, true};
         if (mtime < 0) {
+            hooksFileMtime = mtime;
             hooksEnabled = def;
             resetHookPointsToDefaults();
             return;
         }
         try {
             String json = new String(readAllBytes(HOOKS_FILE), StandardCharsets.UTF_8);
+            String trimmed = json.trim();
+            if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
+                return; // v2.0.46：解析失败保留旧值、不推进 mtime，下次重读
+            }
             String headJson = jsonBeforePoints(json);
             boolean[] v = new boolean[HOOK_KEYS.length];
             for (int i = 0; i < HOOK_KEYS.length; i++) {
@@ -2901,16 +2973,16 @@ public final class CaptureStore {
             }
             // v2.0.8：mini 是新大类；文件存在、但没有 mini 键时 mini 读作
             // false（见 isHookPointEnabled 注释里的例外：升级不悄悄开新功能，
-            // §4.4 要求老“只抓脚本”文件升级后仍只开 nn4.f + qj3）。
+            // §4.4 要求老文件升级后不悄悄多开小程序点）。
             // 文件缺失/损坏时走上面的全 true（规则 ④，新装机默认开）。
             if (headJson.indexOf("\"" + HOOK_MINI + "\"") < 0) {
                 v[HOOK_KEYS.length - 1] = false;
             }
+            hooksFileMtime = mtime;
             hooksEnabled = v;
             parseHookPointsLocked(json);
         } catch (Throwable ignored) {
-            hooksEnabled = def;
-            resetHookPointsToDefaults();
+            // 读失败：保留旧值、不推进 mtime（旧版会误清成全默认）
         }
     }
 
@@ -3055,33 +3127,12 @@ public final class CaptureStore {
 
     // ---- internals ----
 
+    /** v2.0.46：只建目录。旧版顺带置 indexLoaded 并同步读 index 重建去重集，
+     * 会让写盘线程的 writerInit 被跳过/去重集不完整；索引与容量初始化只归
+     * writerInit（awaitIndexLoaded 保证 capture 路径等它完成）。 */
     private static void ensureDir() {
-        if (!indexLoaded) {
-            indexLoaded = true;
-            loadSeenFromIndex();
-        }
         if (!DIR.exists()) {
             DIR.mkdirs();
-        }
-        ensureCapacityInit();
-    }
-
-    /** Rebuild the dedup set from previous runs' index so a restart does not
-     * re-dump scripts captured earlier. */
-    private static void loadSeenFromIndex() {
-        if (!INDEX.exists()) {
-            return;
-        }
-        try (BufferedReader r = new BufferedReader(
-                new InputStreamReader(new FileInputStream(INDEX), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = r.readLine()) != null) {
-                String md5 = extractField(line, "md5");
-                if (md5 != null && !md5.isEmpty()) {
-                    seenMd5.add(md5);
-                }
-            }
-        } catch (Throwable ignored) {
         }
     }
 
@@ -3100,6 +3151,30 @@ public final class CaptureStore {
     private static void writeFile(File f, byte[] data) throws Exception {
         try (FileOutputStream out = new FileOutputStream(f)) {
             out.write(data);
+        }
+    }
+
+    /** v2.0.46：跨进程配置文件原子写：同目录 tmp 写完 fsync 后 rename，
+     * 读方永远只看到旧版或新版完整文件，不会读到写一半的内容。 */
+    static void writeFileAtomic(File f, byte[] data) throws Exception {
+        File parent = f.getParentFile();
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs();
+        }
+        File tmp = new File(parent, f.getName() + ".tmp-" + android.os.Process.myPid()
+                + "-" + Thread.currentThread().getId());
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
+            out.write(data);
+            out.flush();
+            try { out.getFD().sync(); } catch (Throwable ignored) { }
+        }
+        if (!tmp.renameTo(f)) {
+            // rename 失败（跨文件系统等）：回落直写并清 tmp，不静默丢保存
+            try {
+                writeFile(f, data);
+            } finally {
+                tmp.delete();
+            }
         }
     }
 

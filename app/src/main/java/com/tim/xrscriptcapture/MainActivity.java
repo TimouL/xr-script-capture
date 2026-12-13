@@ -45,7 +45,7 @@ import java.util.Set;
  * generated dynamically from the tags actually present in the captured
  * data (business / type / source / op), with counts; tapping toggles a
  * tag, multiple tags combine (AND). The top stats are fixed: script count
- * no longer counts h25.F/f14.H decoded strings, stale index entries
+ * no longer counts pw0.y decoded strings, stale index entries
  * (file deleted) are dropped, and "latest" is the newest record of any
  * kind. The farmUncapped switch is gone; a capacity setting (MB) plus an
  * unlimited switch take its place. Index-only records (trigger/xlight/h5)
@@ -308,10 +308,11 @@ public class MainActivity extends Activity {
             @Override
             public void onClick(View v) {
                 boolean paused = CaptureStore.isPaused();
-                CaptureStore.setPaused(!paused);
+                boolean ok = CaptureStore.setPaused(!paused);
                 updateCaptureToggle();
                 android.widget.Toast.makeText(MainActivity.this,
-                        !paused ? "抓包已暂停（hook 还挂着，只是不写文件）" : "抓包已恢复",
+                        !ok ? "保存失败，暂停状态未生效"
+                                : !paused ? "抓包已暂停（hook 还挂着，只是不写文件）" : "抓包已恢复",
                         android.widget.Toast.LENGTH_SHORT).show();
             }
         });
@@ -1876,6 +1877,10 @@ public class MainActivity extends Activity {
         try {
             org.json.JSONObject root = new org.json.JSONObject(json);
             org.json.JSONObject points = root.optJSONObject("points");
+            long updated = root.optLong("updated", 0);
+            boolean fresh = updated > 0
+                    && System.currentTimeMillis() - updated < 10 * 60 * 1000L;
+            boolean[] pointEnabled = CaptureStore.readHookPointSettings();
             String[] keys = CaptureStore.HOOK_POINT_KEYS;
             String[] names = CaptureStore.HOOK_POINT_NAMES;
             String[] descs = CaptureStore.HOOK_POINT_DESCS;
@@ -1889,7 +1894,16 @@ public class MainActivity extends Activity {
                         detail = p.optString("detail", "");
                     }
                 }
-                // 没上报过的点按灰灯处理（已启用但类还没加载）。
+                // v2.0.46：配置里关了的点一律黑灯（不被旧绿灯误导）；
+                // 心跳过期时绿/黄灯降灰并标注过期；没上报过按灰灯。
+                if (i < pointEnabled.length && !pointEnabled[i]) {
+                    state = CaptureStore.HOOK_STATE_BLACK;
+                    detail = "disabled in hooks.json";
+                } else if (!fresh && state != CaptureStore.HOOK_STATE_BLACK) {
+                    state = CaptureStore.HOOK_STATE_GRAY;
+                    detail = (detail == null || detail.isEmpty() ? "" : detail + " · ")
+                            + "状态已过期（hook 心跳停了，重启支付宝后刷新）";
+                }
                 items.add(new HookStatusItem(keys[i],
                         i < names.length ? names[i] : keys[i],
                         i < descs.length ? descs[i] : "",
@@ -2207,6 +2221,9 @@ public class MainActivity extends Activity {
         }
         new AlertDialog.Builder(this)
                 .setTitle("清空抓取")
+                .setMessage("默认全选=整库清空：连带删除 sealed/ 密文与密钥、归档索引、"
+                        + "已上传/待上传记录，只保留设置与状态文件。取消勾选后按类型删，"
+                        + "只删勾选类型。XR40Capture 四件套不在此目录，不受影响。")
                 .setMultiChoiceItems(labels.toArray(new String[0]), checked,
                         new android.content.DialogInterface.OnMultiChoiceClickListener() {
                             @Override
@@ -2257,6 +2274,10 @@ public class MainActivity extends Activity {
                 || "hooks.json".equals(name)
                 || "hook_status.json".equals(name)
                 || "upload_settings.json".equals(name)
+                || "sealed_forced.txt".equals(name)
+                || "uploaded_md5.txt".equals(name)
+                || "upload_pending.txt".equals(name)
+                || name.contains(".tmp")
                 || "index.jsonl".equals(name)
                 || (name.startsWith("index-") && name.endsWith(".jsonl"));
     }

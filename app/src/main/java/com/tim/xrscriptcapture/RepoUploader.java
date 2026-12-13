@@ -63,6 +63,17 @@ public final class RepoUploader {
     private static final File SETTINGS_FILE = new File(CaptureStore.DIR, "upload_settings.json");
     /** 本地“已上传”记录：每行一个完整 MD5，上传成功后追加。 */
     private static final File UPLOADED_FILE = new File(CaptureStore.DIR, "uploaded_md5.txt");
+    /** v2.0.46 待上传队列（持久化）：每行 md5|文件名|脚本名|XR版本。
+     * 上传失败保留，下次新 bin/启动同步时重试，不再“失败就丢”。 */
+    private static final File PENDING_FILE = new File(CaptureStore.DIR, "upload_pending.txt");
+    /** 单线程上传执行器：串行上传，防多 bin 同时 PUT 互相覆盖状态。 */
+    private static final java.util.concurrent.ExecutorService UPLOAD_EXEC =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "XRScriptCapture-RepoUpload");
+                t.setDaemon(true);
+                return t;
+            });
+    private static final java.util.Set<String> queuedMd5s = new HashSet<>();
 
     private static final int CONNECT_TIMEOUT_MS = 15000;
     private static final int READ_TIMEOUT_MS = 30000;
@@ -112,24 +123,127 @@ public final class RepoUploader {
             if (md5Norm.isEmpty()) {
                 return;
             }
-            final String script = scriptName == null ? "" : scriptName;
-            final String version = xrVersion == null ? "" : xrVersion;
-            Thread t = new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        uploadBin(binFile, script, version, md5Norm);
-                    } catch (Throwable ignored) {
-                        // 绝不影响抓取：后台线程里任何异常都吞掉。
-                    }
-                }
-            }, "XRScriptCapture-RepoUpload");
-            t.setDaemon(true);
-            t.start();
+            enqueuePending(binFile.getName(),
+                    scriptName == null ? "" : scriptName,
+                    xrVersion == null ? "" : xrVersion, md5Norm);
         } catch (Throwable ignored) {
             // 绝不抛到调用方。
         }
     }
+
+    /** 入待上传队列（持久化+去重）并排到单线程执行器。 */
+    private static void enqueuePending(String fileName, String script,
+                                       String version, String md5) {
+        synchronized (LOCK) {
+            if (!queuedMd5s.add(md5)) {
+                return;
+            }
+            appendPendingLocked(fileName, script, version, md5);
+        }
+        UPLOAD_EXEC.execute(() -> {
+            try {
+                uploadWithRetry(new File(CaptureStore.DIR, fileName), script, version, md5);
+            } catch (Throwable ignored) {
+            } finally {
+                synchronized (LOCK) {
+                    queuedMd5s.remove(md5);
+                }
+            }
+        });
+    }
+
+    /** 启动/同步后把持久化队列里没传完的重新排队（文件还在才排）。 */
+    private static void drainPending() {
+        java.util.List<String[]> rows = new java.util.ArrayList<>();
+        synchronized (LOCK) {
+            if (!PENDING_FILE.exists()) return;
+            try {
+                String text = new String(readAllBytes(PENDING_FILE), StandardCharsets.UTF_8);
+                for (String line : text.split("\n")) {
+                    String[] parts = line.split("\\|", -1);
+                    if (parts.length >= 4 && !parts[0].isEmpty()) {
+                        rows.add(parts);
+                    }
+                }
+            } catch (Throwable ignored) {
+                return;
+            }
+        }
+        for (String[] r : rows) {
+            if (new File(CaptureStore.DIR, r[1]).exists()) {
+                enqueuePending(r[1], r[2], r[3], r[0]);
+            } else {
+                removePending(r[0]);
+            }
+        }
+    }
+
+    private static void appendPendingLocked(String fileName, String script,
+                                            String version, String md5) {
+        try {
+            ensureDir();
+            if (PENDING_FILE.exists()) {
+                String text = new String(readAllBytes(PENDING_FILE), StandardCharsets.UTF_8);
+                for (String line : text.split("\n")) {
+                    if (line.startsWith(md5 + "|")) return;
+                }
+            }
+            String row = md5 + "|" + sanitizePending(fileName) + "|"
+                    + sanitizePending(script) + "|" + sanitizePending(version) + "\n";
+            try (FileOutputStream out = new FileOutputStream(PENDING_FILE, true)) {
+                out.write(row.getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String sanitizePending(String v) {
+        return v == null ? "" : v.replace("|", "_").replace("\n", " ").replace("\r", " ");
+    }
+
+    private static void removePending(String md5) {
+        synchronized (LOCK) {
+            try {
+                if (!PENDING_FILE.exists()) return;
+                String text = new String(readAllBytes(PENDING_FILE), StandardCharsets.UTF_8);
+                StringBuilder sb = new StringBuilder();
+                for (String line : text.split("\n")) {
+                    if (!line.isEmpty() && !line.startsWith(md5 + "|")) {
+                        sb.append(line).append("\n");
+                    }
+                }
+                CaptureStore.writeFileAtomic(PENDING_FILE,
+                        sb.toString().getBytes(StandardCharsets.UTF_8));
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** 上传重试：网络/5xx 最多 3 次（间隔 10s/30s，单线程内），仍失败留队列。 */
+    private static void uploadWithRetry(File binFile, String script, String version, String md5) {
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            int result = uploadBin(binFile, script, version, md5);
+            if (result == UPLOAD_DONE) {
+                removePending(md5);
+                return;
+            }
+            if (result == UPLOAD_SKIP) {
+                // 开关关/未配置：留队列，配置好后下次触发再传
+                return;
+            }
+            if (attempt < 3) {
+                try { Thread.sleep(attempt * 10000L); } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
+        logWarn("自动上传多次失败，已留待上传队列，下次触发重试");
+    }
+
+    private static final int UPLOAD_DONE = 0;
+    private static final int UPLOAD_RETRY = 1;
+    private static final int UPLOAD_SKIP = 2;
 
     /**
      * 拉仓库 tree 同步已知 hash 集。GET /repos/{owner}/{repo}/git/trees/main?recursive=1，
@@ -138,17 +252,13 @@ public final class RepoUploader {
      */
     public static void syncKnownHashes() {
         try {
-            Thread t = new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        syncKnownHashesNow();
-                    } catch (Throwable ignored) {
-                    }
+            UPLOAD_EXEC.execute(() -> {
+                try {
+                    syncKnownHashesNow();
+                } catch (Throwable ignored) {
                 }
-            }, "XRScriptCapture-RepoSync");
-            t.setDaemon(true);
-            t.start();
+                drainPending();
+            });
         } catch (Throwable ignored) {
         }
     }
@@ -160,11 +270,11 @@ public final class RepoUploader {
         }
     }
 
-    public static void setUploadEnabled(boolean enabled) {
+    public static boolean setUploadEnabled(boolean enabled) {
         synchronized (LOCK) {
             loadSettingsLocked();
             cachedEnabled = enabled;
-            saveSettingsLocked();
+            return saveSettingsLocked();
         }
     }
 
@@ -175,11 +285,11 @@ public final class RepoUploader {
         }
     }
 
-    public static void setRepo(String repo) {
+    public static boolean setRepo(String repo) {
         synchronized (LOCK) {
             loadSettingsLocked();
             cachedRepo = repo == null ? "" : repo.trim();
-            saveSettingsLocked();
+            return saveSettingsLocked();
         }
     }
 
@@ -190,11 +300,11 @@ public final class RepoUploader {
         }
     }
 
-    public static void setToken(String token) {
+    public static boolean setToken(String token) {
         synchronized (LOCK) {
             loadSettingsLocked();
             cachedToken = token == null ? "" : token.trim();
-            saveSettingsLocked();
+            return saveSettingsLocked();
         }
     }
 
@@ -206,11 +316,11 @@ public final class RepoUploader {
         }
     }
 
-    public static void setProxyEnabled(boolean enabled) {
+    public static boolean setProxyEnabled(boolean enabled) {
         synchronized (LOCK) {
             loadSettingsLocked();
             cachedProxyEnabled = enabled;
-            saveSettingsLocked();
+            return saveSettingsLocked();
         }
     }
 
@@ -222,11 +332,11 @@ public final class RepoUploader {
         }
     }
 
-    public static void setProxyAddress(String address) {
+    public static boolean setProxyAddress(String address) {
         synchronized (LOCK) {
             loadSettingsLocked();
             cachedProxyAddress = address == null ? "" : address.trim();
-            saveSettingsLocked();
+            return saveSettingsLocked();
         }
     }
 
@@ -272,10 +382,10 @@ public final class RepoUploader {
 
     // ================= 上传主流程（后台线程内） =================
 
-    private static void uploadBin(File binFile, String scriptName,
+    private static int uploadBin(File binFile, String scriptName,
                                     String xrVersion, String md5) {
         if (!isUploadEnabled()) {
-            return; // 开关关着：静默跳过。
+            return UPLOAD_SKIP; // 开关关着：留队列，开启后下次触发再传
         }
         String repo;
         String token;
@@ -288,20 +398,20 @@ public final class RepoUploader {
                 || repo.trim().indexOf('/') < 0 || token == null || token.isEmpty()) {
             // 开关开了但仓库名/token 没填（spec §6.5）：记一条警告，跳过本次，不弹错。
             logWarn("自动上传跳过：仓库名或 token 未填");
-            return;
+            return UPLOAD_SKIP;
         }
         repo = repo.trim();
 
         String shortHash = md5.length() >= 8 ? md5.substring(0, 8) : md5;
         if (isAlreadyKnown(md5, shortHash)) {
-            return; // 已在已知 hash 集或本地“已上传”记录里：静默跳过。
+            return UPLOAD_DONE;
         }
         // 还没同步过仓库 tree 时先同步一次（后台线程内同步做，不阻塞抓取），
         // 再查一遍，避免首个 bin 在同步完成前重复传。
         if (!treeSynced) {
             syncKnownHashesNow();
             if (isAlreadyKnown(md5, shortHash)) {
-                return;
+                return UPLOAD_DONE;
             }
         }
 
@@ -319,12 +429,12 @@ public final class RepoUploader {
         } catch (Throwable e) {
             setLastStatus("失败 " + fileName + " " + nowStr() + "（本地文件读取失败）");
             logWarn("自动上传失败 " + fileName + "（本地文件读取失败）");
-            return;
+            return UPLOAD_RETRY;
         }
         if (bytes == null || bytes.length == 0) {
             setLastStatus("失败 " + fileName + " " + nowStr() + "（文件为空）");
             logWarn("自动上传失败 " + fileName + "（文件为空）");
-            return;
+            return UPLOAD_RETRY;
         }
 
         String message = "Add " + script + " " + version + " " + shortHash
@@ -347,23 +457,61 @@ public final class RepoUploader {
         } catch (Throwable e) {
             setLastStatus("失败 " + fileName + " " + nowStr() + "（网络错误）");
             logWarn("自动上传失败 " + fileName + "（网络错误）");
-            return;
+            return UPLOAD_RETRY;
         }
 
         if (code == HttpURLConnection.HTTP_CREATED || code == HttpURLConnection.HTTP_OK) {
             markUploaded(md5);
             setLastStatus("成功 " + fileName + " " + nowStr());
             log("自动上传成功 " + fileName);
+            return UPLOAD_DONE;
         } else if (code == 422) {
-            // 文件已存在（去重已保证不存在，撞上说明仓库里已有同名文件）：按已上传处理，不报错。
-            markUploaded(md5);
-            setLastStatus("成功 " + fileName + " " + nowStr() + "（仓库已存在）");
-            log("自动上传跳过 " + fileName + "（仓库已存在，HTTP 422）");
+            // v2.0.46：422 不直接算成功——先 GET 确认仓库里真有同名同大小文件，
+            // 确认了才标已上传；确认不了按失败重试（防校验错误被误标成功丢数据）。
+            if (confirmRemoteExists(repo, token, fileName, bytes.length)) {
+                markUploaded(md5);
+                setLastStatus("成功 " + fileName + " " + nowStr() + "（仓库已存在，已确认）");
+                log("自动上传跳过 " + fileName + "（仓库已存在，HTTP 422，已确认）");
+                return UPLOAD_DONE;
+            }
+            setLastStatus("失败 " + fileName + " " + nowStr() + "（HTTP 422 且未确认存在）");
+            logWarn("自动上传失败 " + fileName + "（HTTP 422 且未确认存在）");
+            return UPLOAD_RETRY;
         } else {
             setLastStatus("失败 " + fileName + " " + nowStr() + "（HTTP " + code + "）");
             logWarn("自动上传失败 " + fileName + "（HTTP " + code + "）");
+            return (code >= 500 || code == 429) ? UPLOAD_RETRY : UPLOAD_SKIP;
         }
-        // 失败时不重试阻塞：下次启动或下次有新 bin 时再试。
+    }
+
+    /** 422 后确认：GET contents 同路径，200 且 size 与本地一致才算真存在。 */
+    private static boolean confirmRemoteExists(String repo, String token,
+                                               String fileName, int localSize) {
+        HttpURLConnection conn = null;
+        try {
+            conn = openGet(API_BASE + "/repos/" + repo + "/contents/"
+                    + BIN_DIR_PATH + fileName, token);
+            int code = conn.getResponseCode();
+            if (code != HttpURLConnection.HTTP_OK) {
+                drainQuietly(conn);
+                return false;
+            }
+            String body = readAllText(conn.getInputStream());
+            int size = -1;
+            int i = body.indexOf("\"size\":");
+            if (i >= 0) {
+                int j = i + 7;
+                while (j < body.length() && Character.isWhitespace(body.charAt(j))) j++;
+                int k = j;
+                while (k < body.length() && Character.isDigit(body.charAt(k))) k++;
+                if (k > j) size = Integer.parseInt(body.substring(j, k));
+            }
+            return size == localSize;
+        } catch (Throwable e) {
+            return false;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
     }
 
     private static boolean isAlreadyKnown(String fullMd5, String shortHash) {
@@ -476,8 +624,8 @@ public final class RepoUploader {
         if (mtime == settingsMtime && settingsMtime != -1) {
             return;
         }
-        settingsMtime = mtime;
         if (mtime < 0) {
+            settingsMtime = mtime;
             cachedEnabled = false;
             cachedRepo = DEFAULT_REPO;
             cachedToken = "";
@@ -488,6 +636,10 @@ public final class RepoUploader {
         }
         try {
             String json = new String(readAllBytes(SETTINGS_FILE), StandardCharsets.UTF_8);
+            String trimmed = json.trim();
+            if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
+                return; // v2.0.46：解析失败保留旧缓存、不推进 mtime，下次重读
+            }
             Boolean enabled = extractBoolean(json, "enabled");
             String repo = extractString(json, "repo");
             String token = extractString(json, "token");
@@ -512,12 +664,13 @@ public final class RepoUploader {
             if (proxyAddress != null) {
                 cachedProxyAddress = proxyAddress;
             }
+            settingsMtime = mtime;
         } catch (Throwable ignored) {
-            // 文件损坏：保持当前缓存值（首次读则为默认值），绝不因设置问题停抓。
+            // 文件损坏/读一半：保持当前缓存值、不推进 mtime，下次重读。
         }
     }
 
-    private static void saveSettingsLocked() {
+    private static boolean saveSettingsLocked() {
         try {
             ensureDir();
             String json = "{\"enabled\":" + cachedEnabled
@@ -527,9 +680,11 @@ public final class RepoUploader {
                     + ",\"proxyEnabled\":" + cachedProxyEnabled
                     + ",\"proxyAddress\":" + jsonQuote(cachedProxyAddress == null ? "" : cachedProxyAddress)
                     + "}";
-            writeAllBytes(SETTINGS_FILE, json.getBytes(StandardCharsets.UTF_8));
+            CaptureStore.writeFileAtomic(SETTINGS_FILE, json.getBytes(StandardCharsets.UTF_8));
             settingsMtime = SETTINGS_FILE.lastModified();
+            return true;
         } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -728,15 +883,6 @@ public final class RepoUploader {
             return out.toByteArray();
         } finally {
             in.close();
-        }
-    }
-
-    private static void writeAllBytes(File f, byte[] bytes) throws Exception {
-        FileOutputStream out = new FileOutputStream(f);
-        try {
-            out.write(bytes);
-        } finally {
-            out.close();
         }
     }
 
