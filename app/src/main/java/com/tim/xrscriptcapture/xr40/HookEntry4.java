@@ -163,6 +163,13 @@ public class HookEntry4 implements IXposedHookLoadPackage {
     private synchronized void installOnClass(Class<?> clazz) {
         hookExecuteSealed(clazz);
         hookHandshake(clazz);
+        // native aead_key hook：QuickJSContext 加载卡点装 0xf33d4 hook，
+        // 命中经 AeadKeySink.onAeadKey 交付；so 未加载时失败由 retryInstall 补装。
+        try {
+            NativeAeadHook.install(AeadKeySink.class);
+        } catch (Throwable t) {
+            XposedBridge.log("xr40 native install: " + t.getClass().getSimpleName());
+        }
         reportState();
     }
 
