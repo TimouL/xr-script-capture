@@ -1,0 +1,144 @@
+#define _GNU_SOURCE
+#include "aead_hook.h"
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <string.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <android/log.h>
+
+#define LOG_TAG "xr40_aeadhook"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+/* JavaVM / sink class 与 jni_deliver_key 由 jni_bridge.c 提供。
+ * jni_deliver_key 已在 aead_hook.h 声明；此处只需两个 JNI 全局。 */
+#include <jni.h>
+extern JavaVM *g_jvm;
+extern jclass  g_sink_cls;              /* AeadKeySink 全局引用 */
+
+static uintptr_t g_so_base   = 0;
+static uintptr_t g_hook_addr = 0;       /* so_base + 0xf33d4 */
+static uintptr_t g_resume    = 0;       /* so_base + 0xf33e4 */
+static int       g_installed = 0;
+static int       g_compare   = 0;       /* 对照 dump 开关 */
+static volatile int g_compare_done = 0; /* 只 dump 一次 */
+
+/* trampoline 汇编入口与跳回地址（aead_trampoline.S 定义） */
+extern void aead_trampoline(void);
+extern uintptr_t g_resume_ptr;   /* trampoline 末尾 ldr 用的全局，安装时赋值 */
+
+/* 从 /proc/self/maps 找 so 的加载基址（第一个 r-xp 映射的起始）。
+ * Android so 通常整段映射，基址 = 首个含 so 名的映射 start。 */
+static uintptr_t find_so_base(const char *name, uintptr_t *size_out) {
+    char line[512];
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return 0;
+    uintptr_t base = 0, end = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, name)) {
+            uintptr_t start;
+            if (sscanf(line, "%lx-%lx", &start, &end) == 2) {
+                base = start;   /* 取第一个匹配映射起始 = 加载基址 */
+                break;
+            }
+        }
+    }
+    fclose(f);
+    if (size_out) *size_out = end - base;
+    return base;
+}
+
+/* 页对齐 */
+static uintptr_t page_align_down(uintptr_t x) { return x & ~(uintptr_t)4095; }
+
+/* 校验 0xf33d4 首 4 字节指纹，防 so 漂移。 */
+static int verify_fingerprint(uintptr_t hook) {
+    uint32_t w;
+    memcpy(&w, (void *)hook, 4);
+    if (w != AEAD_FIRST_WORD) {
+        LOGE("fingerprint mismatch @0xf33d4: got %08x expect %08x, refuse patch",
+             w, AEAD_FIRST_WORD);
+        return -1;
+    }
+    return 0;
+}
+
+/* trampoline 回调：key_ptr 指向 32B key；iv_ptr 指向 24B IV。
+ * 解引用前做基本合法性检查（非空、落在可映射区——这里只查非空，
+ * 真机若遇坏指针由 SIGSEGV 保护；target 是研究环境）。 */
+void aead_hook_on_hit(uintptr_t key_ptr, uintptr_t iv_ptr) {
+    if (!g_jvm || !g_sink_cls) {
+        LOGE("JNI not ready (jvm=%p cls=%p)", (void*)g_jvm, (void*)g_sink_cls);
+        return;
+    }
+    if (!key_ptr) { LOGE("null key_ptr"); return; }
+    const uint8_t *key = (const uint8_t *)key_ptr;
+    const uint8_t *iv  = iv_ptr ? (const uint8_t *)iv_ptr : NULL;
+    /* 只报长度，不报内容（密钥卫生） */
+    jni_deliver_key(key, iv);
+}
+
+/* 对照 dump：验收反向印证 +0x18 == 0xf33d4 栈参。
+ * session_struct_ptr = 触发时从 x9 读到的会话结构基址；+0x18 是指针字段。
+ * 我们 dump (struct+0x18) 处指针，以及 0xf33d4 栈参指针，比较是否同址。
+ * 只做一次，验收后删。 */
+void aead_hook_compare_dump(uintptr_t session_struct_ptr) {
+    if (!g_compare || g_compare_done) return;
+    g_compare_done = 1;
+    uintptr_t p18 = 0;
+    if (session_struct_ptr) {
+        memcpy(&p18, (void *)(session_struct_ptr + 0x18), sizeof(p18));
+    }
+    LOGI("COMPARE +0x18: session=%p ptr@+0x18=%p",
+         (void*)session_struct_ptr, (void*)p18);
+    /* key_ptr（0xf33d4 栈参）由 trampoline 传入，这里只报告 +0x18 指针；
+     * 二者是否同址在 jni 侧或日志比对——验收时对照即可。 */
+}
+
+int aead_hook_install(void) {
+    if (g_installed) return 0;
+
+    uintptr_t size = 0;
+    uintptr_t base = find_so_base(AEAD_SO_NAME, &size);
+    if (!base) { LOGE("so not found in maps"); return -1; }
+
+    g_so_base = base;
+    g_hook_addr = base + AEAD_HOOK_VADDR;
+    g_resume   = base + AEAD_RESUME_VADDR;
+    g_resume_ptr = g_resume;   /* trampoline 跳回用 */
+
+    if (g_resume > base + size) { LOGE("hook vaddr out of so range"); return -1; }
+    if (verify_fingerprint(g_hook_addr) != 0) return -2;
+
+    /* 构造 patch: LDR x16, #8 ; BR x16 ; .quad trampoline
+     *   LDR x16, #8  = 0x58000050 (literal at PC+8)
+     *   BR x16       = 0xd61f0220
+     *   .quad        = trampoline 绝对地址
+     * 共 16 字节，正好覆盖 0xf33d4 起 4 条指令。 */
+    uint32_t patch[4];
+    patch[0] = 0x58000050u;   /* LDR x16, #8  (keystone 验证) */
+    patch[1] = 0xd61f0200u;   /* BR  x16        (keystone 验证) */
+    uintptr_t tramp = (uintptr_t)&aead_trampoline;
+    memcpy(&patch[2], &tramp, sizeof(uintptr_t));
+
+    /* mprotect 页 RWX，写 patch，清 icache，恢复 RX。 */
+    uintptr_t page = page_align_down(g_hook_addr);
+    long ps = sysconf(_SC_PAGESIZE);
+    if (mprotect((void*)page, (size_t)ps * 2, PROT_READ|PROT_WRITE|PROT_EXEC) != 0) {
+        LOGE("mprotect RWX failed"); return -3;
+    }
+    memcpy((void*)g_hook_addr, patch, 16);
+    __builtin___clear_cache((char*)g_hook_addr, (char*)(g_hook_addr + 16));
+    mprotect((void*)page, (size_t)ps * 2, PROT_READ|PROT_EXEC);
+
+    g_installed = 1;
+    LOGI("installed @%p (base=%p size=%lx tramp=%p)",
+         (void*)g_hook_addr, (void*)base, (unsigned long)size, (void*)tramp);
+    return 0;
+}
+
+int aead_hook_is_installed(void) { return g_installed; }
+
+void aead_hook_enable_compare_dump(int enable) { g_compare = enable; }
