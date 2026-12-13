@@ -41,7 +41,7 @@ public class SettingsActivity extends Activity {
     private static final String[] CATEGORY_NAMES = {
             "脚本", "RPC", "Mtop", "xlight", "厂商 HTTP", "H5", "触发", "小程序"};
     /** 只抓脚本预设开的点：qj3（模块字节码）+ sealed（密封明文/预取）
-     * + xr40sealed（四件套，含 cipher/iv/params/scriptKey）。文案须明说含四件套。 */
+     * + xr40sealed（四件套，含 cipher/iv/params/aead_key）。文案须明说含四件套。 */
     private static final String[] SCRIPT_ONLY_KEYS = {"qj3", "sealed", "xr40sealed"};
     /** 自动上传仓库名默认值（§6.5；用户可改，不写死在上传逻辑里）。 */
     private static final String DEFAULT_UPLOAD_REPO = "TimouL/xr-reverse-research";

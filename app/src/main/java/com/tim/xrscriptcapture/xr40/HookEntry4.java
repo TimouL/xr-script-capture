@@ -32,10 +32,11 @@ import java.util.concurrent.atomic.AtomicInteger;
  *   （文件名 <tag>_<seq>_<tid>_<ts>，后端 parse_name 取末两段 tid/ts 不变），
  *   tmp 写完 rename，上传只看完整文件；params 随组一起上传。
  * - 握手双挂去重：同一 encKey 2 秒内只存一次（perform 与 native 双触发）。
- *   encKey 已证伪不是解密钥匙（兄弟分支），落盘改名 enckey_ 不进验签候选；
- *   真钥匙 scriptKey 只在 native，接入落点见 ScriptKeySink（线路2）。
+ *   encKey 已证伪不是解密钥匙（验签 0/14），落盘改名 enckey_ 不进验签候选；
+ *   真钥匙 aead_key（0xf33d4 入口栈指针解引用 32B，研究记录 §12）
+ *   只在 native，接入落点见 AeadKeySink（线路2）。
  * - executeSealed before 按线程武装组后缀、after 解除，native 同线程命中
- *   调 ScriptKeySink.onScriptKey(key) 即与本组 cipher/iv/params 同后缀落盘。
+ *   调 AeadKeySink.onAeadKey(key) 即与本组 cipher/iv/params 同后缀落盘。
  * AAD 由 params 重建（21:41 同轮实证与 native 原文逐字节一致）。
  */
 public class HookEntry4 implements IXposedHookLoadPackage {
@@ -43,6 +44,10 @@ public class HookEntry4 implements IXposedHookLoadPackage {
     static final AtomicInteger crashes = new AtomicInteger();
     private static volatile Context appCtx;
     private static final AtomicInteger seq = new AtomicInteger();
+    /** group 号带进程启动时间戳（秒）前缀，跨重启不碰撞（C1）；
+     *  后端以 tid+ts 配组为准、group 仅优先提示。 */
+    private static final long GROUP_BASE = System.currentTimeMillis() / 1000L * 100000L;
+    private static long nextGroup() { return GROUP_BASE + seq.incrementAndGet(); }
     /** 已挂方法签名（类名+方法名+参数类型），补装去重。 */
     private static final Set<String> hookedMethods = new HashSet<>();
     private static volatile boolean installedExecute;
@@ -99,11 +104,11 @@ public class HookEntry4 implements IXposedHookLoadPackage {
     }
 
     private boolean enabled(long needBytes) {
-        return enabledForScriptKey(needBytes);
+        return enabledForAeadKey(needBytes);
     }
 
-    /** ScriptKeySink 共用同一守门：总开关 AND xr40sealed AND 窗口 AND 容量。 */
-    static boolean enabledForScriptKey(long needBytes) {
+    /** AeadKeySink 共用同一守门：总开关 AND xr40sealed AND 窗口 AND 容量。 */
+    static boolean enabledForAeadKey(long needBytes) {
         return Config.load().master
                 && CaptureStore.isHookPointEnabled("xr40sealed")
                 && CaptureStore.isWithinWindow()
@@ -122,17 +127,17 @@ public class HookEntry4 implements IXposedHookLoadPackage {
                 CaptureStore.setHookPointState("xr40sealed",
                         CaptureStore.HOOK_STATE_BLACK,
                         "disabled (4.0 master or xr40sealed off)");
-            } else if (isInstalled() && ScriptKeySink.scriptKeyHits.get() > 0) {
+            } else if (isInstalled() && AeadKeySink.aeadKeyHits.get() > 0) {
                 CaptureStore.setHookPointState("xr40sealed",
                         CaptureStore.HOOK_STATE_GREEN,
-                        "hooked executeSealed+handshake+scriptKey, hits=" + hits.get()
-                                + " scriptKeyHits=" + ScriptKeySink.scriptKeyHits.get());
+                        "hooked executeSealed+handshake+aead_key, hits=" + hits.get()
+                                + " aeadKeyHits=" + AeadKeySink.aeadKeyHits.get());
             } else if (isInstalled()) {
-                // Java 侧已挂但 scriptKey 未接入/未命中：不假绿（线路2 待接入）
+                // Java 侧已挂但 aead_key 未接入/未命中：不假绿（线路2 待接入）
                 CaptureStore.setHookPointState("xr40sealed",
                         CaptureStore.HOOK_STATE_YELLOW,
-                        "hooked executeSealed+handshake, awaiting scriptKey (native), hits="
-                                + hits.get() + " scriptKeyHits=0");
+                        "hooked executeSealed+handshake, awaiting aead_key (native), hits="
+                                + hits.get() + " aeadKeyHits=0");
             } else {
                 CaptureStore.setHookPointState("xr40sealed",
                         CaptureStore.HOOK_STATE_YELLOW,
@@ -187,28 +192,43 @@ public class HookEntry4 implements IXposedHookLoadPackage {
                             if (!enabled(total)) return;
                             long ts = System.currentTimeMillis();
                             int tid = Process.myTid();
-                            int group = seq.incrementAndGet();
+                            long group = nextGroup();
                             String suffix = "_" + group + "_" + tid + "_" + ts;
-                            ScriptKeySink.arm(suffix);
+                            AeadKeySink.arm(suffix);
                             List<String> strs = new ArrayList<>();
-                            int cipherIdx = 0;
-                            int ivIdx = 0;
+                            List<byte[]> blobs = new ArrayList<>();
                             long bytes = 0;
                             for (Object a : p.args) {
-                                if (a instanceof String) {
-                                    strs.add((String) a);
-                                } else if (a instanceof byte[]) {
-                                    byte[] b = (byte[]) a;
-                                    // iv=24B，其余为 cipher（审计表口径）；多份时加序号防覆盖
-                                    String tag;
-                                    if (b.length == 24) {
-                                        tag = "aead_iv" + (ivIdx++ == 0 ? "" : String.valueOf(ivIdx));
-                                    } else {
-                                        tag = "jfull_cipher" + (cipherIdx++ == 0 ? "" : String.valueOf(cipherIdx));
-                                    }
+                                if (a instanceof String) strs.add((String) a);
+                                else if (a instanceof byte[]) blobs.add((byte[]) a);
+                            }
+                            // 签名审计（registerNatives 还原表+jadx）：executeSealed
+                            // (J,I,5×String,[B,[B)，末两参依次 cipher、iv。
+                            // 按位置取，不按长度猜（C2）；形状不符才回退长度并记日志。
+                            if (blobs.size() == 2) {
+                                save("jfull_cipher" + suffix + ".bin", blobs.get(0));
+                                save("aead_iv" + suffix + ".bin", blobs.get(1));
+                                bytes += blobs.get(0).length + blobs.get(1).length;
+                                if (blobs.get(1).length != 24) {
+                                    XposedBridge.log("xr40 iv len=" + blobs.get(1).length
+                                            + " (expect 24, kept by position)");
+                                }
+                            } else {
+                                XposedBridge.log("xr40 executeSealed byte[] count="
+                                        + blobs.size() + " (expect 2, fallback by length)");
+                                int cipherIdx = 0;
+                                int ivIdx = 0;
+                                for (byte[] b : blobs) {
+                                    String tag = b.length == 24
+                                            ? "aead_iv" + (ivIdx++ == 0 ? "" : String.valueOf(ivIdx))
+                                            : "jfull_cipher" + (cipherIdx++ == 0 ? "" : String.valueOf(cipherIdx));
                                     save(tag + suffix + ".bin", b);
                                     bytes += b.length;
                                 }
+                            }
+                            if (strs.size() != 5) {
+                                XposedBridge.log("xr40 params strings=" + strs.size()
+                                        + " (expect 5 for AAD rebuild)");
                             }
                             byte[] params = String.join("\n", strs).getBytes("UTF-8");
                             save("params" + suffix + ".txt", params);
@@ -224,7 +244,7 @@ public class HookEntry4 implements IXposedHookLoadPackage {
                         }
                     }
                     @Override protected void afterHookedMethod(MethodHookParam p) {
-                        ScriptKeySink.disarm();
+                        AeadKeySink.disarm();
                     }
                 });
                 n++;
@@ -257,7 +277,7 @@ public class HookEntry4 implements IXposedHookLoadPackage {
                             if (now - e.getValue() > 60000) recentKeys.remove(e.getKey());
                         }
                     }
-                    int group = seq.incrementAndGet();
+                    long group = nextGroup();
                     save("enckey_" + hash.substring(0, 8) + "_" + group + "_"
                             + Process.myTid() + "_" + now + ".bin", key);
                     hits.incrementAndGet();
@@ -293,7 +313,7 @@ public class HookEntry4 implements IXposedHookLoadPackage {
         saveAtomic(name, data);
     }
 
-    /** tmp 写完 rename：上传方永远只看到完整文件。ScriptKeySink 共用。 */
+    /** tmp 写完 rename：上传方永远只看到完整文件。AeadKeySink 共用。 */
     static void saveAtomic(String name, byte[] data) throws Exception {
         File dir = outDir();
         File tmp = new File(dir, name + ".tmp-" + Process.myPid()

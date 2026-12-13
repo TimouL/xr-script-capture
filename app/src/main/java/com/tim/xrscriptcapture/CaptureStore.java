@@ -2435,7 +2435,7 @@ public final class CaptureStore {
             "WebView 内 fetch / XHR / WebSocket 的请求体 + 响应体",
             "XR 4.0 密封脚本：vo.d 解密明文、nw4.r 解密后 String、executeSealed 执行入口、n44/QuickJSContext$3 的 getSealedModule 结果与密文备份、r86.w 预取结果、q32.j/l 预取 HTTP、mw4.b 会话密钥与上下文、d52.g 响应信封、performSealedHandshake/kemHandshakeNative 的 KEM 密钥。以上全部由本点守门",
             "强制密封脚本走冷加载：下次遇到没抓过的版本，先谎称快照里没有，逼 XR 重新拉取解密，vo.d 就能抓到明文。只对没逼过的版本生效一次，且只在最近一次预取成功（r86.w code=200）时才逼。默认关，预设“全部开启”也不开它；开它会让 XR 每个新版本脚本多一次网络拉取，开关即时生效，不用重启支付宝",
-            "XR 4.0 sealed 四件套抓取：executeSealed 全重载抓 cipher/iv 与参数组（params）、scriptKey 由 native 接入 ScriptKeySink 成组落盘（encKey 已证伪不作解密钥匙） XR40Capture/data 并可自动上传 Web 服务离线验签解密。受 4.0 设置页总开关、本点、手动暂停/定时窗口与容量上限共同控制；原 sealed 点的明文/预取抓取不受影响"};
+            "XR 4.0 sealed 四件套抓取：executeSealed 全重载抓 cipher/iv 与参数组（params）、aead_key 由 native 接入 AeadKeySink 成组落盘（encKey 已证伪不作解密钥匙） XR40Capture/data 并可自动上传 Web 服务离线验签解密。受 4.0 设置页总开关、本点、手动暂停/定时窗口与容量上限共同控制；原 sealed 点的明文/预取抓取不受影响"};
     /** 点所属来源（设置页来源徽标用），与 HOOK_POINT_KEYS 对齐。 */
     public static final String[] HOOK_POINT_SOURCES = {
             "XR", "XR",
