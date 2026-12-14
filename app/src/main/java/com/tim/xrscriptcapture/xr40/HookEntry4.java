@@ -233,6 +233,8 @@ public class HookEntry4 implements IXposedHookLoadPackage {
                             List<String> strs = new ArrayList<>();
                             List<byte[]> blobs = new ArrayList<>();
                             long bytes = 0;
+                            long cipherLen = -1;
+                            long ivLen = -1;
                             for (Object a : p.args) {
                                 if (a instanceof String) strs.add((String) a);
                                 else if (a instanceof byte[]) blobs.add((byte[]) a);
@@ -243,6 +245,8 @@ public class HookEntry4 implements IXposedHookLoadPackage {
                             if (blobs.size() == 2) {
                                 save("jfull_cipher" + suffix + ".bin", blobs.get(0));
                                 save("aead_iv" + suffix + ".bin", blobs.get(1));
+                                cipherLen = blobs.get(0).length;
+                                ivLen = blobs.get(1).length;
                                 bytes += blobs.get(0).length + blobs.get(1).length;
                                 if (blobs.get(1).length != 24) {
                                     XposedBridge.log("xr40 iv len=" + blobs.get(1).length
@@ -269,7 +273,10 @@ public class HookEntry4 implements IXposedHookLoadPackage {
                             save("params" + suffix + ".txt", params);
                             bytes += params.length;
                             hits.incrementAndGet();
-                            CaptureStore.noteXr40Capture("group" + suffix, bytes);
+                            // v2.0.60：组记录带每件大小，主界面聚合行逐件显示。
+                            CaptureStore.noteXr40Capture("group" + suffix
+                                    + " cipher=" + cipherLen + " iv=" + ivLen
+                                    + " params=" + params.length, bytes);
                             reportState();
                             Uploader.maybeUpload(appCtx);
                         } catch (Throwable t) {

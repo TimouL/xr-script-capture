@@ -93,6 +93,10 @@ public class MainActivity extends Activity {
     private ListView listView;
     /** 已加载的条目（累积；“加载更多”时追加；已按当前筛选查过库）。 */
     private final List<Entry> entries = new ArrayList<>();
+    /** v2.0.60：列表显示行（Entry 或 Xr40Group）。四件套的组记录与同组
+     * aead_key 记录按组后缀聚合一行，握手 enckey 单独一行；其余条目原样。
+     * entries 仍是分页/计数口径，聚合只影响显示与点击。 */
+    private final List<Object> displayRows = new ArrayList<>();
 
     private EntryListAdapter adapter;
     /** “清空”按钮：删除放后台跑，删除中禁用防重入（P1-5）。 */
@@ -211,6 +215,198 @@ public class MainActivity extends Activity {
         String[] tags = new String[0];
         /** P0-4：显示用时间字符串缓存，第一次渲染时算好，之后直接取。 */
         String displayTimeCache;
+    }
+
+    /** v2.0.60：四件套一组（同组后缀 _<group>_<tid>_<ts>）。
+     * pieces：group=cipher/iv/params 三件的组记录，key=aead_key 钥匙，
+     * aad=native AAD 原文（可选）。缺哪件在行里直接标缺，不靠人对后缀。 */
+    static final class Xr40Group {
+        String suffix;      // _<group>_<tid>_<ts>
+        String groupId;     // group 号（后缀第一段）
+        long ts;            // 后缀第三段 epoch 毫秒（组时间）
+        Entry groupEntry;   // cipher/iv/params 组记录
+        Entry keyEntry;     // aead_key 记录
+        Entry aadEntry;     // aad 原文记录（可空）
+        long cipherSize = -1;
+        long ivSize = -1;
+        long paramsSize = -1;
+        long time() {
+            if (ts > 0) return ts;
+            Entry e = groupEntry != null ? groupEntry : keyEntry;
+            return e == null ? 0 : e.time;
+        }
+        boolean complete() { return groupEntry != null && keyEntry != null; }
+        long totalSize() {
+            long n = 0;
+            if (groupEntry != null) n += Math.max(0, groupEntry.size);
+            if (keyEntry != null) n += Math.max(0, keyEntry.size);
+            if (aadEntry != null) n += Math.max(0, aadEntry.size);
+            return n;
+        }
+    }
+
+    private static final java.util.regex.Pattern XR40_SUFFIX =
+            java.util.regex.Pattern.compile("_(\\d+)_(\\d+)_(\\d{10,})");
+
+    /** 条目是哪件：group/key/aad/handshake，null=不是四件套记录。 */
+    private static String xr40Piece(Entry e) {
+        if (e == null || !"xr40sealed".equals(e.hook) || e.name == null) {
+            return null;
+        }
+        String n = e.name;
+        if (n.contains("aead_key")) return "key";
+        if (n.contains("握手") || n.contains("enckey")) return "handshake";
+        if (n.contains("四件套") || n.contains("group")) return "group";
+        if (n.contains("aad")) return "aad";
+        return null;
+    }
+
+    /** 从记录名解析组后缀；握手/无后缀返回 null。 */
+    private static Xr40Group parseXr40Group(Entry e, String piece) {
+        java.util.regex.Matcher m = XR40_SUFFIX.matcher(e.name);
+        if (!m.find()) return null;
+        Xr40Group g = new Xr40Group();
+        g.suffix = m.group(0);
+        g.groupId = m.group(1);
+        try { g.ts = Long.parseLong(m.group(3)); } catch (Exception ignored) { }
+        mergeXr40Piece(g, e, piece);
+        return g;
+    }
+
+    private static void mergeXr40Piece(Xr40Group g, Entry e, String piece) {
+        if ("group".equals(piece)) {
+            g.groupEntry = e;
+            g.cipherSize = xr40NamedSize(e.name, "cipher=");
+            g.ivSize = xr40NamedSize(e.name, "iv=");
+            g.paramsSize = xr40NamedSize(e.name, "params=");
+        } else if ("key".equals(piece)) {
+            g.keyEntry = e;
+        } else if ("aad".equals(piece)) {
+            g.aadEntry = e;
+        }
+    }
+
+    /** 组记录名里 v2.0.60 起带的 cipher=N iv=N params=N；旧记录没有返回 -1。 */
+    private static long xr40NamedSize(String name, String key) {
+        int i = name.indexOf(key);
+        if (i < 0) return -1;
+        int s = i + key.length();
+        int e = s;
+        while (e < name.length() && Character.isDigit(name.charAt(e))) e++;
+        if (e == s) return -1;
+        try { return Long.parseLong(name.substring(s, e)); }
+        catch (Exception ignored) { return -1; }
+    }
+
+    /** entries → displayRows：同组四件套聚合到首次出现的位置，
+     * 握手与普通条目原样一行。 */
+    private void rebuildDisplayRows() {
+        displayRows.clear();
+        // 搜索时同组另一件可能被滤掉，聚合会误报缺件：搜索态不聚合。
+        if (searchText != null && !searchText.isEmpty()) {
+            displayRows.addAll(entries);
+            return;
+        }
+        java.util.Map<String, Xr40Group> bySuffix = new java.util.HashMap<>();
+        for (Entry e : entries) {
+            String piece = xr40Piece(e);
+            if (piece == null || "handshake".equals(piece)) {
+                displayRows.add(e);
+                continue;
+            }
+            Xr40Group parsed = parseXr40Group(e, piece);
+            if (parsed == null) {
+                displayRows.add(e);
+                continue;
+            }
+            Xr40Group g = bySuffix.get(parsed.suffix);
+            if (g == null) {
+                bySuffix.put(parsed.suffix, parsed);
+                displayRows.add(parsed);
+            } else {
+                mergeXr40Piece(g, e, piece);
+            }
+        }
+    }
+
+    /** 一件的标签：名称 + ✓/✗缺 + 大小（已知才带）。 */
+    private String xr40PieceLabel(String label, boolean present, long size) {
+        if (!present) return label + " ✗缺";
+        return label + " ✓" + (size > 0 ? formatSize(size) : "");
+    }
+
+    /** 组行副标题：四件逐件标签，缺件标红。 */
+    private CharSequence xr40GroupSub(Xr40Group g) {
+        String[] parts = {
+            xr40PieceLabel("aead_key 钥匙", g.keyEntry != null,
+                    g.keyEntry == null ? -1 : g.keyEntry.size),
+            xr40PieceLabel("cipher 密文", g.groupEntry != null, g.cipherSize),
+            xr40PieceLabel("iv", g.groupEntry != null, g.ivSize),
+            xr40PieceLabel("params 参数", g.groupEntry != null, g.paramsSize),
+        };
+        boolean[] present = {g.keyEntry != null, g.groupEntry != null,
+                g.groupEntry != null, g.groupEntry != null};
+        android.text.SpannableStringBuilder sb =
+                new android.text.SpannableStringBuilder();
+        for (int i = 0; i < parts.length; i++) {
+            if (i > 0) sb.append(" · ");
+            int start = sb.length();
+            sb.append(parts[i]);
+            if (!present[i]) {
+                sb.setSpan(new android.text.style.ForegroundColorSpan(0xFFC62828),
+                        start, sb.length(),
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+        }
+        if (g.aadEntry != null) {
+            sb.append(" · aad 原文 ✓").append(formatSize(g.aadEntry.size));
+        }
+        sb.append("\n组 ").append(shortGroupId(g.groupId))
+          .append(" · 共 ").append(formatSize(g.totalSize()))
+          .append(g.complete() ? " · 四件齐，可验签解密" : " · 缺件，暂不能解密");
+        return sb;
+    }
+
+    private static String shortGroupId(String groupId) {
+        if (groupId == null) return "—";
+        return groupId.length() > 6
+                ? "…" + groupId.substring(groupId.length() - 6) : groupId;
+    }
+
+    /** 组详情：对应关系表（每件是什么、文件叫什么、齐没齐）。 */
+    private String xr40GroupDetail(Xr40Group g) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("密封脚本四件套（同一次 executeSealed）\n");
+        sb.append("组时间：").append(formatLocalTime(g.time())).append("\n");
+        sb.append("组号：").append(g.groupId)
+          .append("（后缀 ").append(g.suffix).append("）\n\n");
+        sb.append("对应关系（四件同后缀，缺一不可解密）：\n");
+        sb.append("· aead_key 钥匙：")
+          .append(g.keyEntry == null ? "✗ 缺（native 未命中或旧组）"
+                  : "✓ " + formatSize(g.keyEntry.size))
+          .append("  aead_key").append(g.suffix).append(".bin\n");
+        sb.append("· cipher 密文：")
+          .append(g.groupEntry == null ? "✗ 缺"
+                  : "✓" + (g.cipherSize > 0 ? " " + formatSize(g.cipherSize) : ""))
+          .append("  jfull_cipher").append(g.suffix).append(".bin\n");
+        sb.append("· iv：")
+          .append(g.groupEntry == null ? "✗ 缺"
+                  : "✓" + (g.ivSize > 0 ? " " + formatSize(g.ivSize) : ""))
+          .append("  aead_iv").append(g.suffix).append(".bin\n");
+        sb.append("· params 参数（重建 AAD）：")
+          .append(g.groupEntry == null ? "✗ 缺"
+                  : "✓" + (g.paramsSize > 0 ? " " + formatSize(g.paramsSize) : ""))
+          .append("  params").append(g.suffix).append(".txt\n");
+        if (g.aadEntry != null) {
+            sb.append("· aad 原文（可选）：✓ ")
+              .append(formatSize(g.aadEntry.size))
+              .append("  aad").append(g.suffix).append(".bin\n");
+        }
+        sb.append("\n脚本名要等 Web 面板验签解密后才知道，插件侧只有组时间。\n");
+        sb.append(g.complete()
+                ? "四件齐：上传后可在面板验签解密入库。"
+                : "缺件：这一组暂不能解密，等同组补齐或重新触发。");
+        return sb.toString();
     }
 
     /** P0-4：一个 static final SimpleDateFormat 复用，只在主线程用
@@ -350,14 +546,21 @@ public class MainActivity extends Activity {
         listView.setOnItemClickListener(new AdapterView.OnItemClickListener() {
             @Override
             public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
-                if (position >= entries.size()) {
-                    int extraIdx = position - entries.size();
+                if (position >= displayRows.size()) {
+                    int extraIdx = position - displayRows.size();
                     if (extraIdx >= 0 && extraIdx < extraActions.size()) {
                         handleExtraAction(extraActions.get(extraIdx));
                     }
                     return;
                 }
-                Entry e = entries.get(position);
+                Object rowObj = displayRows.get(position);
+                if (rowObj instanceof Xr40Group) {
+                    Xr40Group g = (Xr40Group) rowObj;
+                    openTextViewer("密封脚本组 " + formatLocalTime(g.time()),
+                            xr40GroupDetail(g));
+                    return;
+                }
+                Entry e = (Entry) rowObj;
                 if (e.file == null || e.file.isEmpty()) {
                     // 只有 index 的记录（trigger/xlight/h5）：看详情，不再弹“没有文件”。
                     openTextViewer(e.name, detailTextFor(e));
@@ -620,7 +823,10 @@ public class MainActivity extends Activity {
         sb.append("来源：").append(e.hook).append("\n");
         sb.append("类型：").append(e.kind).append("\n");
         sb.append("标签：").append(joinTags(e.tags)).append("\n\n");
-        if ("xlight".equals(e.kind)) {
+        if ("handshake".equals(xr40Piece(e))) {
+            sb.append("握手 enckey：会话握手钥匙，已证伪不是脚本解密钥匙，"
+                    + "不参与四件套解密。\n\n");
+        } else if ("xlight".equals(e.kind)) {
             sb.append("xlightPlugin 调用记录：\n");
         } else if ("h5".equals(e.kind)) {
             sb.append("WebView 请求：\n");
@@ -1032,6 +1238,7 @@ public class MainActivity extends Activity {
      * “加载更多”固定按钮。条目是数据库按当前筛选查出来的（已是过滤后）；
      * 这里只做渲染，不再内存过滤、不再分页。 */
     private void applyFilterAndRender() {
+        rebuildDisplayRows();
         extraActions.clear();
         if (isViewingArchive()) {
             extraActions.add(EXTRA_BACK_TO_CURRENT);
@@ -1634,7 +1841,7 @@ public class MainActivity extends Activity {
     private final class EntryListAdapter extends BaseAdapter {
         @Override
         public int getCount() {
-            int n = entries.size() + extraActions.size();
+            int n = displayRows.size() + extraActions.size();
             if (loading && entries.isEmpty()) {
                 n += 1;
             }
@@ -1643,7 +1850,7 @@ public class MainActivity extends Activity {
 
         @Override
         public Object getItem(int position) {
-            return position < entries.size() ? entries.get(position) : null;
+            return position < displayRows.size() ? displayRows.get(position) : null;
         }
 
         @Override
@@ -1658,13 +1865,13 @@ public class MainActivity extends Activity {
 
         @Override
         public int getItemViewType(int position) {
-            if (position < entries.size()) {
+            if (position < displayRows.size()) {
                 return 0;
             }
             // “加载中”行是最后一行（在附加入口之后）；只在首次加载
             // （列表空且正在加载）时出现。
             if (loading && entries.isEmpty()
-                    && position == entries.size() + extraActions.size()) {
+                    && position == displayRows.size() + extraActions.size()) {
                 return 2;
             }
             return 1;
@@ -1681,7 +1888,7 @@ public class MainActivity extends Activity {
                 return tv;
             }
             if (type == 1) {
-                int extraIdx = position - entries.size();
+                int extraIdx = position - displayRows.size();
                 TextView tv = new TextView(MainActivity.this);
                 tv.setPadding(24, 24, 24, 24);
                 tv.setTextSize(14);
@@ -1699,10 +1906,42 @@ public class MainActivity extends Activity {
                 row = LayoutInflater.from(MainActivity.this)
                         .inflate(R.layout.item_entry, parent, false);
             }
-            Entry e = entries.get(position);
             TextView badge = row.findViewById(R.id.entry_badge);
             TextView title = row.findViewById(R.id.entry_title);
             TextView sub = row.findViewById(R.id.entry_sub);
+            Object rowObj = displayRows.get(position);
+            if (rowObj instanceof Xr40Group) {
+                // v2.0.60：四件套聚合行——徽标说齐没齐，标题组时间，
+                // 副标题逐件标签（钥匙/密文/iv/参数，缺件标红）。
+                Xr40Group g = (Xr40Group) rowObj;
+                boolean ok = g.complete();
+                badge.setText(ok ? "四件套✓" : (g.keyEntry == null ? "缺钥匙" : "缺密文组"));
+                badge.setTextColor(ok ? 0xFF2E7D32 : 0xFFC62828);
+                android.graphics.drawable.GradientDrawable gb =
+                        new android.graphics.drawable.GradientDrawable();
+                gb.setColor(ok ? 0xFFE8F5E9 : 0xFFFFEBEE);
+                gb.setCornerRadius(4 * getResources().getDisplayMetrics().density);
+                badge.setBackground(gb);
+                String gt = formatLocalTime(g.time());
+                title.setText("密封脚本组 " + (gt.length() >= 16 ? gt.substring(5, 16) : gt));
+                sub.setText(xr40GroupSub(g));
+                return row;
+            }
+            Entry e = (Entry) rowObj;
+            if ("handshake".equals(xr40Piece(e))) {
+                badge.setText("握手");
+                badge.setTextColor(0xFF546E7A);
+                android.graphics.drawable.GradientDrawable hb =
+                        new android.graphics.drawable.GradientDrawable();
+                hb.setColor(0xFFECEFF1);
+                hb.setCornerRadius(4 * getResources().getDisplayMetrics().density);
+                badge.setBackground(hb);
+                title.setText("握手 enckey（不是解密钥匙）");
+                String ht = displayTime(e);
+                if (ht.length() >= 19) ht = ht.substring(11, 19);
+                sub.setText(ht + " · " + formatSize(e.size) + " · 会话握手，不参与解密");
+                return row;
+            }
             badge.setText(categoryName(e.kind));
             // 预览稿：徽标是浅底 + 类型色文字（不是深底白字）。
             badge.setTextColor(kindColor(e.kind));
