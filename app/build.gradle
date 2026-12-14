@@ -24,8 +24,8 @@ android {
         applicationId 'com.tim.xrscriptcapture'
         minSdk 28
         targetSdk 34
-        versionCode 69
-        versionName '2.0.58-xr40'
+        versionCode 70
+        versionName '2.0.59-xr40'
         ndk {
             abiFilters "arm64-v8a"
         }

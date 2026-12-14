@@ -1124,7 +1124,10 @@ public class MainActivity extends Activity {
         String totalNum = entries.size() < totalMatching
                 ? "已加载 " + entries.size() + " / 共 " + totalMatching
                 : String.valueOf(totalMatching);
-        String used = cachedDirBytes < 0 ? "计算中…" : formatSize(cachedDirBytes);
+        // 条数是当前筛选口径，占用是全目录口径，标注清楚免得对不上
+        //（如选「XR脚本」时 0 条 · 8.29MB，8.29 是整个抓取目录）。
+        String used = cachedDirBytes < 0 ? "计算中…"
+                : "全目录 " + formatSize(cachedDirBytes);
         String last = entries.isEmpty() ? "—" : displayTime(entries.get(0));
         // 最新时间只取 HH:MM（预览稿是“最新 19:00”）。
         if (last.length() >= 16) {

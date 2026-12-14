@@ -67,6 +67,12 @@ public class CaptureIndexDb extends SQLiteOpenHelper {
     private static final String META_OFFSET_PREFIX = "offset:";
     private static final String META_LINES_PREFIX = "lines:";
     private static final String META_DIR_BYTES = "dir_bytes";
+    /** v2.0.59：无文件索引行（file 空）此前导入时整行丢弃，四件套
+     * （xr40sealed）从没进过界面库，「XR脚本」恒 0 条。修复后每个索引
+     * 文件一次性从头重导回填，标志按索引文件名记。 */
+    private static final String META_INDEX_ONLY_PREFIX = "indexonly_v1:";
+    /** 无文件行的合成主键前缀（含 /，目录对账自动跳过；查询时还原为空）。 */
+    private static final String INDEX_ONLY_FILE_PREFIX = "index-only/";
 
     /** 抓取目录里不是抓取内容的文件（与旧 scanDir 的跳过名单一致）。 */
     private static final String[] SKIP_NAMES = {
@@ -135,7 +141,10 @@ public class CaptureIndexDb extends SQLiteOpenHelper {
         SQLiteDatabase db = getWritableDatabase();
         long offset = getMetaLong(db, META_OFFSET_PREFIX + indexName, 0);
         long fileLen = indexFile.length();
-        boolean reset = fileLen < offset;
+        // v2.0.59 一次性回填：旧版把 file 空的行丢弃且偏移已越过它们，
+        // 不从头重导就永远补不回来（四件套「XR脚本」0 条的根因）。
+        boolean backfill = getMetaLong(db, META_INDEX_ONLY_PREFIX + indexName, 0) == 0;
+        boolean reset = fileLen < offset || backfill;
         if (reset) {
             // 文件被轮转 / 截断 / 替换：旧行已失效，从头重导。
             offset = 0;
@@ -210,6 +219,7 @@ public class CaptureIndexDb extends SQLiteOpenHelper {
         putMeta(db, META_OFFSET_PREFIX + indexName, Long.toString(fileLen));
         putMeta(db, META_LINES_PREFIX + indexName,
                 Long.toString(reset ? linesRead : linesBefore + linesRead));
+        putMeta(db, META_INDEX_ONLY_PREFIX + indexName, "1");
         if (newBytes > 0) {
             long dirBytes = getMetaLong(db, META_DIR_BYTES, -1);
             if (dirBytes >= 0) {
@@ -293,6 +303,10 @@ public class CaptureIndexDb extends SQLiteOpenHelper {
                 e.hook = c.getString(0);
                 e.name = c.getString(1);
                 e.file = c.getString(2);
+                if (e.file != null && e.file.startsWith(INDEX_ONLY_FILE_PREFIX)) {
+                    // 合成主键只供入库去重，界面上仍是无文件记录（点开看详情）。
+                    e.file = "";
+                }
                 e.timeStr = c.getString(3);
                 e.time = c.isNull(4) ? 0 : c.getLong(4);
                 e.size = c.isNull(5) ? 0 : c.getLong(5);
@@ -576,7 +590,8 @@ public class CaptureIndexDb extends SQLiteOpenHelper {
             try {
                 while (c.moveToNext()) {
                     String f = c.getString(0);
-                    if (f != null && !f.isEmpty()) {
+                    if (f != null && !f.isEmpty()
+                            && !f.startsWith(INDEX_ONLY_FILE_PREFIX)) {
                         files.add(f);
                     }
                 }
@@ -638,22 +653,56 @@ public class CaptureIndexDb extends SQLiteOpenHelper {
 
     // ================= 索引行解析（从 MainActivity 挪来，行为不变） =================
 
+    /** 四件套旧原始名写人话（与 CaptureStore.noteXr40Capture 同口径）；
+     * 已是人话名（新模块写的）原样返回。 */
+    private static String humanXr40Name(String name) {
+        if (name == null) {
+            return "";
+        }
+        if (name.startsWith("group_") || name.startsWith("group")) {
+            return "密封脚本四件套 " + name;
+        }
+        if (name.startsWith("aead_key")) {
+            return "密封脚本 aead_key" + name.substring("aead_key".length());
+        }
+        if (name.startsWith("aad")) {
+            return "密封脚本 aad" + name.substring("aad".length());
+        }
+        if (name.startsWith("key_")) {
+            return "握手 enckey " + name.substring("key_".length());
+        }
+        return name;
+    }
+
     /** 一行 index.jsonl 解析为入库值；解析失败返回 null。 */
     private static ContentValues parseIndexLineToValues(String line, String indexName) {
         try {
             String hook = CaptureStore.extractStringField(line, "hook");
             String name = CaptureStore.extractStringField(line, "name");
             String file = CaptureStore.extractStringField(line, "file");
-            if (file == null || file.isEmpty()) {
-                return null;
-            }
             String timeStr = CaptureStore.extractStringField(line, "timeStr");
             long time = extractLongField(line, "time");
             long size = extractLongField(line, "size");
             String kind = CaptureStore.extractStringField(line, "kind");
             String md5 = CaptureStore.extractStringField(line, "md5");
+            // v2.0.59：四件套记录归「XR脚本」。分身支付宝未重启时旧模块
+            // 仍写 kind=trigger + 原始 group 名，导入侧统一归 xrs 并写人话，
+            // 不等重启才显示。
+            boolean xr40 = "xr40sealed".equals(hook);
+            if (xr40) {
+                kind = "xrs";
+                name = humanXr40Name(name);
+            }
+            // v2.0.59：file 空是 index-only 记录（四件套/trigger 等，信息全在
+            // name 里），不能整行丢弃——合成主键入库，查询时还原为空，
+            // 点击走详情查看（MainActivity 已有 file 空分支）。
+            if (file == null || file.isEmpty()) {
+                file = INDEX_ONLY_FILE_PREFIX + (hook == null ? "" : hook)
+                        + "/" + time + "/" + (name == null ? "" : name);
+            }
             // v2.0：index 里有 tags 就直接读；老 index 没有时按同一规则现场推断。
-            String[] tags = extractTagsField(line);
+            // 四件套旧 tags 里是 trigger，归类后重算。
+            String[] tags = xr40 ? null : extractTagsField(line);
             if (tags == null || tags.length == 0) {
                 tags = CaptureStore.tagsFor(hook, name, kind);
             }
