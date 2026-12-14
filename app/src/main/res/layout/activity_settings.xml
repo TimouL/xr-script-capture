@@ -936,6 +936,62 @@
                     android:text="立即上传待上传文件" />
 
                 <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="任务触发（读 XRadiant.db 任务表，发强制执行广播 isForce=true，绕过周期过滤；任务须在当前会话有效，否则入队为 0）"
+                    android:textSize="13sp"
+                    android:textColor="#666666" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="握手后自动触发一轮"
+                            android:textSize="14sp"
+                            android:textColor="#212121" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="默认关。开后每次新会话握手延迟 20 秒强制触发全部 script 任务（每进程一次），抓脚本靠积累"
+                            android:textSize="12sp"
+                            android:textColor="#757575" />
+                    </LinearLayout>
+
+                    <Switch
+                        android:id="@+id/xr40_auto_trigger_switch"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content" />
+                </LinearLayout>
+
+                <Button
+                    android:id="@+id/xr40_trigger_select"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="选择任务强制触发" />
+
+                <Button
+                    android:id="@+id/xr40_trigger_all"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="全部任务强制触发" />
+
+                <TextView
                     android:id="@+id/xr40_stat"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"

@@ -23,6 +23,7 @@ import android.widget.Toast;
 
 import com.tim.xrscriptcapture.xr40.Config;
 import com.tim.xrscriptcapture.xr40.Paths;
+import com.tim.xrscriptcapture.xr40.TaskTrigger;
 import com.tim.xrscriptcapture.xr40.Uploader;
 
 /** 设置页（v2.0.8）：Hook 配置成分层配置页——大类分组（平铺，不是卡片）
@@ -131,6 +132,7 @@ public class SettingsActivity extends Activity {
     private Switch xr40MasterSwitch;
     private Switch xr40AutoUploadSwitch;
     private Switch xr40WifiSwitch;
+    private Switch xr40AutoTriggerSwitch;
     private EditText xr40ServerInput;
     private TextView xr40Stat;
     /** refreshXr40Ui 里 setChecked 会触发监听，用它防递归保存。 */
@@ -572,6 +574,7 @@ public class SettingsActivity extends Activity {
         xr40MasterSwitch = findViewById(R.id.xr40_master_switch);
         xr40AutoUploadSwitch = findViewById(R.id.xr40_auto_upload_switch);
         xr40WifiSwitch = findViewById(R.id.xr40_wifi_switch);
+        xr40AutoTriggerSwitch = findViewById(R.id.xr40_auto_trigger_switch);
         xr40ServerInput = findViewById(R.id.xr40_server_input);
         xr40Stat = findViewById(R.id.xr40_stat);
         TextView dirs = findViewById(R.id.xr40_dirs);
@@ -583,6 +586,9 @@ public class SettingsActivity extends Activity {
         xr40MasterSwitch.setChecked(xr40Cfg.master);
         xr40AutoUploadSwitch.setChecked(xr40Cfg.autoUpload);
         xr40WifiSwitch.setChecked(xr40Cfg.wifiOnly);
+        if (xr40AutoTriggerSwitch != null) {
+            xr40AutoTriggerSwitch.setChecked(xr40Cfg.autoTriggerAfterHandshake);
+        }
         xr40ServerInput.setText(xr40Cfg.server);
         xr40UiUpdating = false;
         xr40MasterSwitch.setOnCheckedChangeListener(
@@ -606,6 +612,16 @@ public class SettingsActivity extends Activity {
                         onXr40SwitchChanged(2, c);
                     }
                 });
+        if (xr40AutoTriggerSwitch != null) {
+            xr40AutoTriggerSwitch.setOnCheckedChangeListener(
+                    new CompoundButton.OnCheckedChangeListener() {
+                        @Override
+                        public void onCheckedChanged(CompoundButton b, boolean c) {
+                            onXr40SwitchChanged(3, c);
+                        }
+                    });
+        }
+        setupXr40TriggerButtons();
         xr40ServerInput.setOnFocusChangeListener(new View.OnFocusChangeListener() {
             @Override
             public void onFocusChange(View v, boolean hasFocus) {
@@ -654,30 +670,142 @@ public class SettingsActivity extends Activity {
         refreshXr40StatAsync();
     }
 
+    /** 任务触发（v2.0.57）：读 XRadiant.db tasks 表列任务，
+     *  多选或全部发强制执行广播（isForce=true）。读库在后台线程。 */
+    private void setupXr40TriggerButtons() {
+        Button select = findViewById(R.id.xr40_trigger_select);
+        if (select != null) {
+            select.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { showXr40TaskPicker(); }
+            });
+        }
+        Button all = findViewById(R.id.xr40_trigger_all);
+        if (all != null) {
+            all.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    new Thread(new Runnable() {
+                        @Override public void run() {
+                            final java.util.List<TaskTrigger.Task> tasks =
+                                    TaskTrigger.loadTasks(SettingsActivity.this);
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    if (tasks.isEmpty()) {
+                                        Toast.makeText(SettingsActivity.this,
+                                                "读不到 XR 任务表（XRadiant.db 不存在或为空）",
+                                                Toast.LENGTH_LONG).show();
+                                        return;
+                                    }
+                                    int n = TaskTrigger.sendForce(
+                                            SettingsActivity.this,
+                                            TaskTrigger.allIds(tasks));
+                                    Toast.makeText(SettingsActivity.this,
+                                            "已强制触发全部 " + n + " 个任务（入队结果看 XR 日志）",
+                                            Toast.LENGTH_LONG).show();
+                                }
+                            });
+                        }
+                    }, "XRScriptCapture-xr40-trigger").start();
+                }
+            });
+        }
+    }
+
+    private void showXr40TaskPicker() {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final java.util.List<TaskTrigger.Task> tasks =
+                        TaskTrigger.loadTasks(SettingsActivity.this);
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (isFinishing()) return;
+                        if (tasks.isEmpty()) {
+                            Toast.makeText(SettingsActivity.this,
+                                    "读不到 XR 任务表（XRadiant.db 不存在或为空）",
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        CharSequence[] labels = new CharSequence[tasks.size()];
+                        final boolean[] checked = new boolean[tasks.size()];
+                        for (int i = 0; i < tasks.size(); i++) {
+                            labels[i] = tasks.get(i).name + "（" + tasks.get(i).id + "）";
+                        }
+                        new AlertDialog.Builder(SettingsActivity.this)
+                                .setTitle("选择任务强制触发（共 " + tasks.size() + " 个）")
+                                .setMultiChoiceItems(labels, checked,
+                                        new android.content.DialogInterface
+                                                .OnMultiChoiceClickListener() {
+                                            @Override
+                                            public void onClick(
+                                                    android.content.DialogInterface d,
+                                                    int which, boolean isChecked) {
+                                                checked[which] = isChecked;
+                                            }
+                                        })
+                                .setPositiveButton("强制触发所选",
+                                        new android.content.DialogInterface.OnClickListener() {
+                                            @Override
+                                            public void onClick(
+                                                    android.content.DialogInterface d, int w) {
+                                                java.util.List<Long> sel =
+                                                        new java.util.ArrayList<>();
+                                                for (int i = 0; i < tasks.size(); i++) {
+                                                    if (checked[i]) sel.add(tasks.get(i).id);
+                                                }
+                                                if (sel.isEmpty()) {
+                                                    Toast.makeText(SettingsActivity.this,
+                                                            "未选择任务", Toast.LENGTH_SHORT).show();
+                                                    return;
+                                                }
+                                                long[] ids = new long[sel.size()];
+                                                for (int i = 0; i < sel.size(); i++) {
+                                                    ids[i] = sel.get(i);
+                                                }
+                                                int n = TaskTrigger.sendForce(
+                                                        SettingsActivity.this, ids);
+                                                Toast.makeText(SettingsActivity.this,
+                                                        "已强制触发所选 " + n
+                                                                + " 个任务（入队结果看 XR 日志）",
+                                                        Toast.LENGTH_LONG).show();
+                                            }
+                                        })
+                                .setNegativeButton("取消", null)
+                                .show();
+                    }
+                });
+            }
+        }, "XRScriptCapture-xr40-picker").start();
+    }
+
     private void onXr40SwitchChanged(int idx, boolean checked) {
         if (xr40UiUpdating || xr40Cfg == null) {
             return;
         }
         boolean old = idx == 0 ? xr40Cfg.master
-                : idx == 1 ? xr40Cfg.autoUpload : xr40Cfg.wifiOnly;
+                : idx == 1 ? xr40Cfg.autoUpload
+                : idx == 2 ? xr40Cfg.wifiOnly : xr40Cfg.autoTriggerAfterHandshake;
         if (idx == 0) {
             xr40Cfg.master = checked;
         } else if (idx == 1) {
             xr40Cfg.autoUpload = checked;
-        } else {
+        } else if (idx == 2) {
             xr40Cfg.wifiOnly = checked;
+        } else {
+            xr40Cfg.autoTriggerAfterHandshake = checked;
         }
         if (!xr40Cfg.save()) {
             if (idx == 0) {
                 xr40Cfg.master = old;
             } else if (idx == 1) {
                 xr40Cfg.autoUpload = old;
-            } else {
+            } else if (idx == 2) {
                 xr40Cfg.wifiOnly = old;
+            } else {
+                xr40Cfg.autoTriggerAfterHandshake = old;
             }
             xr40UiUpdating = true;
             (idx == 0 ? xr40MasterSwitch
-                    : idx == 1 ? xr40AutoUploadSwitch : xr40WifiSwitch).setChecked(old);
+                    : idx == 1 ? xr40AutoUploadSwitch
+                    : idx == 2 ? xr40WifiSwitch : xr40AutoTriggerSwitch).setChecked(old);
             xr40UiUpdating = false;
             Toast.makeText(this, "保存失败，设置未生效", Toast.LENGTH_SHORT).show();
         }

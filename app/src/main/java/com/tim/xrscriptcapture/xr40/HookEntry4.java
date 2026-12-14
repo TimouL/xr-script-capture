@@ -319,6 +319,7 @@ public class HookEntry4 implements IXposedHookLoadPackage {
                     CaptureStore.noteXr40Capture("key_" + hash.substring(0, 8), key.length);
                     reportState();
                     Uploader.maybeUpload(appCtx);
+                    maybeAutoTriggerAfterHandshake();
                 } catch (Throwable t) {
                     crashes.incrementAndGet();
                     XposedBridge.log("xr40 handshake: " + t.getClass().getSimpleName() + ": " + t);
@@ -340,6 +341,39 @@ public class HookEntry4 implements IXposedHookLoadPackage {
             }
         }
         if (n > 0) installedHandshake = true;
+    }
+
+    /** 握手后自动触发一轮（v2.0.57，开关默认关）：新会话握手后延迟 20 秒
+     *  强制触发全部 script 任务，每进程只跑一次（防双挂/重握手重复触发）；
+     *  只在支付宝主进程发，子进程不重复。 */
+    private static final java.util.concurrent.atomic.AtomicBoolean autoTriggered =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    private static void maybeAutoTriggerAfterHandshake() {
+        try {
+            Config cfg = Config.load();
+            if (!cfg.master || !cfg.autoTriggerAfterHandshake) return;
+            if (appCtx == null) return;
+            String proc = android.app.Application.getProcessName();
+            if (!TaskTrigger.ALIPAY_PACKAGE.equals(proc)) return;
+            if (!autoTriggered.compareAndSet(false, true)) return;
+            final Context ctx = appCtx;
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        Thread.sleep(20000);
+                        java.util.List<TaskTrigger.Task> tasks =
+                                TaskTrigger.loadTasks(ctx);
+                        int n = TaskTrigger.sendForce(ctx, TaskTrigger.allIds(tasks));
+                        XposedBridge.log("xr40 auto trigger after handshake, tasks=" + n);
+                    } catch (Throwable t) {
+                        XposedBridge.log("xr40 auto trigger: "
+                                + t.getClass().getSimpleName() + ": " + t);
+                    }
+                }
+            }, "xr40-auto-trigger").start();
+        } catch (Throwable ignored) {
+        }
     }
 
     static File outDir() { return Paths.dataDir(); }

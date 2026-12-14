@@ -8,6 +8,8 @@ import java.nio.file.Files;
  * v2.0.46：保存走 tmp+rename 原子写并返回成败；server 读/写都 trim。 */
 public class Config {
     public boolean master = true, autoUpload = true, wifiOnly = false;
+    /** 握手后自动强制触发一轮全部 script 任务（v2.0.57，默认关）。 */
+    public boolean autoTriggerAfterHandshake = false;
     public String server = "", scope = "全部脚本";
     public static Config load() {
         Config c = new Config();
@@ -19,6 +21,8 @@ public class Config {
                 c.master = o.optBoolean("master", true);
                 c.autoUpload = o.optBoolean("autoUpload", true);
                 c.wifiOnly = o.optBoolean("wifiOnly", false);
+                c.autoTriggerAfterHandshake =
+                        o.optBoolean("autoTriggerAfterHandshake", false);
                 c.server = o.optString("server", "").trim();
                 c.scope = o.optString("scope", "全部脚本");
             }
@@ -34,6 +38,7 @@ public class Config {
             JSONObject o = new JSONObject();
             o.put("master", master); o.put("autoUpload", autoUpload);
             o.put("wifiOnly", wifiOnly); o.put("server", server); o.put("scope", scope);
+            o.put("autoTriggerAfterHandshake", autoTriggerAfterHandshake);
             File f = Paths.configFile();
             File tmp = new File(f.getParentFile(),
                     f.getName() + ".tmp-" + android.os.Process.myPid());
