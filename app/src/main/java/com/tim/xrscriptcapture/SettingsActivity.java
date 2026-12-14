@@ -673,6 +673,7 @@ public class SettingsActivity extends Activity {
     /** 任务触发（v2.0.57）：读 XRadiant.db tasks 表列任务，
      *  多选或全部发强制执行广播（isForce=true）。读库在后台线程。 */
     private void setupXr40TriggerButtons() {
+        refreshXr40TriggerStatAsync();
         Button select = findViewById(R.id.xr40_trigger_select);
         if (select != null) {
             select.setOnClickListener(new View.OnClickListener() {
@@ -710,11 +711,32 @@ public class SettingsActivity extends Activity {
         }
     }
 
+    /** 今日自动/手动触发次数（解析 XR runtime.log，见 TaskTrigger.todayStats）。 */
+    private void refreshXr40TriggerStatAsync() {
+        final TextView tv = findViewById(R.id.xr40_trigger_stat);
+        if (tv == null) return;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final TaskTrigger.TodayStats st = TaskTrigger.todayStats();
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (isFinishing()) return;
+                        tv.setText(st.logFound
+                                ? "今日触发：自动 " + st.autoRounds + " 轮 · 手动 "
+                                        + st.manualCount + " 次（XR 日志统计）"
+                                : "今日触发：读不到 XR 日志");
+                    }
+                });
+            }
+        }, "XRScriptCapture-xr40-trigger-stat").start();
+    }
+
     private void showXr40TaskPicker() {
         new Thread(new Runnable() {
             @Override public void run() {
                 final java.util.List<TaskTrigger.Task> tasks =
                         TaskTrigger.loadTasks(SettingsActivity.this);
+                final TaskTrigger.TodayStats stats = TaskTrigger.todayStats();
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
                         if (isFinishing()) return;
@@ -727,10 +749,16 @@ public class SettingsActivity extends Activity {
                         CharSequence[] labels = new CharSequence[tasks.size()];
                         final boolean[] checked = new boolean[tasks.size()];
                         for (int i = 0; i < tasks.size(); i++) {
-                            labels[i] = tasks.get(i).name + "（" + tasks.get(i).id + "）";
+                            TaskTrigger.Task t = tasks.get(i);
+                            int auto = stats.autoFor(t.menuId);
+                            int manual = stats.manualFor(t.name);
+                            labels[i] = t.name + "（" + t.id + "）· 今日自动 "
+                                    + auto + " · 手动 " + manual;
                         }
                         new AlertDialog.Builder(SettingsActivity.this)
-                                .setTitle("选择任务强制触发（共 " + tasks.size() + " 个）")
+                                .setTitle("选择任务强制触发（共 " + tasks.size()
+                                        + " 个）\n今日自动 " + stats.autoRounds
+                                        + " 轮 · 手动 " + stats.manualCount + " 次")
                                 .setMultiChoiceItems(labels, checked,
                                         new android.content.DialogInterface
                                                 .OnMultiChoiceClickListener() {

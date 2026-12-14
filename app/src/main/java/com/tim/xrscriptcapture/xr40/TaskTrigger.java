@@ -33,7 +33,138 @@ public class TaskTrigger {
     public static class Task {
         public final long id;
         public final String name;
-        Task(long id, String name) { this.id = id; this.name = name; }
+        public final long menuId;
+        Task(long id, String name, long menuId) {
+            this.id = id; this.name = name; this.menuId = menuId;
+        }
+    }
+
+    /** 当天触发统计（v2.0.66）：解析 XR runtime.log。
+     *  自动轮次=「待执行任务列表」后紧跟「任务全部添加完成，N分钟后…再次执行」，
+     *  列表里是分组名；手动触发（web 面板/插件广播/强制）列表里是任务名
+     *  （tasks.name，如 AI摸鱼🐠）且无该特征行。日志行只有时刻，
+     *  日期靠「XRadiant已加载…yyyy-MM-dd」行跟踪；无日期行时按文件当天计。 */
+    public static class TodayStats {
+        public int autoRounds;
+        public int manualCount;
+        public final java.util.Map<String, Integer> manualByName =
+                new java.util.HashMap<>();
+        public final java.util.Map<String, Integer> autoByGroup =
+                new java.util.HashMap<>();
+        public boolean logFound;
+
+        public int manualFor(String taskName) {
+            Integer n = manualByName.get(taskName);
+            return n == null ? 0 : n;
+        }
+
+        /** 自动轮次按分组计：任务所属 menuId 对应日志分组名（别名表）。 */
+        public int autoFor(long menuId) {
+            String[] names = MENU_LOG_NAMES.get(menuId);
+            if (names == null) return 0;
+            int sum = 0;
+            for (String s : names) {
+                Integer n = autoByGroup.get(s);
+                if (n != null) sum += n;
+            }
+            return sum;
+        }
+    }
+
+    // menuId → XR 日志自动轮次分组名（2026-12-14 分身 runtime.log 实证）
+    private static final java.util.Map<Long, String[]> MENU_LOG_NAMES =
+            new java.util.HashMap<>();
+    static {
+        MENU_LOG_NAMES.put(0L, new String[]{"蚂蚁森林", "森林"});
+        MENU_LOG_NAMES.put(100L, new String[]{"其他"});
+        MENU_LOG_NAMES.put(101L, new String[]{"好友", "好友👬"});
+        MENU_LOG_NAMES.put(200L, new String[]{"蚂蚁庄园", "庄园"});
+        MENU_LOG_NAMES.put(210L, new String[]{"余额宝"});
+        MENU_LOG_NAMES.put(220L, new String[]{"花呗"});
+        MENU_LOG_NAMES.put(240L, new String[]{"会员"});
+        MENU_LOG_NAMES.put(400L, new String[]{"蚂蚁新村", "新村"});
+        MENU_LOG_NAMES.put(500L, new String[]{"芭芭农场", "农场"});
+        MENU_LOG_NAMES.put(600L, new String[]{"芝麻信用"});
+        MENU_LOG_NAMES.put(700L, new String[]{"运动"});
+        MENU_LOG_NAMES.put(900L, new String[]{"网商银行"});
+        MENU_LOG_NAMES.put(1000L, new String[]{"神奇海洋", "海洋"});
+        MENU_LOG_NAMES.put(1200L, new String[]{"合种", "合种🏝"});
+        MENU_LOG_NAMES.put(1300L, new String[]{"神奇物种"});
+        MENU_LOG_NAMES.put(1500L, new String[]{"基础"});
+        MENU_LOG_NAMES.put(2200L, new String[]{"庄园家庭", "家庭"});
+    }
+
+    public static TodayStats todayStats() {
+        TodayStats st = new TodayStats();
+        File log = new File(Environment.getExternalStorageDirectory(),
+                "Android/media/com.eg.android.AlipayGphone/XRadiant/log/runtime.log");
+        if (!log.exists()) return st;
+        st.logFound = true;
+        String today = new java.text.SimpleDateFormat("yyyy-MM-dd",
+                java.util.Locale.US).format(new java.util.Date());
+        String curDate = null;
+        java.util.List<String> pending = null;
+        int pendingWindow = 0;
+        try (java.io.BufferedReader br = new java.io.BufferedReader(
+                new java.io.InputStreamReader(new FileInputStream(log), "UTF-8"))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (line.contains("XRadiant已加载")) {
+                    java.util.regex.Matcher m = java.util.regex.Pattern
+                            .compile("\\d{4}-\\d{2}-\\d{2}").matcher(line);
+                    if (m.find()) curDate = m.group();
+                }
+                boolean isToday = curDate == null || today.equals(curDate);
+                if (pending != null) {
+                    if (line.contains("任务全部添加完成")) {
+                        if (isToday) {
+                            st.autoRounds++;
+                            for (String g : pending) {
+                                Integer n = st.autoByGroup.get(g);
+                                st.autoByGroup.put(g, n == null ? 1 : n + 1);
+                            }
+                        }
+                        pending = null;
+                        continue;
+                    }
+                    if (--pendingWindow <= 0
+                            || line.contains("待执行任务列表")) {
+                        if (isToday && !pending.isEmpty()) {
+                            st.manualCount++;
+                            for (String t : pending) {
+                                Integer n = st.manualByName.get(t);
+                                st.manualByName.put(t, n == null ? 1 : n + 1);
+                            }
+                        }
+                        pending = null;
+                    }
+                }
+                int idx = line.indexOf("待执行任务列表");
+                if (idx >= 0) {
+                    int lb = line.indexOf('[', idx);
+                    int rb = line.lastIndexOf(']');
+                    pending = new java.util.ArrayList<>();
+                    if (lb >= 0 && rb > lb + 1) {
+                        for (String s : line.substring(lb + 1, rb).split(", ")) {
+                            String t = s.trim();
+                            if (!t.isEmpty()) pending.add(t);
+                        }
+                    }
+                    pendingWindow = 5;
+                }
+            }
+            if (pending != null && !pending.isEmpty()
+                    && (curDate == null || today.equals(curDate))) {
+                st.manualCount++;
+                for (String t : pending) {
+                    Integer n = st.manualByName.get(t);
+                    st.manualByName.put(t, n == null ? 1 : n + 1);
+                }
+            }
+        } catch (Exception e) {
+            android.util.Log.e("xr40", "today stats: " + e);
+        }
+        return st;
     }
 
     public static File xrDbFile() {
@@ -63,7 +194,7 @@ public class TaskTrigger {
             db = SQLiteDatabase.openDatabase(copy.getAbsolutePath(), null,
                     SQLiteDatabase.OPEN_READONLY);
             Cursor c = db.rawQuery(
-                    "SELECT a.id, t.name, a.taskId FROM action a"
+                    "SELECT a.id, t.name, a.taskId, a.menuId FROM action a"
                             + " JOIN tasks t ON t.id = a.taskId"
                             + " WHERE t.type='script'"
                             + " ORDER BY a.menuId, a.sort, a.id",
@@ -76,7 +207,8 @@ public class TaskTrigger {
                     String taskId = c.getString(2);
                     if (taskId != null && !seenTaskIds.add(taskId)) continue;
                     out.add(new Task(actionId,
-                            name == null ? ("任务 " + actionId) : name));
+                            name == null ? ("任务 " + actionId) : name,
+                            c.getLong(3)));
                 }
             } finally {
                 c.close();

@@ -992,6 +992,15 @@
                     android:text="全部任务强制触发" />
 
                 <TextView
+                    android:id="@+id/xr40_trigger_stat"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="今日触发：统计中…"
+                    android:textSize="12sp"
+                    android:textColor="#666666" />
+
+                <TextView
                     android:id="@+id/xr40_stat"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
