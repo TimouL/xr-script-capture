@@ -31,7 +31,7 @@ public class TriggerLog {
         return new File(Paths.configDir(), "trigger_log.jsonl");
     }
 
-    private static String today() {
+    private static String todayStr() {
         return new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date());
     }
 
@@ -40,7 +40,7 @@ public class TriggerLog {
         try {
             JSONObject o = new JSONObject();
             o.put("ts", System.currentTimeMillis());
-            o.put("date", today());
+            o.put("date", todayStr());
             o.put("kind", kind);
             JSONArray arr = new JSONArray();
             for (long id : ids) arr.put(id);
@@ -88,7 +88,7 @@ public class TriggerLog {
         Today t = new Today();
         File f = file();
         if (!f.exists()) return t;
-        String today = today();
+        String today = todayStr();
         try (BufferedReader br = new BufferedReader(new InputStreamReader(
                 new FileInputStream(f), StandardCharsets.UTF_8))) {
             String line;
