@@ -608,6 +608,28 @@ public final class CaptureStore {
         }
     }
 
+    /** pw0.y 专用：只记 index 不落文件，防千级小文件挤容量；md5 去重。 */
+    public static void captureTextIndexOnly(String hook, String name, String text) {
+        if (text == null || text.isEmpty() || !isWithinWindow()) return;
+        String shown = text.length() > 300 ? text.substring(0, 300) + "…" : text;
+        byte[] indexBytes;
+        synchronized (CaptureStore.class) {
+            try {
+                String md5 = md5Hex(text.getBytes(StandardCharsets.UTF_8));
+                if (seenMd5.contains(md5)) return;
+                if (!hasCapacity(shown.length() + 512)) { onCapacityHit(); return; }
+                seenMd5.add(md5);
+                indexBytes = buildIndexLineBytes(hook, name + " " + shown,
+                        text.length(), md5, "script", "");
+                dirBytes += indexBytes.length;
+                capacityWarned = false;
+            } catch (Throwable ignored) {
+                return;
+            }
+        }
+        enqueueWrite(null, null, indexBytes);
+    }
+
     /** Record an rj3.E trigger event (no bytes, no file). At most one entry
      * per script name per 60 s to keep the index readable.
      * v2.0.2：只拼 index 行，写盘走后台队列。 */
@@ -1175,6 +1197,46 @@ public final class CaptureStore {
         return false;
     }
 
+    /** 非家族 mtop / 非 HTTP disc 只计数，每满 100 写一条汇总（防静默漏、可见漂移）。 */
+    private static final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>
+            skippedCounts = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.atomic.AtomicLong skippedTotal =
+            new java.util.concurrent.atomic.AtomicLong();
+
+    public static void noteSkipped(String key) {
+        if (!isWithinWindow()) return;
+        java.util.concurrent.atomic.AtomicLong c = skippedCounts.get(key);
+        if (c == null) {
+            c = new java.util.concurrent.atomic.AtomicLong();
+            java.util.concurrent.atomic.AtomicLong prev = skippedCounts.putIfAbsent(key, c);
+            if (prev != null) c = prev;
+        }
+        c.incrementAndGet();
+        if (skippedTotal.incrementAndGet() % 100 != 0) return;
+        StringBuilder sb = new StringBuilder("{");
+        boolean first = true;
+        for (java.util.Map.Entry<String, java.util.concurrent.atomic.AtomicLong> e
+                : skippedCounts.entrySet()) {
+            if (!first) sb.append(",");
+            first = false;
+            sb.append("\"").append(jsonEsc(e.getKey())).append("\":").append(e.getValue().get());
+        }
+        sb.append("}");
+        byte[] data = sb.toString().getBytes(StandardCharsets.UTF_8);
+        synchronized (CaptureStore.class) {
+          try {
+            if (!hasCapacity(data.length + 512)) return;
+            String fileName = "skip_summary_" + RPC_TS.format(new Date())
+                    + "_" + rpcSeq.incrementAndGet() + ".js";
+            byte[] indexBytes = buildIndexLineBytes("skip_summary", "skipped counts",
+                    data.length, md5Hex(data), "trigger", fileName);
+            dirBytes += data.length + indexBytes.length;
+            enqueueWrite(new File(DIR, fileName), data, indexBytes);
+          } catch (Throwable ignored) {
+          }
+        }
+    }
+
     /**
      * 记录一次 Mtop 同步调用：api 名 + 入参 dataText + 原始响应，全文存。
      * 每条一个 JSON 文本文件，index 里 kind="mtop"、name=api 名。
@@ -1251,89 +1313,118 @@ public final class CaptureStore {
     // 由容量上限控制。写盘走后台队列（v2.0.2 的写盘器），调用线程只做
     // 内存里的事。
 
-    /** 待定厂商请求（Lxs1.c 已到、Les1 还没到）；同一时间最多一条。 */
-    private static String pendingHttpUrl;
-    private static String pendingHttpMethod;
-    private static String pendingHttpBody;
-    private static String pendingHttpQuery;
-    private static String pendingHttpHeaders;
-    /** v2.0.46：待定请求的 hook 标签（xs1.c / q32.c / q32.j/l），计数与守门对齐用。 */
-    private static String pendingHttpHook;
+ /** 待定厂商请求队列（v2.0.69 分车道）：只有 q32.c/xs1.c 路响应走 v22/es1
+* 构造器可 FIFO 配对；q32.j/l（密封预取+Http.post）响应走协程返回值、
+* 永不触发 v22，不进队列、立即按 status=-1 落盘，永不偷配对。 */
+private static final class PendingHttp {
+String url, method, body, query, headers, hook;
+long queuedAtMs;
+}
+private static final java.util.ArrayDeque<PendingHttp> pendingHttpQueue =
+new java.util.ArrayDeque<>();
+private static final int PENDING_HTTP_CAP = 32;
+private static final long PENDING_HTTP_TTL_MS = 180_000L;
+private static String lastUnpairableFp;
+private static long lastUnpairableAtMs;
 
-    /** Lxs1.c before-hook 调用：记下请求（URL/方法/请求体/查询参数/请求头）。 */
-    public static void noteHttpRequest(String url, String method, String body,
-                                       java.util.Map<?, ?> query,
-                                       java.util.Map<?, ?> headers) {
-        noteHttpRequest(url, method, body, query, headers, "xs1.c");
-    }
+/** 调用方持锁：过期队首刷 -1 收集待写。 */
+private static void sweepPendingLocked(long now, java.util.List<Object[]> out) {
+while (!pendingHttpQueue.isEmpty()
+&& now - pendingHttpQueue.peekFirst().queuedAtMs > PENDING_HTTP_TTL_MS) {
+PendingHttp ph = pendingHttpQueue.pollFirst();
+Object[] r = buildHttpRecordLocked(ph.url, ph.method, ph.body, ph.query,
+ph.headers, -1, "", "", "", ph.hook);
+if (r!= null) out.add(r);
+}
+}
 
-    public static void noteHttpRequest(String url, String method, String body,
-                                       java.util.Map<?, ?> query,
-                                       java.util.Map<?, ?> headers, String hookLabel) {
-        if (url == null || url.isEmpty() || !isWithinWindow()) {
-            return;
-        }
-        Object[] flushed = null;
-        synchronized (CaptureStore.class) {
-            try {
-                if (pendingHttpUrl != null) {
-                    // 上一条请求没等到响应：先按“无响应”记一条，不丢记录
-                    flushed = buildHttpRecordLocked(pendingHttpUrl, pendingHttpMethod,
-                            pendingHttpBody, pendingHttpQuery, pendingHttpHeaders,
-                            -1, "", "", "", pendingHttpHook);
-                }
-                pendingHttpUrl = url;
-                pendingHttpMethod = method == null ? "" : method;
-                pendingHttpBody = body == null ? "" : body;
-                pendingHttpQuery = mapToJson(query);
-                pendingHttpHeaders = mapToJson(headers);
-                pendingHttpHook = hookLabel == null || hookLabel.isEmpty() ? "xs1.c" : hookLabel;
-            } catch (Throwable ignored) {
-            }
-        }
-        if (flushed != null) {
-            enqueueWrite((File) flushed[0], (byte[]) flushed[1], (byte[]) flushed[2]);
-        }
-    }
+public static void noteHttpRequest(String url, String method, String body,
+java.util.Map<?,?> query,
+java.util.Map<?,?> headers) {
+noteHttpRequest(url, method, body, query, headers, "xs1.c");
+}
 
-    /** Les1.<init> before-hook 调用：取响应（状态码/响应体/响应头/Set-Cookie），
-     * 与待定请求配对后记一条完整记录。 */
-    public static void captureHttpResponse(int status, String respBody,
-                                           java.util.Map<?, ?> respHeaders,
-                                           java.util.List<?> setCookie) {
-        if (!isWithinWindow()) {
-            return;
-        }
-        Object[] record = null;
-        synchronized (CaptureStore.class) {
-            try {
-                String url = pendingHttpUrl;
-                String method = pendingHttpMethod;
-                String body = pendingHttpBody;
-                String query = pendingHttpQuery;
-                String headers = pendingHttpHeaders;
-                pendingHttpUrl = null;
-                pendingHttpMethod = null;
-                pendingHttpBody = null;
-                pendingHttpQuery = null;
-                String hookLabel = pendingHttpHook;
-                pendingHttpHeaders = null;
-                pendingHttpHook = null;
-                record = buildHttpRecordLocked(
-                        url == null ? "" : url,
-                        method == null ? "" : method,
-                        body == null ? "" : body,
-                        query == null ? "{}" : query,
-                        headers == null ? "{}" : headers,
-                        status, respBody == null ? "" : respBody,
-                        mapToJson(respHeaders), listToJson(setCookie), hookLabel);
-            } catch (Throwable ignored) {
-            }
-        }
-        if (record != null) {
-            enqueueWrite((File) record[0], (byte[]) record[1], (byte[]) record[2]);
-        }
-    }
+public static void noteHttpRequest(String url, String method, String body,
+java.util.Map<?,?> query,
+java.util.Map<?,?> headers, String hookLabel) {
+if (url == null || url.isEmpty() ||!isWithinWindow()) {
+return;
+}
+String hook = hookLabel == null || hookLabel.isEmpty()? "xs1.c": hookLabel;
+java.util.List<Object[]> flushed = new java.util.ArrayList<>();
+synchronized (CaptureStore.class) {
+try {
+long now = System.currentTimeMillis();
+sweepPendingLocked(now, flushed);
+PendingHttp ph = new PendingHttp();
+ph.url = url;
+ph.method = method == null? "": method;
+ph.body = body == null? "": body;
+ph.query = mapToJson(query);
+ph.headers = mapToJson(headers);
+ph.hook = hook;
+ph.queuedAtMs = now;
+if (hook.endsWith(".c")) {
+while (pendingHttpQueue.size() >= PENDING_HTTP_CAP) {
+PendingHttp old = pendingHttpQueue.pollFirst();
+Object[] r = buildHttpRecordLocked(old.url, old.method, old.body,
+old.query, old.headers, -1, "", "", "", old.hook);
+if (r!= null) flushed.add(r);
+}
+pendingHttpQueue.addLast(ph);
+} else {
+// j/l 不可配对：续体重复触发指纹去重（2s），其余立即落盘
+String fp = ph.url + "|" + ph.method + "|" + ph.body;
+if (fp.equals(lastUnpairableFp) && now - lastUnpairableAtMs < 2000L) {
+// duplicate resume fire, drop
+} else {
+lastUnpairableFp = fp;
+lastUnpairableAtMs = now;
+Object[] r = buildHttpRecordLocked(ph.url, ph.method, ph.body,
+ph.query, ph.headers, -1, "", "", "", ph.hook);
+if (r!= null) flushed.add(r);
+}
+}
+} catch (Throwable ignored) {
+}
+}
+for (Object[] r: flushed) {
+enqueueWrite((File) r[0], (byte[]) r[1], (byte[]) r[2]);
+}
+}
+
+/** Les1/v22.<init> before-hook：FIFO 取队首 c 路请求配对。 */
+public static void captureHttpResponse(int status, String respBody,
+java.util.Map<?,?> respHeaders,
+java.util.List<?> setCookie) {
+if (!isWithinWindow()) {
+return;
+}
+java.util.List<Object[]> flushed = new java.util.ArrayList<>();
+Object[] record = null;
+synchronized (CaptureStore.class) {
+try {
+sweepPendingLocked(System.currentTimeMillis(), flushed);
+PendingHttp ph = pendingHttpQueue.pollFirst();
+record = buildHttpRecordLocked(
+ph == null? "": ph.url,
+ph == null? "": ph.method,
+ph == null? "": ph.body,
+ph == null? "{}": ph.query,
+ph == null? "{}": ph.headers,
+status, respBody == null? "": respBody,
+mapToJson(respHeaders), listToJson(setCookie),
+ph == null? null: ph.hook);
+} catch (Throwable ignored) {
+}
+}
+for (Object[] r: flushed) {
+enqueueWrite((File) r[0], (byte[]) r[1], (byte[]) r[2]);
+}
+if (record!= null) {
+enqueueWrite((File) record[0], (byte[]) record[1], (byte[]) record[2]);
+}
+}
 
     /** Lri3.call before-hook 调用（v2.0.9）：记 JS 层厂商 HTTP 调用意图
      * （区分码 + 方法名 + 原始参数字符串）。只记调用，不等响应；响应仍由
@@ -1666,6 +1757,12 @@ public final class CaptureStore {
      * v2.0.2：只拼 index 行，写盘走后台队列。
      */
     public static void captureXlight(String sceneCode, String taskType, String result) {
+        captureXlight(sceneCode, taskType, result, "", "");
+    }
+
+    /** v2.0.69：补 args[0] 场景码本体与 args[1] displayName。 */
+    public static void captureXlight(String sceneCode, String taskType, String result,
+                                     String argScene, String displayName) {
         if (!isWithinWindow()) {
             return;
         }
@@ -1673,7 +1770,8 @@ public final class CaptureStore {
         synchronized (CaptureStore.class) {
             try {
                 String name = "scene=" + safe(sceneCode) + " type=" + safe(taskType)
-                        + " result=" + safe(result);
+                        + " result=" + safe(result)
+                        + " argScene=" + safe(argScene) + " display=" + safe(displayName);
                 if (!hasCapacity(name.length() + 512)) {
                     onCapacityHit();
                     return;
@@ -2415,13 +2513,13 @@ public final class CaptureStore {
      * 已证无效（强制关），pw0/mtop/ii3（xlight）/m_ok（OkHttp）未证实（默认关）。 */
     public static final boolean[] HOOK_POINT_DEFAULTS = {
             false, false,
-            true, false, false, true, true, true, true, true,
+            true, true, true, true, true, true, true, true,
             false, true, true, true, true, true, true,
             false, true};
     /** 1=核心 / 2=常用 / 3=备用，与 HOOK_POINT_KEYS 对齐。 */
     public static final int[] HOOK_POINT_TIERS = {
             3, 3,
-            1, 3, 3, 1, 1, 1, 2, 2,
+            1, 2, 2, 1, 1, 1, 2, 2,
             3, 2, 2, 2, 2, 2, 1,
             3, 1};
 
@@ -2441,7 +2539,7 @@ public final class CaptureStore {
     /** 显示名，供 UI 用；4.0 新名优先，旧名只在说明里标注。 */
     public static final String[] HOOK_POINT_NAMES = {
             "qj3.getModuleBytecode / n44【已证无效·已下线】", "pw0.y【未证实·默认关】",
-            "ob.F / rd.N", "MtopService.syncRequestFastJson【未证实·默认关】", "ii3.call / y24【未证实·默认关】", "xs1.c / q32.c", "es1 / v22",
+            "ob.F / rd.N", "MtopService.syncRequestFastJson+sendMtopJsapiRequest", "ii3.call / y24 xlight(id=13)", "xs1.c / q32.c", "es1 / v22",
             "ri3.call / i34.call",
             "loadUrl / shouldInterceptRequest", "rj3.E / o44",
             "OkHttp HTTP / WS【未证实·默认关】", "Ariver WS JSAPI", "JSAPI 网络与子进程 RPC",
@@ -2450,16 +2548,16 @@ public final class CaptureStore {
     /** 用途说明，供 UI 用。守门归属写清：n44.getSealedModule 与 q32.j/l 归 sealed。 */
     public static final String[] HOOK_POINT_DESCS = {
             "【已证无效·已下线】不再注册 getModuleBytecode（qj3/n44 两路），开关强制关；保留本行与历史已抓计数。原用途：模块按名取字节码；n44.getSealedModule 不归本点，归 sealed 点守门、不受下线影响",
-            "【未证实·默认关】XR 4.0 解码字符串（pw0.y）；多为类名/异常/URL/SQL 噪声，专门调试再手动开（重启支付宝后生效）",
+            "【默认关】XR 4.0 解码字符串（pw0.y 签名 dex 已证）；噪声千级，只记 index 不落文件，专门调试再手动开",
             "XR 的共享 RPC 执行器，全部 XR RPC 的 op 与请求/响应；4.0 类名 rd、方法 N",
-            "【未证实·默认关】XR 的 Mtop 调用（MtopService.syncRequestFastJson，只记 XR 的 4 个 API 家族）；需要时手动开，重启支付宝后生效",
-            "【未证实·默认关】xlight 插件调用（id=8），广告互动；4.0 候选类名 y24，id=8 映射待真机验证；需要时手动开，重启支付宝后生效",
+            "XR 的 Mtop 调用：syncRequestFastJson（Map 形）+ sendMtopJsapiRequest（accountSite 路）；XR 4 家族全记，其余 mtop 只计数汇总",
+            "xlight 插件调用，广告互动；4.0 类名 y24、判别 id=13（dex 三处闭环，8 在 4.0 是闲鱼续期）",
             "XR 的厂商 HTTP 请求（gamesapi2 等）：URL、方法、请求体、请求头；4.0 类名 q32、方法 c。密封预取 q32.j/l 不归本点，归 sealed 点守门",
             "厂商 HTTP 响应，与 xs1.c/q32.c 配对；4.0 类名 v22",
             "JS 厂商 HTTP 桥入口，Http.get/post/postForm 的原生入口；xs1/q32 的上游，定性 JS 调没调 Http；4.0 候选类名 i34，方法名改从参数读",
             "WebView 加载与拦截，只记 URL，不碰 body",
             "任务触发日志；4.0 类名 o44",
-            "【未证实·默认关】支付宝侧经 OkHttp 的流量（RealCall/OkHttpClient，含 WS），带请求/响应体；需要时手动开，重启支付宝后生效",
+            "【默认关】支付宝侧 OkHttp 流量（internal RealCall execute/enqueue 候选全挂，含 WS）；类可加载、内部方法名不匹配已证实，手动开验证",
             "小程序 WS 的 JSAPI 调用与回调",
             "小程序 JSAPI 的 request/上传/RPC/mtop 调用参数 + 响应",
             "H5NetworkManager / HttpManager 等，请求/响应体",
@@ -2903,7 +3001,8 @@ public final class CaptureStore {
             return "ob.F".equals(hook) || "rd.N".equals(hook);
         }
         if ("mtop".equals(key)) {
-            return "Mtop.syncRequestFastJson".equals(hook);
+            return "Mtop.syncRequestFastJson".equals(hook)
+                    || "Mtop.sendMtopJsapiRequest".equals(hook);
         }
         if ("ri3".equals(key)) {
             return "ri3.call".equals(hook);

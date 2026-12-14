@@ -128,9 +128,11 @@ public final class MiniProgramCaptureHook {
     private static final String CLS_ANDROID_HUC_IMPL = "com.android.okhttp.internal.huc.HttpURLConnectionImpl";
     private static final String CLS_ANDROID_WEBVIEW = "android.webkit.WebView";
     private static final String CLS_UC_WEBVIEW = "com.uc.webview.export.WebView";
+    private static final String CLS_AP_WEBVIEW = "com.alipay.mobile.nebula.webview.APWebView";
+    private static final String CLS_MY_WEBVIEW = "com.alipay.mywebview.sdk.WebView";
 
     private static final Set<String> TARGET_CLASSES = new HashSet<>(Arrays.asList(
-            CLS_OKHTTP3_CALL,
+            // okhttp3.RealCall 是 OkHttp3 假名，支付宝 OkHttp4 永不加载，已删
             CLS_OKHTTP4_CALL,
             CLS_OKHTTP_CLIENT,
             CLS_ARIVER_WS_EXT,
@@ -159,7 +161,9 @@ public final class MiniProgramCaptureHook {
             CLS_ALIPAY_REQUEST,
             CLS_ANDROID_HUC_IMPL,
             CLS_ANDROID_WEBVIEW,
-            CLS_UC_WEBVIEW
+            CLS_UC_WEBVIEW,
+            CLS_AP_WEBVIEW,
+            CLS_MY_WEBVIEW
     ));
 
     private static final String[] HOST_BLACKLIST = {
@@ -181,7 +185,8 @@ public final class MiniProgramCaptureHook {
             "if(window.__sesameNetHooked)return;window.__sesameNetHooked=true;" +
             "var SKIP_H=['alipayobjects.com','alicdn.com','tbcdn.cn','mmstat','amdc.','arms','xxl-log','gtimg.cn'];" +
             "var SKIP_E=['.js','.css','.png','.jpg','.jpeg','.gif','.webp','.ico','.svg','.woff','.woff2','.ttf','.mp4','.mp3','.wasm','.ogg','.wav','.atlas','.skel','.fnt','.ktx','.pvr'];" +
-            "function ok(u){if(!u)return false;var l=String(u).toLowerCase();" +
+            "function abs(u){try{return new URL(String(u),location.href).href;}catch(e){return String(u);}}" +
+            "function ok(u){if(!u)return false;var l=abs(u).toLowerCase();" +
             "if(!(l.indexOf('http://')===0||l.indexOf('https://')===0||l.indexOf('ws://')===0||l.indexOf('wss://')===0))return false;" +
             "for(var i=0;i<SKIP_H.length;i++){if(l.indexOf(SKIP_H[i])>=0)return false;}" +
             "var p=l.split('?')[0];for(var j=0;j<SKIP_E.length;j++){if(p.slice(-SKIP_E[j].length)===SKIP_E[j])return false;}return true;}" +
@@ -203,6 +208,7 @@ public final class MiniProgramCaptureHook {
             "if(ok(u)){emit('JS_WS_OPEN','WS',u,'','');var _sd=ws.send;ws.send=function(d){try{emit('JS_WS_SEND','WS',u,(typeof d==='string')?d:'[binary len='+(d&&d.byteLength||0)+']','');}catch(e){}return _sd.apply(this,arguments);};" +
             "ws.addEventListener('message',function(ev){try{var d=ev.data;emit('JS_WS_RECV','WS',u,'',(typeof d==='string')?d:'[binary len='+(d&&d.byteLength||0)+']');}catch(e){}});}" +
             "return ws;};window.WebSocket.prototype=_WS.prototype;window.WebSocket.CONNECTING=_WS.CONNECTING;window.WebSocket.OPEN=_WS.OPEN;window.WebSocket.CLOSING=_WS.CLOSING;window.WebSocket.CLOSED=_WS.CLOSED;}" +
+            "try{console.debug('__SESAME_NET__'+JSON.stringify({t:'JS_PING',m:'',u:location.href,q:'',r:''}));}catch(e){}" +
             "}catch(e){}})();";
 
     private MiniProgramCaptureHook() {
@@ -274,7 +280,8 @@ public final class MiniProgramCaptureHook {
         if (CLS_ANDROID_HUC_IMPL.equals(className)) {
             return "m_huc";
         }
-        if (CLS_ANDROID_WEBVIEW.equals(className) || CLS_UC_WEBVIEW.equals(className)) {
+        if (CLS_ANDROID_WEBVIEW.equals(className) || CLS_UC_WEBVIEW.equals(className)
+                || CLS_AP_WEBVIEW.equals(className) || CLS_MY_WEBVIEW.equals(className)) {
             return "m_js";
         }
         return null;
@@ -382,21 +389,30 @@ public final class MiniProgramCaptureHook {
                 hookAlipayRequest(clazz);
             } else if (CLS_ANDROID_HUC_IMPL.equals(name)) {
                 hookHttpUrlConnectionImpl(clazz);
-            } else if (CLS_ANDROID_WEBVIEW.equals(name) || CLS_UC_WEBVIEW.equals(name)) {
+            } else if (CLS_ANDROID_WEBVIEW.equals(name) || CLS_UC_WEBVIEW.equals(name)
+                    || CLS_AP_WEBVIEW.equals(name) || CLS_MY_WEBVIEW.equals(name)) {
                 hookWebViewClass(clazz, name);
+            }
+            String point = pointKeyForClass(name);
+            if (point != null) {
+                CaptureStore.setHookPointState(point, CaptureStore.HOOK_STATE_GREEN,
+                        "hooked " + name);
             }
         } catch (Throwable t) {
             hookedKeys.remove("CLS:" + name);
-            if (isDebugOn()) {
-                HookEntry.log("增强抓包hook安装失败[" + name + "]: " + t.getMessage());
+            String point = pointKeyForClass(name);
+            if (point != null) {
+                CaptureStore.setHookPointState(point, CaptureStore.HOOK_STATE_YELLOW,
+                        "hook failed " + name + ": " + t.getMessage());
             }
+            HookEntry.log("增强抓包hook安装失败[" + name + "]: " + t.getMessage());
         }
     }
 
     // ==================== 1. OkHttp3/4 HTTP（无损 peekBody + 修复 url() 强转） ====================
 
     private static void hookOkHttpCall(Class<?> realCallClass, String className) {
-        int count = XposedBridge.hookAllMethods(realCallClass, "getResponseWithInterceptorChain", new XC_MethodHook() {
+        XC_MethodHook okHook = new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam p) {
                 if (Boolean.TRUE.equals(IN_HOOK.get()) || !isDebugOn("m_ok")) {
@@ -463,9 +479,68 @@ public final class MiniProgramCaptureHook {
                     IN_HOOK.remove();
                 }
             }
+        };
+        // 候选点全挂再排除：内部名 getResponseWithInterceptorChain 在支付宝
+        // OkHttp4 已证 count=0，公开 API execute/enqueue 一并挂。
+        int c1 = XposedBridge.hookAllMethods(realCallClass,
+                "getResponseWithInterceptorChain", okHook).size();
+        int c2 = XposedBridge.hookAllMethods(realCallClass, "execute", okHook).size();
+        int c3 = XposedBridge.hookAllMethods(realCallClass, "enqueue", new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam p) {
+                if (Boolean.TRUE.equals(IN_HOOK.get()) || !isDebugOn("m_ok")) return;
+                IN_HOOK.set(Boolean.TRUE);
+                try {
+                    Object request = XposedHelpers.callMethod(p.thisObject, "request");
+                    if (request == null) return;
+                    String url = safeToString(XposedHelpers.callMethod(request, "url"));
+                    if (!isGameHttpUrl(url)) return;
+                    String method = safeToString(XposedHelpers.callMethod(request, "method"));
+                    String params = combineHeadersAndBody(extractOkHttpHeaders(request),
+                            peekOkHttpRequestBody(XposedHelpers.callMethod(request, "body")));
+                    enqueuePending("OKHTTP:" + url,
+                            "OKHTTP " + (method.isEmpty() ? "?" : method) + " " + url, params);
+                    if (p.args != null && p.args.length > 0 && p.args[0] != null) {
+                        hookDynamicOkCallback(p.args[0].getClass(), url);
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    IN_HOOK.remove();
+                }
+            }
         }).size();
-        if (isDebugOn("m_ok") && count > 0) {
-            HookEntry.log("增强抓包hook已安装: " + className + ".getResponseWithInterceptorChain(" + count + ") 进程=" + hostProcessName);
+        HookEntry.log("增强抓包hook已安装: " + className
+                + " getResponseWithInterceptorChain=" + c1 + " execute=" + c2
+                + " enqueue=" + c3 + " 进程=" + hostProcessName);
+        if (c1 + c2 + c3 == 0) {
+            CaptureStore.setHookPointState("m_ok", CaptureStore.HOOK_STATE_YELLOW,
+                    "RealCall methods not found on " + className);
+        }
+    }
+
+    private static void hookDynamicOkCallback(Class<?> cbClass, final String url) {
+        String key = "OKCB:" + cbClass.getName();
+        if (!hookedKeys.add(key)) return;
+        XC_MethodHook cbHook = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam p) {
+                if (!isDebugOn("m_ok")) return;
+                try {
+                    Object resp = (p.args != null && p.args.length > 1) ? p.args[1] : null;
+                    String respBody = resp == null ? "" : peekOkHttpResponseBody(resp);
+                    String[] rec = pollPending("OKHTTP:" + url);
+                    writeRecord(rec != null ? rec[0] : String.valueOf(System.currentTimeMillis()),
+                            rec != null ? rec[1] : ("OKHTTP ? " + url),
+                            rec != null ? rec[2] : "", respBody, -1, "okhttp", "m_ok");
+                } catch (Throwable ignored) {
+                }
+            }
+        };
+        Class<?> cur = cbClass;
+        while (cur != null && cur != Object.class) {
+            XposedBridge.hookAllMethods(cur, "onResponse", cbHook);
+            XposedBridge.hookAllMethods(cur, "onFailure", cbHook);
+            cur = cur.getSuperclass();
         }
     }
 
@@ -1655,8 +1730,14 @@ public final class MiniProgramCaptureHook {
                     }
                 }
             };
-            XposedBridge.hookAllMethods(clientClass, "onPageStarted", injectHook);
-            XposedBridge.hookAllMethods(clientClass, "onPageFinished", injectHook);
+            int n = 0;
+            Class<?> cur = clientClass;
+            while (cur != null && cur != Object.class) {
+                n += XposedBridge.hookAllMethods(cur, "onPageStarted", injectHook).size();
+                n += XposedBridge.hookAllMethods(cur, "onPageFinished", injectHook).size();
+                cur = cur.getSuperclass();
+            }
+            HookEntry.log("m_js dynamic client " + clientClass.getName() + " injectHooks=" + n);
         } catch (Throwable ignored) {
             hookedKeys.remove(key);
         }
@@ -1668,7 +1749,7 @@ public final class MiniProgramCaptureHook {
             return;
         }
         try {
-            XposedBridge.hookAllMethods(chromeClientClass, "onConsoleMessage", new XC_MethodHook() {
+            XC_MethodHook consoleHook = new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam p) {
                     if (!isDebugOn("m_js") || p.args == null || p.args.length == 0 || p.args[0] == null) {
@@ -1700,7 +1781,14 @@ public final class MiniProgramCaptureHook {
                     } catch (Throwable ignored) {
                     }
                 }
-            });
+            };
+            int n = 0;
+            Class<?> cur = chromeClientClass;
+            while (cur != null && cur != Object.class) {
+                n += XposedBridge.hookAllMethods(cur, "onConsoleMessage", consoleHook).size();
+                cur = cur.getSuperclass();
+            }
+            HookEntry.log("m_js dynamic chrome " + chromeClientClass.getName() + " consoleHooks=" + n);
         } catch (Throwable ignored) {
             hookedKeys.remove(key);
         }

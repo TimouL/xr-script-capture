@@ -110,7 +110,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
     /** XR 共享 RPC 执行入口 ob.F（v1.6，见 hookOb）。 */
     private static final String CLS_OB = "ob";
     /** XR 的 JS 函数分发器 ii3.call（v1.7，见 hookIi3）：字段 a 是函数 id，
-     * xlightPlugin = 8（v1.7 误写成 7；case 7 是 programInvoke，见
+     * xlightPlugin：3.7.6 ii3 id=8，4.0 y24 id=13（dex 定版，8 是闲鱼续期；见
      * xlight-hook-diagnosis.md，v1.8 修正）。 */
     private static final String CLS_II3 = "ii3";
     /** 支付宝 Mtop 服务（v2.0，见 tryHookMtop）：XR 的 handleTask 上报走
@@ -183,7 +183,6 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             CLS_Q32, CLS_V22, CLS_I34, CLS_VO, CLS_NW4, CLS_R86,
             CLS_QJS3, CLS_MW4, CLS_D52,
             // v2.0.8：gr 小程序 hook 的 30 个目标类（见 MiniProgramCaptureHook）
-            "okhttp3.RealCall",
             "okhttp3.internal.connection.RealCall",
             "okhttp3.OkHttpClient",
             "com.alibaba.ariver.commonability.network.websocket.WebSocketBridgeExtension",
@@ -789,16 +788,16 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                 // 点 h5）与 gr 页内 JS 注入（点 m_js）分别守门、分别装。
                 if (CaptureStore.isHookPointEnabled("h5")) {
                     hookWebViewClass(clazz);
+                    h5HookedClasses.add(name);
                     CaptureStore.setHookPointState("h5", CaptureStore.HOOK_STATE_GREEN,
-                            "hooked " + name);
+                            "hooked " + h5HookedClasses);
                 } else {
                     log("hook skipped (disabled in hooks.json): " + name + " [h5]");
                     CaptureStore.setHookPointState("h5", CaptureStore.HOOK_STATE_BLACK,
                             "disabled in hooks.json");
                 }
-                if (CLS_ANDROID_WEBVIEW.equals(name)) {
-                    hookMiniClass(clazz, "m_js");
-                }
+                // m_js 扩到全部 WebView 类（AP/UC/mywebview 此前结构性死路）
+                hookMiniClass(clazz, "m_js");
                 return;
             }
             if (MiniProgramCaptureHook.isTargetClass(name)) {
@@ -1491,13 +1490,14 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                         try {
                             String out = (String) param.getResult();
                             if (out != null && out.length() > 20) {
-                                CaptureStore.captureText("pw0.y", "pw0.y#" + param.args[0], out);
+                                CaptureStore.captureTextIndexOnly("pw0.y", "pw0.y#" + param.args[0], out);
                             }
                         } catch (Throwable ignored) {
                         }
                     }
                 });
         log("hooked pw0.y");
+        CaptureStore.setHookPointState("pw0", CaptureStore.HOOK_STATE_GREEN, "hooked pw0.y");
     }
 
     // ob.F(ob, g64, jv3, long, int): String — XR 的共享 RPC 执行入口。
@@ -1624,21 +1624,23 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         }
     }
 
-    // ii3.call(Object[]): Object — XR 的 JS 函数分发器；字段 a 是函数 id，
-    // xlightPlugin = 8（packed-switch key 8 的 case 里拼了
+    // ii3/y24.call(Object[]): Object — XR 的 JS 函数分发器；字段 a 是函数 id，
+    // xlightPlugin：3.7.6 ii3=8，4.0 y24=13（c34 注册+switch case13+b()→hx.M
+    // 拼 com.alipay.adexchange.ad.facade.xlightPlugin，三处闭环；4.0 的 8 是
+    // renewIdlefishSession）。旧注释：packed-switch key 8 的 case 里拼了
     // com.alipay.adexchange.ad.facade.xlightPlugin 的调用参数；v1.7 误写成 7，
     // 诊断见 xlight-hook-diagnosis.md，v1.8 修正）。
     // JS 侧调用 BaseTaskRpcCall.xlightPlugin(a, displayName,
     // '{"iepTaskSceneCode": "...","iepTaskType": "..."}')，返回 Boolean。
-    // hook 在 after 里只读参数和返回值，绝不改任何东西；id 不是 8 直接返回。
-    // ii3/xlight 未证实、默认关（完善项9）；点关时 maybeHookClass 不注册。
+    // hook 在 after 里只读参数和返回值，绝不改任何东西；id 不匹配直接返回。
+    // 判别值按类名分：y24=13，ii3=8。
     private static void hookIi3(final Class<?> clazz) {
         final java.lang.reflect.Field fieldA;
         try {
             fieldA = findField(clazz, "a");
         } catch (Throwable t) {
             log("hook ii3.call failed: cannot resolve field a: " + t);
-            hooked.remove(CLS_II3); // 允许重试循环稍后再试
+            hooked.remove(clazz.getName()); // 允许重试循环稍后再试
             return;
         }
         try {
@@ -1646,7 +1648,8 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     try {
-                        if (fieldA.getInt(param.thisObject) != 8) {
+                        int wantId = CLS_Y24.equals(clazz.getName()) ? 13 : 8;
+                        if (fieldA.getInt(param.thisObject) != wantId) {
                             return; // 只关心 xlightPlugin
                         }
                         Object[] args = (Object[]) param.args[0];
@@ -1656,16 +1659,19 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                         String json = args[2] instanceof String ? (String) args[2] : null;
                         String scene = extractJsonString(json, "iepTaskSceneCode");
                         String type = extractJsonString(json, "iepTaskType");
+                        String argScene = args[0] instanceof String ? (String) args[0] : "";
+                        String display = args.length > 1 && args[1] instanceof String
+                                ? (String) args[1] : "";
                         CaptureStore.captureXlight(scene, type,
-                                String.valueOf(param.getResult()));
+                                String.valueOf(param.getResult()), argScene, display);
                     } catch (Throwable ignored) {
                     }
                 }
             });
-            log("hooked ii3.call (xlightPlugin, id=8)");
+            log("hooked " + clazz.getName() + ".call (xlightPlugin)");
         } catch (Throwable t) {
             log("hook ii3.call failed: " + t);
-            hooked.remove(CLS_II3);
+            hooked.remove(clazz.getName());
         }
     }
 
@@ -1840,6 +1846,10 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                         protected void beforeHookedMethod(MethodHookParam param) {
                             try {
                                 int disc = ri3Disc(param);
+                                if (disc < 3 || disc > 9) {
+                                    CaptureStore.noteSkipped("ri3:" + disc);
+                                    return;
+                                }
                                 String methodName = ri3MethodName(disc);
                                 Object[] args = (Object[]) param.args[0];
                                 StringBuilder sb = new StringBuilder();
@@ -1869,6 +1879,9 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                         protected void afterHookedMethod(MethodHookParam param) {
                             try {
                                 int disc = ri3Disc(param);
+                                if (disc < 3 || disc > 9) {
+                                    return;
+                                }
                                 String methodName = ri3MethodName(disc);
                                 String resp;
                                 try {
@@ -1892,11 +1905,12 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         }
     }
 
-    // i34.call(Object[])（v2.0.35，XR 4.0.0 的 ri3.call，候选，需真机验证）：
-    // 旧 ri3 的方法码 3~9 映射作废；4.0.0 里 HTTP 入口是 case 8/12，真正的
-    // HTTP 方法在 objArr[0] 里（d44.r 读 objArr[0]=方法、[1]=URL、[2]=请求体、
-    // [3]=查询、[4]=请求头、[5]=布尔）。before 记请求、after 记响应，方法名改
-    // 从 objArr[0] 读；字段 a 仍记下来作诊断（case 号）。
+    // i34.call(Object[])（XR 4.0.0 通用 JSCallFunction 分发器，disc=字段 a）：
+    // dex 定版 HTTP disc：0 postMultipartBase64 / 9 postForm / 10 post /
+    // 11 get / 12 exchange（arg0=方法,arg1=URL）/ 13 getBytesBase64；
+    // 1 printStackTrace / 2 sleep / 3 separateLines / 4 startActivity /
+    // 5 addTask / 6-8 HttpSettings 非厂商 HTTP，只计数不落盘（v2.0.69 降噪，
+    // 此前全量记、噪声过半且 arg0 误作方法名）。
     private static void hookI34(final Class<?> clazz) {
         try {
             XposedHelpers.findAndHookMethod(clazz, "call", Object[].class,
@@ -1905,8 +1919,12 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                         protected void beforeHookedMethod(MethodHookParam param) {
                             try {
                                 Object[] args = (Object[]) param.args[0];
-                                String methodName = i34MethodName(args);
                                 int disc = ri3Disc(param);
+                                if (!i34IsHttp(disc)) {
+                                    CaptureStore.noteSkipped("i34:" + disc);
+                                    return;
+                                }
+                                String methodName = i34MethodName(disc, args);
                                 StringBuilder sb = new StringBuilder();
                                 sb.append("case=").append(disc);
                                 if (args != null) {
@@ -1934,8 +1952,11 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                         protected void afterHookedMethod(MethodHookParam param) {
                             try {
                                 Object[] args = (Object[]) param.args[0];
-                                String methodName = i34MethodName(args);
                                 int disc = ri3Disc(param);
+                                if (!i34IsHttp(disc)) {
+                                    return;
+                                }
+                                String methodName = i34MethodName(disc, args);
                                 String resp;
                                 try {
                                     Object r = param.getResult();
@@ -1958,19 +1979,24 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         }
     }
 
-    /** i34.call 的 HTTP 方法名：objArr[0] 是方法字符串（4.0.0 d44.r 的读法）；
-     * 不是字符串时回落到 case 号。 */
-    private static String i34MethodName(Object[] args) {
-        try {
-            if (args != null && args.length > 0 && args[0] instanceof String) {
-                String m = (String) args[0];
-                if (m != null && !m.isEmpty()) {
-                    return m;
-                }
-            }
-        } catch (Throwable ignored) {
+    private static boolean i34IsHttp(int disc) {
+        return disc == 0 || (disc >= 9 && disc <= 13);
+    }
+
+    /** i34 HTTP 方法名按 disc 定版；exchange 的 arg0 才是 HTTP 方法。 */
+    private static String i34MethodName(int disc, Object[] args) {
+        switch (disc) {
+            case 0: return "postMultipartBase64";
+            case 9: return "postForm";
+            case 10: return "post";
+            case 11: return "get";
+            case 13: return "getBytesBase64";
+            case 12:
+                String m = (args != null && args.length > 0 && args[0] instanceof String)
+                        ? (String) args[0] : "?";
+                return "exchange:" + m;
+            default: return "id_" + disc;
         }
-        return "id_?";
     }
 
     /** ri3.call 的方法区分码（this.a 字段）。 */
@@ -2132,7 +2158,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                         + svc.getClass().getName());
                 return;
             }
-            installMtopHook(syncMethod, jsonCls);
+            installMtopHook(syncMethod, jsonCls, svc.getClass());
         } catch (Throwable t) {
             log("hook Mtop failed (will retry): " + t);
         }
@@ -2154,7 +2180,10 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                     clazz.getClassLoader());
             final java.lang.reflect.Method syncMethod =
                     findSingleArgMethod(clazz, "syncRequestFastJson");
-            if (syncMethod == null) {
+            if (syncMethod == null
+                    || java.lang.reflect.Modifier.isAbstract(syncMethod.getModifiers())) {
+                // 接口抽象方法挂不上/不触发，不置绿，resolver 路挂实现类
+                hooked.remove(CLS_MTOP_SERVICE);
                 return;
             }
             final java.lang.reflect.Method getString =
@@ -2163,10 +2192,25 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             log("hooked MtopService.syncRequestFastJson (class-load)");
         } catch (Throwable t) {
             log("hook Mtop (class-load) failed, fallback to resolver: " + t);
+            hooked.remove(CLS_MTOP_SERVICE);
         }
     }
 
-    /** mtop after-hook 回调：只记 XR 的 4 个 Mtop API 家族，其余放过。 */
+    private static volatile boolean mtopReadErrLogged = false;
+
+    /** 从 mtop 入参读字符串字段：XR 4.0 传 LinkedHashMap（dex 实证），
+     * mod 传 fastjson JSONObject（本身是 Map）；Map 优先，非 Map 回落 getString。 */
+    private static String mtopArgString(Object arg, String key,
+                                        java.lang.reflect.Method getString) throws Exception {
+        if (arg instanceof java.util.Map) {
+            Object v = ((java.util.Map<?, ?>) arg).get(key);
+            return v == null ? null : String.valueOf(v);
+        }
+        Object v = getString.invoke(arg, key);
+        return v == null ? null : String.valueOf(v);
+    }
+
+    /** mtop after-hook 回调：XR 4 家族全记，其余 mtop 只计数汇总。 */
     private static XC_MethodHook newMtopHookCallback(final java.lang.reflect.Method getString) {
         return new XC_MethodHook() {
             @Override
@@ -2176,31 +2220,97 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                     if (map == null) {
                         return;
                     }
-                    String api = (String) getString.invoke(map, "apiName");
-                    if (api == null || !CaptureStore.isMtopApiWanted(api)) {
+                    String api = mtopArgString(map, "apiName", getString);
+                    if (api == null) api = mtopArgString(map, "api", getString);
+                    if (api == null || api.isEmpty()) {
                         return;
                     }
-                    String dataText = (String) getString.invoke(map, "dataText");
+                    if (!CaptureStore.isMtopApiWanted(api)) {
+                        CaptureStore.noteSkipped("mtop:" + api);
+                        return;
+                    }
+                    String dataText = mtopArgString(map, "dataText", getString);
+                    if (dataText == null) dataText = mtopArgString(map, "data", getString);
                     String resp = mtopResultToString(param.getResult());
                     CaptureStore.captureMtop("Mtop.syncRequestFastJson",
                             api, dataText, resp);
-                } catch (Throwable ignored) {
+                } catch (Throwable t) {
+                    if (!mtopReadErrLogged) {
+                        mtopReadErrLogged = true;
+                        log("mtop callback read failed arg="
+                                + (param.args[0] == null ? "null"
+                                   : param.args[0].getClass().getName()) + " err=" + t);
+                    }
                 }
             }
         };
     }
 
+    /** accountSite 路第二入口 sendMtopJsapiRequest(Map, listener)：before 记请求
+     * （api/v/data），响应在 listener 回调、第一版只记请求对照参数。 */
+    private static XC_MethodHook newMtopJsapiHookCallback(final java.lang.reflect.Method getString) {
+        return new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                try {
+                    Object map = param.args[0];
+                    if (map == null) return;
+                    String api = mtopArgString(map, "api", getString);
+                    if (api == null) api = mtopArgString(map, "apiName", getString);
+                    if (api == null || api.isEmpty()) return;
+                    if (!CaptureStore.isMtopApiWanted(api)) {
+                        CaptureStore.noteSkipped("mtopJsapi:" + api);
+                        return;
+                    }
+                    String data = mtopArgString(map, "data", getString);
+                    if (data == null) data = mtopArgString(map, "dataText", getString);
+                    CaptureStore.captureMtop("Mtop.sendMtopJsapiRequest", api, data, "");
+                } catch (Throwable t) {
+                    if (!mtopReadErrLogged) {
+                        mtopReadErrLogged = true;
+                        log("mtop jsapi callback read failed err=" + t);
+                    }
+                }
+            }
+        };
+    }
+
+    /** 在 svc 实现类上补挂 sendMtopJsapiRequest（两参），挂不上只记日志。 */
+    private static void installMtopJsapiHook(Class<?> svcClass,
+                                             java.lang.reflect.Method getString) {
+        try {
+            Class<?> cur = svcClass;
+            while (cur != null) {
+                for (java.lang.reflect.Method m : cur.getDeclaredMethods()) {
+                    if (m.getName().equals("sendMtopJsapiRequest")
+                            && m.getParameterTypes().length == 2
+                            && !java.lang.reflect.Modifier.isAbstract(m.getModifiers())) {
+                        XposedBridge.hookMethod(m, newMtopJsapiHookCallback(getString));
+                        log("hooked MtopService.sendMtopJsapiRequest on " + cur.getName());
+                        return;
+                    }
+                }
+                cur = cur.getSuperclass();
+            }
+            log("sendMtopJsapiRequest not found on " + svcClass.getName());
+        } catch (Throwable t) {
+            log("hook sendMtopJsapiRequest failed: " + t);
+        }
+    }
+
     /** 在反射到的 syncRequestFastJson 方法上挂 after-hook，置绿灯。实例解析
      * 重试那条路用（tryHookMtop）。 */
     private static void installMtopHook(final java.lang.reflect.Method syncMethod,
-                                        final Class<?> jsonCls) throws Throwable {
+                                        final Class<?> jsonCls,
+                                        final Class<?> svcClass) throws Throwable {
         final java.lang.reflect.Method getString =
                 jsonCls.getMethod("getString", String.class);
         XposedBridge.hookMethod(syncMethod, newMtopHookCallback(getString));
+        installMtopJsapiHook(svcClass, getString);
         mtopHooked = true;
         CaptureStore.setHookPointState("mtop", CaptureStore.HOOK_STATE_GREEN,
                 "hooked MtopService.syncRequestFastJson");
-        log("hooked MtopService.syncRequestFastJson");
+        log("hooked MtopService.syncRequestFastJson on " + syncMethod.getDeclaringClass().getName());
     }
 
     /** syncRequestFastJson 的返回值是 Pair（first/second）或字符串；取不到时转字符串。 */
@@ -2285,6 +2395,8 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             Collections.synchronizedSet(new HashSet<String>());
     private static final Set<String> hookedClientClasses =
             Collections.synchronizedSet(new HashSet<String>());
+    private static final Set<String> h5HookedClasses =
+            Collections.synchronizedSet(new HashSet<String>());
 
     private static boolean isWebViewClass(String name) {
         for (String c : WEBVIEW_CLASSES) {
@@ -2304,7 +2416,20 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         if (!hookedLoadUrlClasses.add(clazz.getName())) {
             return;
         }
-        hookAllMethodsByName(clazz, "loadUrl", new XC_MethodHook() {
+        int n = 0;
+        Class<?> cur = clazz;
+        while (cur != null && cur != Object.class) {
+            n += hookAllMethodsByName(cur, "loadUrl", loadUrlHook);
+            cur = cur.getSuperclass();
+        }
+        log("hooked WebView.loadUrl: " + clazz.getName() + " count=" + n);
+        if (n == 0) {
+            CaptureStore.setHookPointState("h5", CaptureStore.HOOK_STATE_YELLOW,
+                    "loadUrl not found on " + clazz.getName());
+        }
+    }
+
+    private static final XC_MethodHook loadUrlHook = new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
                 try {
@@ -2316,27 +2441,30 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                 } catch (Throwable ignored) {
                 }
             }
-        });
-        log("hooked WebView.loadUrl: " + clazz.getName());
-    }
+    };
 
     private static void hookSetWebViewClient(Class<?> clazz) {
         if (!hookedSetClientClasses.add(clazz.getName())) {
             return;
         }
-        hookAllMethodsByName(clazz, "setWebViewClient", new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                try {
-                    if (param.args == null || param.args.length == 0 || param.args[0] == null) {
-                        return;
+        int n = 0;
+        Class<?> cur = clazz;
+        while (cur != null && cur != Object.class) {
+            n += hookAllMethodsByName(cur, "setWebViewClient", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        if (param.args == null || param.args.length == 0 || param.args[0] == null) {
+                            return;
+                        }
+                        hookClientClass(param.args[0].getClass());
+                    } catch (Throwable ignored) {
                     }
-                    hookClientClass(param.args[0].getClass());
-                } catch (Throwable ignored) {
                 }
-            }
-        });
-        log("hooked WebView.setWebViewClient: " + clazz.getName());
+            });
+            cur = cur.getSuperclass();
+        }
+        log("hooked WebView.setWebViewClient: " + clazz.getName() + " count=" + n);
     }
 
     /** 对实际 client 类沿继承链挂 shouldInterceptRequest。不能直接 hook 基类
