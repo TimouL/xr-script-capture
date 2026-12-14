@@ -110,19 +110,45 @@ public class Uploader {
         }
         files.sort(Comparator.comparing(File::getName));
         String source = Process.myUid() / 100000 == 0 ? "main" : "clone";
+        // v2.0.55：分批上传（每批 40 个）。积压上百个文件一次全传，
+        // 服务端同步配组/验签/反汇编容易超读超时；分批后成功批即删，
+        // 失败只留未传的。读超时放宽到 120 秒。
+        int done = 0;
+        for (int i = 0; i < files.size(); i += 40) {
+            List<File> chunk = files.subList(i, Math.min(i + 40, files.size()));
+            String err = uploadChunk(base, source, chunk);
+            if (err != null) {
+                int remain = files.size() - done;
+                android.util.Log.e("xr40", "upload chunk fail: " + err
+                        + ", done=" + done + " remain=" + remain);
+                if (manual) {
+                    return (done > 0 ? "已上传 " + done + " 个，" : "")
+                            + "上传失败：" + err + "，剩余 " + remain + " 个文件已保留";
+                }
+                return err.startsWith("HTTP 4") && !err.startsWith("HTTP 429") ? null : "retry";
+            }
+            for (File f : chunk) f.delete();
+            done += chunk.size();
+        }
+        for (File batch : batches) batch.delete();
+        return manual ? "上传成功：" + done + " 个文件" : null;
+    }
+
+    /** 传一批；成功返回 null，失败返回人话原因。 */
+    private static String uploadChunk(String base, String source, List<File> chunk) {
         String boundary = "xr40" + System.currentTimeMillis();
         HttpURLConnection c = null;
         try {
             c = (HttpURLConnection) new URL(base + "/api/upload").openConnection();
             c.setConnectTimeout(10000);
-            c.setReadTimeout(30000);
+            c.setReadTimeout(120000);
             c.setDoOutput(true);
             c.setRequestMethod("POST");
             c.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
             try (OutputStream o = c.getOutputStream()) {
                 o.write(("--" + boundary + "\r\nContent-Disposition: form-data; "
                         + "name=\"source\"\r\n\r\n" + source + "\r\n").getBytes("UTF-8"));
-                for (File f : files) {
+                for (File f : chunk) {
                     o.write(("--" + boundary + "\r\nContent-Disposition: form-data; "
                             + "name=\"files\"; filename=\"" + f.getName()
                             + "\"\r\nContent-Type: application/octet-stream\r\n\r\n")
@@ -134,16 +160,13 @@ public class Uploader {
             }
             int code = c.getResponseCode();
             drain(c);
-            if (code >= 200 && code < 300) {
-                for (File f : files) f.delete();
-                for (File batch : batches) batch.delete();
-                return manual ? "上传成功：" + files.size() + " 个文件" : null;
-            }
-            android.util.Log.e("xr40", "upload HTTP " + code + ", keep " + files.size() + " files");
-            return manual ? "上传失败：服务返回 HTTP " + code + "，文件已保留" : (code < 500 && code != 429 ? null : "retry");
+            if (code >= 200 && code < 300) return null;
+            return "HTTP " + code;
         } catch (Exception e) {
             android.util.Log.e("xr40", "upload: " + e.getClass().getSimpleName() + ": " + e);
-            return manual ? "上传失败：" + e.getClass().getSimpleName() + "，文件已保留" : "retry";
+            String detail = e.getMessage();
+            return e.getClass().getSimpleName()
+                    + (detail == null || detail.isEmpty() ? "" : "（" + detail + "）");
         } finally {
             if (c != null) c.disconnect();
         }

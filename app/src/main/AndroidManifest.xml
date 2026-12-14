@@ -19,7 +19,11 @@
         <package android:name="com.eg.android.AlipayGphone" />
     </queries>
 
+    <!-- v2.0.55：手动上传跑在插件自身进程，服务是局域网 http 面板；
+         targetSdk>=28 默认禁明文，不加这句报 Cleartext HTTP traffic not permitted。
+         自动上传跑在支付宝进程不受此影响。 -->
     <application
+        android:usesCleartextTraffic="true"
         android:allowBackup="true"
         android:icon="@android:drawable/ic_menu_view"
         android:label="XR脚本抓取"
