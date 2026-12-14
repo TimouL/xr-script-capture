@@ -226,6 +226,7 @@ public class MainActivity extends Activity {
         long ts;            // 后缀第三段 epoch 毫秒（组时间）
         Entry groupEntry;   // cipher/iv/params 组记录
         Entry keyEntry;     // aead_key 记录
+        boolean borrowableKey; // 本组缺钥匙但别组有：aead_key 同会话通用，面板可借
         Entry aadEntry;     // aad 原文记录（可空）
         long cipherSize = -1;
         long ivSize = -1;
@@ -327,6 +328,18 @@ public class MainActivity extends Activity {
                 mergeXr40Piece(g, e, piece);
             }
         }
+        // aead_key 是会话钥匙同会话通用（2026-12-14 样本实证 55 组
+        // 5 把钥匙）：本组缺钥匙但列表里别组有，面板跨组复用可解，
+        // 不标死红「缺钥匙」，标可借（是否同会话由面板 TAG 决定）。
+        boolean anyKey = false;
+        for (Xr40Group g : bySuffix.values()) {
+            if (g.keyEntry != null) { anyKey = true; break; }
+        }
+        if (anyKey) {
+            for (Xr40Group g : bySuffix.values()) {
+                g.borrowableKey = g.keyEntry == null && g.groupEntry != null;
+            }
+        }
     }
 
     /** 一件的标签：名称 + ✓/✗缺 + 大小（已知才带）。 */
@@ -383,9 +396,11 @@ public class MainActivity extends Activity {
         sb.append("组时间：").append(formatLocalTime(g.time())).append("\n");
         sb.append("组号：").append(g.groupId)
           .append("（后缀 ").append(g.suffix).append("）\n\n");
-        sb.append("对应关系（四件同后缀，缺一不可解密）：\n");
+        sb.append("对应关系（cipher/iv/params 同后缀；aead_key 同会话通用可跨组借）：\n");
         sb.append("· aead_key 钥匙：")
-          .append(g.keyEntry == null ? "✗ 缺（native 未命中或旧组）"
+          .append(g.keyEntry == null
+                  ? (g.borrowableKey ? "✗ 本组缺（面板可借同会话别组钥匙）"
+                                     : "✗ 缺（native 未命中或旧组）")
                   : "✓ " + formatSize(g.keyEntry.size > 0 ? g.keyEntry.size : 32))
           .append("  aead_key").append(g.suffix).append(".bin\n");
         sb.append("· cipher 密文：")
@@ -408,7 +423,9 @@ public class MainActivity extends Activity {
         sb.append("\n脚本名要等 Web 面板验签解密后才知道，插件侧只有组时间。\n");
         sb.append(g.complete()
                 ? "四件齐：上传后可在面板验签解密入库。"
-                : "缺件：这一组暂不能解密，等同组补齐或重新触发。");
+                : (g.borrowableKey
+                        ? "本组缺钥匙：aead_key 同会话通用，上传后面板自动借别组钥匙验签（同会话即可解）。"
+                        : "缺件：这一组暂不能解密，等同组补齐或重新触发。"));
         return sb.toString();
     }
 
@@ -1918,11 +1935,15 @@ public class MainActivity extends Activity {
                 // 副标题逐件标签（钥匙/密文/iv/参数，缺件标红）。
                 Xr40Group g = (Xr40Group) rowObj;
                 boolean ok = g.complete();
-                badge.setText(ok ? "四件套✓" : (g.keyEntry == null ? "缺钥匙" : "缺密文组"));
-                badge.setTextColor(ok ? 0xFF2E7D32 : 0xFFC62828);
+                badge.setText(ok ? "四件套✓"
+                        : (g.borrowableKey ? "缺本组钥匙·可借"
+                        : (g.keyEntry == null ? "缺钥匙" : "缺密文组")));
+                badge.setTextColor(ok ? 0xFF2E7D32
+                        : (g.borrowableKey ? 0xFFE65100 : 0xFFC62828));
                 android.graphics.drawable.GradientDrawable gb =
                         new android.graphics.drawable.GradientDrawable();
-                gb.setColor(ok ? 0xFFE8F5E9 : 0xFFFFEBEE);
+                gb.setColor(ok ? 0xFFE8F5E9
+                        : (g.borrowableKey ? 0xFFFFF3E0 : 0xFFFFEBEE));
                 gb.setCornerRadius(4 * getResources().getDisplayMetrics().density);
                 badge.setBackground(gb);
                 String gt = formatLocalTime(g.time());
