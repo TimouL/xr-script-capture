@@ -110,28 +110,18 @@ public class Uploader {
         }
         files.sort(Comparator.comparing(File::getName));
         String source = Process.myUid() / 100000 == 0 ? "main" : "clone";
-        // v2.0.55：分批上传（每批 40 个）。积压上百个文件一次全传，
-        // 服务端同步配组/验签/反汇编容易超读超时；分批后成功批即删，
-        // 失败只留未传的。读超时放宽到 120 秒。
-        int done = 0;
-        for (int i = 0; i < files.size(); i += 40) {
-            List<File> chunk = files.subList(i, Math.min(i + 40, files.size()));
-            String err = uploadChunk(base, source, chunk);
-            if (err != null) {
-                int remain = files.size() - done;
-                android.util.Log.e("xr40", "upload chunk fail: " + err
-                        + ", done=" + done + " remain=" + remain);
-                if (manual) {
-                    return (done > 0 ? "已上传 " + done + " 个，" : "")
-                            + "上传失败：" + err + "，剩余 " + remain + " 个文件已保留";
-                }
-                return err.startsWith("HTTP 4") && !err.startsWith("HTTP 429") ? null : "retry";
-            }
-            for (File f : chunk) f.delete();
-            done += chunk.size();
+        // v2.0.56：必须整批一次传完，不能分批。服务端只在单次请求内配组
+        // （同组号/邻近 ts 配对），按文件名分批会把四件套拆到不同请求，
+        // 配组为 0 还删文件。积压上百个也只有约 1MB，读超时放宽 120 秒。
+        String err = uploadChunk(base, source, files);
+        if (err != null) {
+            android.util.Log.e("xr40", "upload fail: " + err + ", keep " + files.size());
+            if (manual) return "上传失败：" + err + "，文件已保留";
+            return err.startsWith("HTTP 4") && !err.startsWith("HTTP 429") ? null : "retry";
         }
+        for (File f : files) f.delete();
         for (File batch : batches) batch.delete();
-        return manual ? "上传成功：" + done + " 个文件" : null;
+        return manual ? "上传成功：" + files.size() + " 个文件" : null;
     }
 
     /** 传一批；成功返回 null，失败返回人话原因。 */
