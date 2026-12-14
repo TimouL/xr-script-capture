@@ -14,8 +14,10 @@ import java.util.List;
 
 /**
  * 插件内手动触发 XR 任务（v2.0.57）。
- * 任务清单读 XR 本地库 XRadiant.db 的 tasks 表（id 即广播 taskIds，
- * 如芝麻信用 255、活力值 287；type='script' 共 38 个，2026-12-14 分身实证）。
+ * 任务清单读 XR 本地库 XRadiant.db：广播 taskIds 是 action.id
+ * （6005 这类，如芝麻信用 action 6005→tasks 255、账单贴纸 action 135→tasks 275），
+ * 不是 tasks.id——2026-12-14 分身实证：发 363 入队 0，发 135 入队 1。
+ * action join tasks（type='script'）按 taskId 去重列任务。
  * 触发走 XR 导出的本地广播接收器（rd 注册 flag=RECEIVER_EXPORTED，
  * wb.onReceive 执行分支，字符串解密实证）：
  * action=com.eg.android.AlipayGphone.XRadiant.execute，
@@ -61,18 +63,20 @@ public class TaskTrigger {
             db = SQLiteDatabase.openDatabase(copy.getAbsolutePath(), null,
                     SQLiteDatabase.OPEN_READONLY);
             Cursor c = db.rawQuery(
-                    "SELECT id, name FROM tasks WHERE type='script' ORDER BY sort, id",
+                    "SELECT a.id, t.name, a.taskId FROM action a"
+                            + " JOIN tasks t ON t.id = a.taskId"
+                            + " WHERE t.type='script'"
+                            + " ORDER BY a.menuId, a.sort, a.id",
                     null);
             try {
+                java.util.Set<String> seenTaskIds = new java.util.HashSet<>();
                 while (c.moveToNext()) {
-                    String idStr = c.getString(0);
+                    long actionId = c.getLong(0);
                     String name = c.getString(1);
-                    try {
-                        long id = Long.parseLong(idStr.trim());
-                        out.add(new Task(id, name == null ? ("任务 " + id) : name));
-                    } catch (Exception ignored) {
-                        // id 非数字的任务广播传不了，跳过
-                    }
+                    String taskId = c.getString(2);
+                    if (taskId != null && !seenTaskIds.add(taskId)) continue;
+                    out.add(new Task(actionId,
+                            name == null ? ("任务 " + actionId) : name));
                 }
             } finally {
                 c.close();
