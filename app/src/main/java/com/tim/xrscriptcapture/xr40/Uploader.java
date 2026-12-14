@@ -126,10 +126,10 @@ public class Uploader {
         for (File f : files) {
             // sealed 备份对上传成功写标记，原件保留不重传。
             if (f.getName().endsWith(".cipher")) {
-                String base = f.getName().substring(
+                String sealedBase = f.getName().substring(
                         0, f.getName().length() - ".cipher".length());
                 try {
-                    Files.write(new File(sealedDir(), base + ".emitted").toPath(),
+                    Files.write(new File(sealedDir(), sealedBase + ".emitted").toPath(),
                             "sealed-upload".getBytes("UTF-8"));
                 } catch (Exception ignored) { }
             }
