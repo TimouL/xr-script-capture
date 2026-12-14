@@ -158,7 +158,9 @@ public class HookEntry4 implements IXposedHookLoadPackage {
                         CaptureStore.HOOK_STATE_GREEN,
                         "hooked executeSealed+handshake+aead_key, hits=" + hits.get()
                                 + " aeadKeyHits=" + AeadKeySink.aeadKeyHits.get()
-                                + " aeadKeyOnDisk=" + onDisk
+                                // data 目录上传后即清，这个数是待上传钥匙文件数，
+                                // 不是累计抓到的会话钥匙数，别按累计读。
+                                + " aeadKeyPendingFiles=" + onDisk
                                 + " installed=" + isInstalled());
             } else if (isInstalled()) {
                 // Java 侧已挂但 aead_key 未接入/未命中：不假绿（线路2 待接入）

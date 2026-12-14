@@ -93,10 +93,19 @@ public class MainActivity extends Activity {
     private ListView listView;
     /** 已加载的条目（累积；“加载更多”时追加；已按当前筛选查过库）。 */
     private final List<Entry> entries = new ArrayList<>();
-    /** v2.0.60：列表显示行（Entry 或 Xr40Group）。四件套的组记录与同组
-     * aead_key 记录按组后缀聚合一行，握手 enckey 单独一行；其余条目原样。
-     * entries 仍是分页/计数口径，聚合只影响显示与点击。 */
+    /** v2.0.60：列表显示行（Entry / Xr40Group / XrKeySession）。
+     * v2.0.63：XR脚本分类下按会话钥匙分组折叠——aead_key 是会话钥匙，
+     * 本会话脚本组都归属它，不存在「借」的概念；钥匙卡下挂本会话组，
+     * 默认只展开最新一把，点钥匙行展开/收起。握手 enckey 单独一行；
+     * 其余分类仍是组聚合一行。entries 仍是分页/原始计数口径。 */
     private final List<Object> displayRows = new ArrayList<>();
+    /** 已展开的会话钥匙 id（握手时刻；无握手记录的旧组为 "pre"）。 */
+    private final Set<String> expandedSessions = new HashSet<>();
+    /** 见过的会话 id：新出现的最新会话默认展开，加载更多带出的旧会话默认折叠。 */
+    private final Set<String> seenSessions = new HashSet<>();
+    /** XR脚本分类统计（已加载口径）：会话钥匙数 / 脚本组数，状态条用。 */
+    private int xrSessionCount;
+    private int xrGroupCount;
 
     private EntryListAdapter adapter;
     /** “清空”按钮：删除放后台跑，删除中禁用防重入（P1-5）。 */
@@ -225,8 +234,8 @@ public class MainActivity extends Activity {
         String groupId;     // group 号（后缀第一段）
         long ts;            // 后缀第三段 epoch 毫秒（组时间）
         Entry groupEntry;   // cipher/iv/params 组记录
-        Entry keyEntry;     // aead_key 记录
-        boolean borrowableKey; // 本组缺钥匙但别组有：aead_key 同会话通用，面板可借
+        Entry keyEntry;     // 本组抓到的 aead_key 记录（会话钥匙的一次命中）
+        XrKeySession session; // 归属的会话钥匙（XR脚本分类下赋值，可空）
         Entry aadEntry;     // aad 原文记录（可空）
         long cipherSize = -1;
         long ivSize = -1;
@@ -236,13 +245,52 @@ public class MainActivity extends Activity {
             Entry e = groupEntry != null ? groupEntry : keyEntry;
             return e == null ? 0 : e.time;
         }
-        boolean complete() { return groupEntry != null && keyEntry != null; }
+        /** 密文三件齐，且归属会话有钥匙（或本组抓到钥匙）即可验签解密。 */
+        boolean decryptable() {
+            return groupEntry != null
+                    && (keyEntry != null || (session != null && session.hasKey()));
+        }
         long totalSize() {
             long n = 0;
             if (groupEntry != null) n += Math.max(0, groupEntry.size);
             if (keyEntry != null) n += Math.max(0, keyEntry.size);
             if (aadEntry != null) n += Math.max(0, aadEntry.size);
             return n;
+        }
+    }
+
+    /** v2.0.63：一把会话钥匙 + 归属它的脚本组。会话边界以握手记录为准：
+     * 组归属它之前最近一次握手的会话；握手记录未加载到的旧组进 "pre" 卡，
+     * 标题明说握手未加载，不假装知道是哪把钥匙。钥匙本身不展示内容，
+     * 只说有没有抓到（任一组 keyEntry 命中即本会话钥匙已抓到）。 */
+    static final class XrKeySession {
+        String id;              // 握手时刻字符串，或 "pre"
+        Entry handshakeEntry;   // 会话起始握手记录（可空）
+        final List<Xr40Group> groups = new ArrayList<>();
+        boolean hasKey() {
+            for (Xr40Group g : groups) {
+                if (g.keyEntry != null) return true;
+            }
+            return false;
+        }
+        long keyTime() {
+            long t = 0;
+            for (Xr40Group g : groups) {
+                if (g.keyEntry != null && (t == 0 || g.time() < t)) t = g.time();
+            }
+            return t;
+        }
+        long latestGroupTime() {
+            long t = 0;
+            for (Xr40Group g : groups) t = Math.max(t, g.time());
+            return t;
+        }
+        long titleTime() {
+            if (handshakeEntry != null && handshakeEntry.time > 0) {
+                return handshakeEntry.time;
+            }
+            long kt = keyTime();
+            return kt > 0 ? kt : latestGroupTime();
         }
     }
 
@@ -299,46 +347,114 @@ public class MainActivity extends Activity {
         catch (Exception ignored) { return -1; }
     }
 
+    /** 当前是否在「XR脚本」分类（bin + xrs）。 */
+    private boolean isXrScriptView() {
+        return selType.size() == 2 && selType.contains("bin")
+                && selType.contains("xrs");
+    }
+
     /** entries → displayRows：同组四件套聚合到首次出现的位置，
-     * 握手与普通条目原样一行。 */
+     * 握手与普通条目原样一行。XR脚本分类下再按会话钥匙分组折叠。 */
     private void rebuildDisplayRows() {
         displayRows.clear();
-        // 搜索时同组另一件可能被滤掉，聚合会误报缺件：搜索态不聚合。
+        xrSessionCount = 0;
+        xrGroupCount = 0;
+        // 搜索时同组另一件可能被滤掉，聚合会误报缺件：搜索态不聚合，
+        // 每件单独一行、只标自己是什么，不下缺件结论。
         if (searchText != null && !searchText.isEmpty()) {
             displayRows.addAll(entries);
             return;
         }
+        List<Object> aggregated = new ArrayList<>();
         java.util.Map<String, Xr40Group> bySuffix = new java.util.HashMap<>();
+        List<Entry> handshakes = new ArrayList<>();
         for (Entry e : entries) {
             String piece = xr40Piece(e);
             if (piece == null || "handshake".equals(piece)) {
-                displayRows.add(e);
+                aggregated.add(e);
+                if ("handshake".equals(piece)) handshakes.add(e);
                 continue;
             }
             Xr40Group parsed = parseXr40Group(e, piece);
             if (parsed == null) {
-                displayRows.add(e);
+                aggregated.add(e);
                 continue;
             }
             Xr40Group g = bySuffix.get(parsed.suffix);
             if (g == null) {
                 bySuffix.put(parsed.suffix, parsed);
-                displayRows.add(parsed);
+                aggregated.add(parsed);
             } else {
                 mergeXr40Piece(g, e, piece);
             }
         }
-        // aead_key 是会话钥匙同会话通用（2026-12-14 样本实证 55 组
-        // 5 把钥匙）：本组缺钥匙但列表里别组有，面板跨组复用可解，
-        // 不标死红「缺钥匙」，标可借（是否同会话由面板 TAG 决定）。
-        boolean anyKey = false;
-        for (Xr40Group g : bySuffix.values()) {
-            if (g.keyEntry != null) { anyKey = true; break; }
+        if (!isXrScriptView() || bySuffix.isEmpty()) {
+            displayRows.addAll(aggregated);
+            return;
         }
-        if (anyKey) {
-            for (Xr40Group g : bySuffix.values()) {
-                g.borrowableKey = g.keyEntry == null && g.groupEntry != null;
+        // 按会话钥匙分组：aead_key 是会话级钥匙（2026-12-14 样本实证
+        // 55 组 5 把），组归属它之前最近一次握手的会话，本来就是这把
+        // 钥匙的组，不存在「借」。握手记录未加载到的旧组进 "pre" 卡。
+        java.util.Collections.sort(handshakes,
+                new java.util.Comparator<Entry>() {
+                    @Override public int compare(Entry a, Entry b) {
+                        return Long.compare(a.time, b.time);
+                    }
+                });
+        java.util.Map<String, XrKeySession> sessions =
+                new java.util.LinkedHashMap<>();
+        for (Object o : aggregated) {
+            if (!(o instanceof Xr40Group)) continue;
+            Xr40Group g = (Xr40Group) o;
+            Entry hs = null;
+            for (Entry h : handshakes) {
+                if (h.time > 0 && h.time <= g.time()) hs = h;
+                else if (h.time > g.time()) break;
             }
+            String id = hs == null ? "pre" : String.valueOf(hs.time);
+            XrKeySession s = sessions.get(id);
+            if (s == null) {
+                s = new XrKeySession();
+                s.id = id;
+                s.handshakeEntry = hs;
+                sessions.put(id, s);
+            }
+            g.session = s;
+            s.groups.add(g);
+        }
+        xrSessionCount = sessions.size();
+        xrGroupCount = bySuffix.size();
+        // 默认展开：新出现的最新会话展开，加载更多带出的旧会话折叠；
+        // 用户手动展开/收起的状态在 expandedSessions 里保留。
+        String newestId = null;
+        long newestTime = -1;
+        for (XrKeySession s : sessions.values()) {
+            if (s.latestGroupTime() > newestTime) {
+                newestTime = s.latestGroupTime();
+                newestId = s.id;
+            }
+        }
+        for (XrKeySession s : sessions.values()) {
+            if (!seenSessions.contains(s.id)) {
+                seenSessions.add(s.id);
+                if (s.id.equals(newestId)) expandedSessions.add(s.id);
+            }
+        }
+        // 钥匙卡插在该会话最新一组的位置；组行只在展开时出现。
+        Set<String> placed = new HashSet<>();
+        for (Object o : aggregated) {
+            if (o instanceof Xr40Group) {
+                XrKeySession s = ((Xr40Group) o).session;
+                if (s != null && !placed.contains(s.id)) {
+                    placed.add(s.id);
+                    displayRows.add(s);
+                    if (expandedSessions.contains(s.id)) {
+                        displayRows.addAll(s.groups);
+                    }
+                }
+                continue;
+            }
+            displayRows.add(o);
         }
     }
 
@@ -348,18 +464,16 @@ public class MainActivity extends Activity {
         return label + " ✓" + (size > 0 ? formatSize(size) : "");
     }
 
-    /** 组行副标题：四件逐件标签，缺件标红。 */
+    /** 组行副标题：cipher/iv/params 逐件标签，缺件标红。钥匙不在组行
+     * 重复说——它归属会话钥匙卡（XR脚本分类），组行只说密文三件。 */
     private CharSequence xr40GroupSub(Xr40Group g) {
         String[] parts = {
-            xr40PieceLabel("aead_key 钥匙", g.keyEntry != null,
-                    g.keyEntry == null ? -1
-                            : (g.keyEntry.size > 0 ? g.keyEntry.size : 32)),
             xr40PieceLabel("cipher 密文", g.groupEntry != null, g.cipherSize),
             xr40PieceLabel("iv", g.groupEntry != null, g.ivSize),
             xr40PieceLabel("params 参数", g.groupEntry != null, g.paramsSize),
         };
-        boolean[] present = {g.keyEntry != null, g.groupEntry != null,
-                g.groupEntry != null, g.groupEntry != null};
+        boolean[] present = {g.groupEntry != null, g.groupEntry != null,
+                g.groupEntry != null};
         android.text.SpannableStringBuilder sb =
                 new android.text.SpannableStringBuilder();
         for (int i = 0; i < parts.length; i++) {
@@ -379,7 +493,11 @@ public class MainActivity extends Activity {
         if (g.totalSize() > 0) {
             sb.append(" · 共 ").append(formatSize(g.totalSize()));
         }
-        sb.append(g.complete() ? " · 四件齐，可验签解密" : " · 缺件，暂不能解密");
+        sb.append(g.decryptable() ? " · 可验签解密"
+                : (g.groupEntry == null ? " · 缺密文组，暂不能解密"
+                        : (g.session == null
+                                ? " · 钥匙归属会话，见 XR脚本分类钥匙卡"
+                                : " · 本会话无钥匙记录，暂不能解密")));
         return sb;
     }
 
@@ -396,13 +514,19 @@ public class MainActivity extends Activity {
         sb.append("组时间：").append(formatLocalTime(g.time())).append("\n");
         sb.append("组号：").append(g.groupId)
           .append("（后缀 ").append(g.suffix).append("）\n\n");
-        sb.append("对应关系（cipher/iv/params 同后缀；aead_key 同会话通用可跨组借）：\n");
-        sb.append("· aead_key 钥匙：")
-          .append(g.keyEntry == null
-                  ? (g.borrowableKey ? "✗ 本组缺（面板可借同会话别组钥匙）"
-                                     : "✗ 缺（native 未命中或旧组）")
-                  : "✓ " + formatSize(g.keyEntry.size > 0 ? g.keyEntry.size : 32))
-          .append("  aead_key").append(g.suffix).append(".bin\n");
+        sb.append("对应关系（cipher/iv/params 同后缀；aead_key 是会话钥匙，"
+                + "本会话脚本组共用）：\n");
+        sb.append("· aead_key 会话钥匙：")
+          .append(g.session != null && g.session.hasKey()
+                  ? "✓ 本会话已抓到（见上方钥匙卡）"
+                  : (g.keyEntry != null
+                          ? "✓ 本组抓到 " + formatSize(
+                                  g.keyEntry.size > 0 ? g.keyEntry.size : 32)
+                          : (g.session == null
+                                  ? "归属会话钥匙，见 XR脚本分类钥匙卡"
+                                  : "✗ 本会话暂无钥匙记录（native 未命中或旧组）")))
+          .append(g.keyEntry != null
+                  ? "  aead_key" + g.suffix + ".bin\n" : "\n");
         sb.append("· cipher 密文：")
           .append(g.groupEntry == null ? "✗ 缺"
                   : "✓" + (g.cipherSize > 0 ? " " + formatSize(g.cipherSize) : ""))
@@ -421,11 +545,15 @@ public class MainActivity extends Activity {
               .append("  aad").append(g.suffix).append(".bin\n");
         }
         sb.append("\n脚本名要等 Web 面板验签解密后才知道，插件侧只有组时间。\n");
-        sb.append(g.complete()
-                ? "四件齐：上传后可在面板验签解密入库。"
-                : (g.borrowableKey
-                        ? "本组缺钥匙：aead_key 同会话通用，上传后面板自动借别组钥匙验签（同会话即可解）。"
-                        : "缺件：这一组暂不能解密，等同组补齐或重新触发。"));
+        sb.append(g.decryptable()
+                ? "密文三件齐、会话钥匙在：上传后可在面板验签解密入库。"
+                : (g.groupEntry == null
+                        ? "缺密文组：这一组暂不能解密，等重新触发。"
+                        : (g.session == null
+                                ? "钥匙归属会话：到 XR脚本分类看钥匙卡下"
+                                        + "本会话有没有钥匙。"
+                                : "本会话暂无钥匙记录：这一组暂不能解密，"
+                                        + "等本会话任一组抓到钥匙或重新触发。")));
         return sb.toString();
     }
 
@@ -574,6 +702,18 @@ public class MainActivity extends Activity {
                     return;
                 }
                 Object rowObj = displayRows.get(position);
+                if (rowObj instanceof XrKeySession) {
+                    // 点钥匙行展开/收起本会话脚本组。
+                    XrKeySession s = (XrKeySession) rowObj;
+                    if (expandedSessions.contains(s.id)) {
+                        expandedSessions.remove(s.id);
+                    } else {
+                        expandedSessions.add(s.id);
+                    }
+                    rebuildDisplayRows();
+                    if (adapter != null) adapter.notifyDataSetChanged();
+                    return;
+                }
                 if (rowObj instanceof Xr40Group) {
                     Xr40Group g = (Xr40Group) rowObj;
                     openTextViewer("密封脚本组 " + formatLocalTime(g.time()),
@@ -1280,8 +1420,11 @@ public class MainActivity extends Activity {
         if (loadMoreCountView != null) {
             if (entries.size() < totalMatching) {
                 loadMoreCountView.setVisibility(View.VISIBLE);
+                // XR脚本分类的分页单位是原始记录（组/钥匙/握手各一条），
+                // 与钥匙卡/组数不是一个口径，标注「条记录」免得对不上。
                 loadMoreCountView.setText("已加载 " + entries.size()
-                        + " / 共 " + totalMatching + " 条");
+                        + " / 共 " + totalMatching
+                        + (isXrScriptView() ? " 条记录" : " 条"));
             } else {
                 loadMoreCountView.setVisibility(View.GONE);
             }
@@ -1360,7 +1503,21 @@ public class MainActivity extends Activity {
         if (last.length() >= 16) {
             last = last.substring(11, 16);
         }
-        String text = totalNum + " 条 · " + used + " · 最新 " + last;
+        // v2.0.63：XR脚本分类按钥匙/组口径报（原始记录条数与界面
+        // 卡片数对不上是旧口径的坑）；未加载完时明说已加载口径。
+        // 占用仍是全目录口径，标注不变。
+        String text;
+        if (isXrScriptView() && xrGroupCount > 0
+                && (searchText == null || searchText.isEmpty())) {
+            String xrNum = xrSessionCount + " 把钥匙 · " + xrGroupCount + " 组脚本";
+            if (entries.size() < totalMatching) {
+                xrNum = "已加载 " + xrNum + "（共 " + totalMatching + " 条记录）";
+            }
+            totalNum = xrNum;
+            text = xrNum + " · " + used + " · 最新 " + last;
+        } else {
+            text = totalNum + " 条 · " + used + " · 最新 " + last;
+        }
         // 2.0.25 内容搜索：扫描到上限时提示只列出部分结果。
         if (contentSearchCapped) {
             text += " · 内容搜索到上限";
@@ -1930,21 +2087,70 @@ public class MainActivity extends Activity {
             TextView title = row.findViewById(R.id.entry_title);
             TextView sub = row.findViewById(R.id.entry_sub);
             Object rowObj = displayRows.get(position);
+            float density = getResources().getDisplayMetrics().density;
+            // 复用行先复位缩进/底色，各分支再按需设置。
+            row.setPadding(0, 0, 0, 0);
+            row.setBackgroundColor(0xFFFFFFFF);
+            if (rowObj instanceof XrKeySession) {
+                // v2.0.63：会话钥匙卡——钥匙下挂本会话脚本组，可折叠。
+                XrKeySession s = (XrKeySession) rowObj;
+                boolean hasKey = s.hasKey();
+                boolean expanded = expandedSessions.contains(s.id);
+                badge.setSingleLine(true);
+                badge.setText("🔑 钥匙");
+                badge.setTextColor(hasKey ? 0xFF2E7D32 : 0xFFC62828);
+                android.graphics.drawable.GradientDrawable kb =
+                        new android.graphics.drawable.GradientDrawable();
+                kb.setColor(hasKey ? 0xFFE8F5E9 : 0xFFFFEBEE);
+                kb.setCornerRadius(4 * density);
+                badge.setBackground(kb);
+                row.setBackgroundColor(hasKey ? 0xFFF4FAF4 : 0xFFFFF6F6);
+                String st = formatLocalTime(s.titleTime());
+                String when = st.length() >= 16 ? st.substring(5, 16) : st;
+                title.setText(("pre".equals(s.id)
+                        ? "会话钥匙 aead_key · 更早（握手记录未加载）"
+                        : "会话钥匙 aead_key · " + when)
+                        + (expanded ? "  ▾" : "  ▸"));
+                android.text.SpannableStringBuilder ssb =
+                        new android.text.SpannableStringBuilder();
+                ssb.append("32B · 本会话脚本共用 · ")
+                   .append(String.valueOf(s.groups.size())).append(" 组 · ");
+                int mark = ssb.length();
+                ssb.append(hasKey ? "可用" : "无钥匙记录，组暂不能解密");
+                ssb.setSpan(new android.text.style.ForegroundColorSpan(
+                        hasKey ? 0xFF2E7D32 : 0xFFC62828),
+                        mark, ssb.length(),
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                if (s.handshakeEntry != null) {
+                    String ht = displayTime(s.handshakeEntry);
+                    if (ht.length() >= 19) ht = ht.substring(11, 19);
+                    ssb.append("\n握手 ").append(ht)
+                       .append("（enckey，不是解密钥匙）");
+                }
+                sub.setText(ssb);
+                return row;
+            }
             if (rowObj instanceof Xr40Group) {
-                // v2.0.60：四件套聚合行——徽标说齐没齐，标题组时间，
-                // 副标题逐件标签（钥匙/密文/iv/参数，缺件标红）。
+                // 脚本组行：徽标说能不能解，标题组时间，副标题
+                // cipher/iv/params 逐件标签（缺件标红）；钥匙在卡片层。
                 Xr40Group g = (Xr40Group) rowObj;
-                boolean ok = g.complete();
-                badge.setText(ok ? "四件套✓"
-                        : (g.borrowableKey ? "缺本组钥匙·可借"
-                        : (g.keyEntry == null ? "缺钥匙" : "缺密文组")));
+                boolean ok = g.decryptable();
+                if (g.session != null) {
+                    row.setPadding((int) (20 * density), 0, 0, 0);
+                }
+                // 非 XR脚本分类下没做会话归属，不下「无钥匙」结论。
+                boolean unknownKey = !ok && g.groupEntry != null
+                        && g.session == null;
+                badge.setText(ok ? "脚本组✓"
+                        : (g.groupEntry == null ? "缺密文组"
+                                : (unknownKey ? "脚本组" : "无钥匙")));
                 badge.setTextColor(ok ? 0xFF2E7D32
-                        : (g.borrowableKey ? 0xFFE65100 : 0xFFC62828));
+                        : (unknownKey ? 0xFF546E7A : 0xFFC62828));
                 android.graphics.drawable.GradientDrawable gb =
                         new android.graphics.drawable.GradientDrawable();
                 gb.setColor(ok ? 0xFFE8F5E9
-                        : (g.borrowableKey ? 0xFFFFF3E0 : 0xFFFFEBEE));
-                gb.setCornerRadius(4 * getResources().getDisplayMetrics().density);
+                        : (unknownKey ? 0xFFECEFF1 : 0xFFFFEBEE));
+                gb.setCornerRadius(4 * density);
                 badge.setBackground(gb);
                 String gt = formatLocalTime(g.time());
                 title.setText("密封脚本组 " + (gt.length() >= 19 ? gt.substring(5, 19) : gt));
@@ -1952,7 +2158,31 @@ public class MainActivity extends Activity {
                 return row;
             }
             Entry e = (Entry) rowObj;
-            if ("handshake".equals(xr40Piece(e))) {
+            String piece = xr40Piece(e);
+            if ("key".equals(piece) || "group".equals(piece)
+                    || "aad".equals(piece)) {
+                // 搜索态单件行：只标自己是什么，不下缺件结论
+                // （同组其余件可能被搜索滤掉）。
+                badge.setText("key".equals(piece) ? "钥匙"
+                        : ("group".equals(piece) ? "脚本组" : "aad"));
+                badge.setTextColor(0xFF2E7D32);
+                android.graphics.drawable.GradientDrawable pb =
+                        new android.graphics.drawable.GradientDrawable();
+                pb.setColor(0xFFE8F5E9);
+                pb.setCornerRadius(4 * density);
+                badge.setBackground(pb);
+                title.setText("key".equals(piece)
+                        ? "aead_key 会话钥匙（本会话脚本共用）"
+                        : ("group".equals(piece)
+                                ? "密封脚本组（cipher/iv/params）"
+                                : "aad 原文（可选）"));
+                String pt = displayTime(e);
+                if (pt.length() >= 19) pt = pt.substring(11, 19);
+                sub.setText(pt + " · " + formatSize(e.size)
+                        + " · 搜索态单件显示，齐缺看 XR脚本分类");
+                return row;
+            }
+            if ("handshake".equals(piece)) {
                 badge.setText("握手");
                 badge.setTextColor(0xFF546E7A);
                 android.graphics.drawable.GradientDrawable hb =
@@ -2530,7 +2760,9 @@ public class MainActivity extends Activity {
             n = xrScriptCount(kindCounts);
         }
         String name = categoryName(kind);
-        return n == null ? name : name + "（" + n.intValue() + " 条）";
+        // XR脚本的删除单位是原始记录（组/钥匙/握手各一条），不是钥匙卡数。
+        return n == null ? name : name + "（" + n.intValue()
+                + ("bin".equals(kind) ? " 条记录）" : " 条）");
     }
 
     /** 清空时不动的文件：配置/状态/索引（与 CaptureIndexDb.SKIP_NAMES 一致，另加归档索引）。 */
