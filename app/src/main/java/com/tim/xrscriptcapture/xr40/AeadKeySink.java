@@ -2,6 +2,8 @@ package com.tim.xrscriptcapture.xr40;
 
 import com.tim.xrscriptcapture.CaptureStore;
 import de.robv.android.xposed.XposedBridge;
+import java.util.ArrayDeque;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -33,17 +35,75 @@ public final class AeadKeySink {
     /** 已落盘 aead_key 组数（状态灯/计数口径，与 hits 分开）。 */
     public static final AtomicInteger aeadKeyHits = new AtomicInteger();
     public static final AtomicInteger nativeAadHits = new AtomicInteger();
-    /** 当前线程武装的组后缀（HookEntry4 before 设、after 清）。 */
-    private static final ThreadLocal<String> armedSuffix = new ThreadLocal<>();
+    /**
+     * 当前线程武装帧栈（HookEntry4 before 压、after 弹）。
+     *
+     * executeSealed 有 2 个重载（5/6 String），外层 Java 重载委托内层
+     * native 重载时 before/after 嵌套触发。旧单槽 ThreadLocal 下：
+     * 外层 arm 后缀A 建组A → 内层 arm 后缀B 覆盖建组B（同 cipher）→
+     * native 只命中一次、钥匙落组B → 内层 after disarm 清空 →
+     * 外层 after disarm 空转。结果每跑一次出两组、一组齐一组缺钥匙
+     * 交替——这就是「executeSealed 两次只有一次 native 交付」的根因，
+     * 不是 native 漏命中（native 回调无状态、每次进 0xf33d4 必交付）。
+     *
+     * 帧栈修法：每层压一帧；内层与外层 cipher/iv 同一 byte[] 引用
+     * （委托传参）时外层帧标 superseded 不落盘，只保留内层 native 组
+     * （5 String，params 可重建 AAD；外层 6 String 组 params 串数不对）。
+     * 外层独立执行（无内层）时其组延迟到 after 落盘。真重入（不同
+     * cipher）各建各组，内层 after 弹栈恢复外层后缀，不再误清。
+     * 守门关/异常的 before 也压 inert 帧，保证 after 弹栈配平，
+     * 不会把外层武装误弹掉（旧代码无条件 disarm 有此洞）。
+     */
+    static final class Frame {
+        String suffix;              // 本组后缀，inert 帧为 null
+        byte[] cipherRef;           // 委托判重：与外层同一引用
+        byte[] ivRef;
+        boolean superseded;         // 被内层委托组取代，外层不落盘
+        boolean saved;              // cipher/iv/params 已落盘
+        // 外层延迟落盘暂存（before 时拷贝，防 native 原地改 cipher）
+        List<String> strs;
+        List<byte[]> blobs;
+    }
+
+    private static final ThreadLocal<ArrayDeque<Frame>> armedStack =
+            new ThreadLocal<>();
 
     private AeadKeySink() { }
 
-    static void arm(String suffix) { armedSuffix.set(suffix); }
-    static void disarm() { armedSuffix.remove(); }
-    static String armed() { return armedSuffix.get(); }
+    static Frame peekFrame() {
+        ArrayDeque<Frame> s = armedStack.get();
+        return s == null ? null : s.peek();
+    }
+
+    static int depth() {
+        ArrayDeque<Frame> s = armedStack.get();
+        return s == null ? 0 : s.size();
+    }
+
+    static void pushFrame(Frame f) {
+        ArrayDeque<Frame> s = armedStack.get();
+        if (s == null) {
+            s = new ArrayDeque<>();
+            armedStack.set(s);
+        }
+        s.push(f);
+    }
+
+    static Frame popFrame() {
+        ArrayDeque<Frame> s = armedStack.get();
+        if (s == null || s.isEmpty()) return null;
+        Frame f = s.pop();
+        if (s.isEmpty()) armedStack.remove();
+        return f;
+    }
+
+    static String armed() {
+        Frame f = peekFrame();
+        return f == null ? null : f.suffix;
+    }
 
     public static boolean onAeadKey(byte[] key) {
-        return onAeadKey(key, armedSuffix.get());
+        return onAeadKey(key, armed());
     }
 
     public static boolean onAeadKey(byte[] key, String suffix) {
@@ -56,7 +116,7 @@ public final class AeadKeySink {
     }
 
     public static boolean onNativeAad(byte[] aad) {
-        return onNativeAad(aad, armedSuffix.get());
+        return onNativeAad(aad, armed());
     }
 
     public static boolean onNativeAad(byte[] aad, String suffix) {

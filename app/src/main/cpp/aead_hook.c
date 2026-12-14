@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <stdatomic.h>
 #include <android/log.h>
 
 #define LOG_TAG "xr40_aeadhook"
@@ -104,16 +106,26 @@ static int verify_fingerprint(uintptr_t hook) {
 /* trampoline 回调：key_ptr 指向 32B key；iv_ptr 指向 24B IV。
  * 解引用前做基本合法性检查（非空、落在可映射区——这里只查非空，
  * 真机若遇坏指针由 SIGSEGV 保护；target 是研究环境）。 */
+/* 命中计数：本回调无状态、无去重、无 arm/disarm，每次进 0xf33d4 必
+ * 交付一次——「一组齐一组缺交替」不可能是 native 漏命中（根因是
+ * executeSealed 双重载委托嵌套，见 AeadKeySink 帧栈注释）。计数+tid+rc
+ * 日志留作真机判据：hit seq 与 Java 组数对齐、rc=0 即交付成功，
+ * 缺组只能出在 Java 建组/落盘/上传侧。只报计数，不报钥匙内容。 */
+static atomic_int g_hit_seq = 0;
+
 void aead_hook_on_hit(uintptr_t key_ptr, uintptr_t iv_ptr) {
+    int seq = atomic_fetch_add(&g_hit_seq, 1) + 1;
+    long tid = (long)syscall(SYS_gettid);
     if (!g_jvm || !g_sink_cls) {
-        LOGE("JNI not ready (jvm=%p cls=%p)", (void*)g_jvm, (void*)g_sink_cls);
+        LOGE("hit #%d tid=%ld JNI not ready (jvm=%p cls=%p)",
+             seq, tid, (void*)g_jvm, (void*)g_sink_cls);
         return;
     }
-    if (!key_ptr) { LOGE("null key_ptr"); return; }
+    if (!key_ptr) { LOGE("hit #%d tid=%ld null key_ptr", seq, tid); return; }
     const uint8_t *key = (const uint8_t *)key_ptr;
     const uint8_t *iv  = iv_ptr ? (const uint8_t *)iv_ptr : NULL;
-    /* 只报长度，不报内容（密钥卫生） */
-    jni_deliver_key(key, iv);
+    int rc = jni_deliver_key(key, iv);
+    LOGI("hit #%d tid=%ld deliver rc=%d", seq, tid, rc);
 }
 
 /* 对照 dump：验收反向印证 +0x18 == 0xf33d4 栈参。
@@ -166,8 +178,24 @@ int aead_hook_install(void) {
     if (mprotect((void*)page, (size_t)ps, PROT_READ|PROT_WRITE|PROT_EXEC) != 0) {
         LOGE("mprotect RWX failed"); return -3;
     }
-    memcpy((void*)g_hook_addr, patch, 16);
-    __builtin___clear_cache((char*)g_hook_addr, (char*)(g_hook_addr + 16));
+    /* patch 窗口：先写 literal quad（此时入口仍是原指令，quad 位于
+     * 原指令 3/4 处——写它会踩原指令！故顺序必须是：先单次 8B 写
+     * LDR+BR（对齐 8B store 单拷贝原子，入口要么原样要么完整跳转），
+     * quad 必须在此之前就位……两者矛盾，16B patch 无全原子序。
+     * 现实约束：安装点在 QuickJSContext 类加载卡点/周期重试，XR 线程
+     * 尚未跑 executeSealed 的概率最高；窗口仅安装瞬间、且只影响并发
+     * 恰进 0xf33d4 的线程（崩溃而非缺钥匙），与交替现象无关。
+     * 取窗口最小序：quad 先写 + barrier + 8B 原子写 LDR/BR，
+     * 把「LDR 已生效但 quad 未就位」的必崩窗口压到零，
+     * 只剩「quad 踩原指令 3/4、线程恰执行到 0xf33dc」的极小窗口。 */
+    memcpy((void*)(g_hook_addr + 8), &patch[2], 8);
+    __builtin___clear_cache((char*)(g_hook_addr + 8),
+                            (char*)(g_hook_addr + 16));
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint64_t head;
+    memcpy(&head, patch, 8);
+    __atomic_store_n((uint64_t*)g_hook_addr, head, __ATOMIC_SEQ_CST);
+    __builtin___clear_cache((char*)g_hook_addr, (char*)(g_hook_addr + 8));
     if (mprotect((void*)page, (size_t)ps, PROT_READ|PROT_EXEC) != 0)
         LOGE("mprotect restore RX failed (page left RWX)");
 

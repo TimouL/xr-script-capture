@@ -35,8 +35,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  *   encKey 已证伪不是解密钥匙（验签 0/14），落盘改名 enckey_ 不进验签候选；
  *   真钥匙 aead_key（0xf33d4 入口栈指针解引用 32B，研究记录 §12）
  *   只在 native，接入落点见 AeadKeySink（线路2）。
- * - executeSealed before 按线程武装组后缀、after 解除，native 同线程命中
+ * - executeSealed before 按线程压武装帧、after 弹帧，native 同线程命中
  *   调 AeadKeySink.onAeadKey(key) 即与本组 cipher/iv/params 同后缀落盘。
+ *   2 重载委托嵌套时只建内层 native 组（外层延迟落盘、被取代则不落），
+ *   修一组齐一组缺钥匙交替（根因见 AeadKeySink 帧栈注释）。
  * AAD 由 params 重建（21:41 同轮实证与 native 原文逐字节一致）。
  */
 public class HookEntry4 implements IXposedHookLoadPackage {
@@ -220,67 +222,67 @@ public class HookEntry4 implements IXposedHookLoadPackage {
             try {
                 XposedBridge.hookMethod(m, new XC_MethodHook() {
                     @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        // 先压帧再决策：守门关/异常也压 inert 帧，after 弹栈
+                        // 恒配平，不误弹外层武装（旧单槽 disarm 有此洞）。
+                        AeadKeySink.Frame outer = AeadKeySink.peekFrame();
+                        int depth = AeadKeySink.depth();
+                        AeadKeySink.Frame frame = new AeadKeySink.Frame();
+                        AeadKeySink.pushFrame(frame);
                         try {
-                            long total = 0;
-                            for (Object a : p.args) {
-                                if (a instanceof byte[]) total += ((byte[]) a).length;
-                                else if (a instanceof String) total += ((String) a).length() * 2L;
-                            }
-                            if (!enabled(total)) return;
-                            long ts = System.currentTimeMillis();
-                            int tid = Process.myTid();
-                            long group = nextGroup();
-                            String suffix = "_" + group + "_" + tid + "_" + ts;
-                            AeadKeySink.arm(suffix);
                             List<String> strs = new ArrayList<>();
                             List<byte[]> blobs = new ArrayList<>();
-                            long bytes = 0;
-                            long cipherLen = -1;
-                            long ivLen = -1;
+                            long total = 0;
                             for (Object a : p.args) {
-                                if (a instanceof String) strs.add((String) a);
-                                else if (a instanceof byte[]) blobs.add((byte[]) a);
+                                if (a instanceof String) {
+                                    strs.add((String) a);
+                                    total += ((String) a).length() * 2L;
+                                } else if (a instanceof byte[]) {
+                                    blobs.add((byte[]) a);
+                                    total += ((byte[]) a).length;
+                                }
                             }
-                            // 签名审计（registerNatives 还原表+jadx）：executeSealed
-                            // (J,I,5×String,[B,[B)，末两参依次 cipher、iv。
-                            // 按位置取，不按长度猜（C2）；形状不符才回退长度并记日志。
                             if (blobs.size() == 2) {
-                                save("jfull_cipher" + suffix + ".bin", blobs.get(0));
-                                save("aead_iv" + suffix + ".bin", blobs.get(1));
-                                cipherLen = blobs.get(0).length;
-                                ivLen = blobs.get(1).length;
-                                bytes += blobs.get(0).length + blobs.get(1).length;
-                                if (blobs.get(1).length != 24) {
-                                    XposedBridge.log("xr40 iv len=" + blobs.get(1).length
-                                            + " (expect 24, kept by position)");
-                                }
-                            } else {
-                                XposedBridge.log("xr40 executeSealed byte[] count="
-                                        + blobs.size() + " (expect 2, fallback by length)");
-                                int cipherIdx = 0;
-                                int ivIdx = 0;
-                                for (byte[] b : blobs) {
-                                    String tag = b.length == 24
-                                            ? "aead_iv" + (ivIdx++ == 0 ? "" : String.valueOf(ivIdx))
-                                            : "jfull_cipher" + (cipherIdx++ == 0 ? "" : String.valueOf(cipherIdx));
-                                    save(tag + suffix + ".bin", b);
-                                    bytes += b.length;
-                                }
+                                frame.cipherRef = blobs.get(0);
+                                frame.ivRef = blobs.get(1);
                             }
-                            if (strs.size() != 5) {
-                                XposedBridge.log("xr40 params strings=" + strs.size()
-                                        + " (expect 5 for AAD rebuild)");
+                            if (!enabled(total)) {
+                                XposedBridge.log("xr40 executeSealed inert depth=" + depth
+                                        + " strs=" + strs.size() + " gate off pid="
+                                        + Process.myPid() + " tid=" + Process.myTid());
+                                return;
                             }
-                            byte[] params = String.join("\n", strs).getBytes("UTF-8");
-                            save("params" + suffix + ".txt", params);
-                            bytes += params.length;
-                            hits.incrementAndGet();
-                            // v2.0.60：组记录带每件大小，主界面聚合行逐件显示。
-                            CaptureStore.noteXr40Capture("group" + suffix
-                                    + " cipher=" + cipherLen + " iv=" + ivLen
-                                    + " params=" + params.length, bytes);
-                            reportState();
-                            Uploader.maybeUpload(appCtx);
+                            long ts = System.currentTimeMillis();
+                            int tid = Process.myTid();
+                            frame.suffix = "_" + nextGroup() + "_" + tid + "_" + ts;
+                            frame.strs = strs;
+                            // 拷贝暂存：外层组延迟到 after 落盘，防 native
+                            // 执行期原地改 cipher byte[]。
+                            frame.blobs = new ArrayList<>();
+                            for (byte[] b : blobs) frame.blobs.add(b.clone());
+                            // 委托判重：内层与外层 cipher/iv 同一引用 =
+                            // 外层 Java 重载委托内层 native 重载，同一次
+                            // 执行只建内层组（5 String），外层组不落盘。
+                            // 旧单槽 arm 下两组都建、钥匙只落内层组，
+                            // 即一组齐一组缺交替的根因（见 AeadKeySink）。
+                            boolean delegation = outer != null
+                                    && outer.suffix != null && !outer.superseded
+                                    && frame.cipherRef != null
+                                    && outer.cipherRef == frame.cipherRef
+                                    && outer.ivRef == frame.ivRef;
+                            XposedBridge.log("xr40 executeSealed depth=" + depth
+                                    + " strs=" + strs.size() + " blobs=" + blobs.size()
+                                    + " delegation=" + delegation
+                                    + " suffix=" + frame.suffix
+                                    + " pid=" + Process.myPid() + " tid=" + tid);
+                            if (depth > 0) {
+                                // 内层（委托的 native 组或真重入）立即落盘；
+                                // 落盘成功后才取代外层，失败外层仍兜底。
+                                saveGroup(frame);
+                                frame.saved = true;
+                                if (delegation) outer.superseded = true;
+                            }
+                            // depth==0 外层组延迟到 after 落盘：若期间内层
+                            // 委托组取代之，外层不落盘，只出一组。
                         } catch (Throwable t) {
                             crashes.incrementAndGet();
                             XposedBridge.log("xr40 executeSealed: "
@@ -288,7 +290,18 @@ public class HookEntry4 implements IXposedHookLoadPackage {
                         }
                     }
                     @Override protected void afterHookedMethod(MethodHookParam p) {
-                        AeadKeySink.disarm();
+                        AeadKeySink.Frame frame = AeadKeySink.popFrame();
+                        if (frame == null || frame.suffix == null
+                                || frame.saved || frame.superseded
+                                || frame.strs == null || frame.blobs == null) return;
+                        try {
+                            saveGroup(frame);
+                            frame.saved = true;
+                        } catch (Throwable t) {
+                            crashes.incrementAndGet();
+                            XposedBridge.log("xr40 executeSealed after save: "
+                                    + t.getClass().getSimpleName() + ": " + t);
+                        }
                     }
                 });
                 n++;
@@ -298,6 +311,56 @@ public class HookEntry4 implements IXposedHookLoadPackage {
             }
         }
         if (n > 0) installedExecute = true;
+    }
+
+    /** 落一组 cipher/iv/params 并记账（内层 before 或外层 after 调用）。 */
+    private void saveGroup(AeadKeySink.Frame frame) throws Exception {
+        String suffix = frame.suffix;
+        List<String> strs = frame.strs;
+        List<byte[]> blobs = frame.blobs;
+        long bytes = 0;
+        long cipherLen = -1;
+        long ivLen = -1;
+        // 签名审计（registerNatives 还原表+jadx）：executeSealed
+        // (J,I,5xString,[B,[B)，末两参依次 cipher、iv。
+        // 按位置取，不按长度猜（C2）；形状不符才回退长度并记日志。
+        if (blobs.size() == 2) {
+            save("jfull_cipher" + suffix + ".bin", blobs.get(0));
+            save("aead_iv" + suffix + ".bin", blobs.get(1));
+            cipherLen = blobs.get(0).length;
+            ivLen = blobs.get(1).length;
+            bytes += blobs.get(0).length + blobs.get(1).length;
+            if (blobs.get(1).length != 24) {
+                XposedBridge.log("xr40 iv len=" + blobs.get(1).length
+                        + " (expect 24, kept by position)");
+            }
+        } else {
+            XposedBridge.log("xr40 executeSealed byte[] count="
+                    + blobs.size() + " (expect 2, fallback by length)");
+            int cipherIdx = 0;
+            int ivIdx = 0;
+            for (byte[] b : blobs) {
+                String tag = b.length == 24
+                        ? "aead_iv" + (ivIdx++ == 0 ? "" : String.valueOf(ivIdx))
+                        : "jfull_cipher" + (cipherIdx++ == 0 ? "" : String.valueOf(cipherIdx));
+                save(tag + suffix + ".bin", b);
+                bytes += b.length;
+            }
+        }
+        if (strs.size() != 5) {
+            XposedBridge.log("xr40 params strings=" + strs.size()
+                    + " (expect 5 for AAD rebuild)");
+        }
+        byte[] params = String.join("\n", strs).getBytes("UTF-8");
+        save("params" + suffix + ".txt", params);
+        bytes += params.length;
+        hits.incrementAndGet();
+        // v2.0.60：组记录带每件大小，主界面聚合行逐件显示。
+        CaptureStore.noteXr40Capture("group" + suffix
+                + " cipher=" + cipherLen + " iv=" + ivLen
+                + " params=" + params.length, bytes);
+        reportState();
+        Uploader.maybeUpload(appCtx);
     }
 
     private void hookHandshake(Class<?> clazz) {
@@ -377,7 +440,8 @@ public class HookEntry4 implements IXposedHookLoadPackage {
                         for (int attempt = 1; attempt <= 4 && n == 0; attempt++) {
                             java.util.List<TaskTrigger.Task> tasks =
                                     TaskTrigger.loadTasks(ctx);
-                            n = TaskTrigger.sendForce(ctx, TaskTrigger.allIds(tasks));
+                            n = TaskTrigger.sendForce(ctx, TaskTrigger.allIds(tasks),
+                                    TriggerLog.KIND_HANDSHAKE_AUTO);
                             if (n == 0 && attempt < 4) Thread.sleep(15000);
                         }
                         XposedBridge.log("xr40 auto trigger after handshake, tasks=" + n);
