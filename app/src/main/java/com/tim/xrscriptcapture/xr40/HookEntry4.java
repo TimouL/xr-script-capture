@@ -463,7 +463,7 @@ public class HookEntry4 implements IXposedHookLoadPackage {
     }
 
     /** tmp 写完 rename：上传方永远只看到完整文件。AeadKeySink 共用。 */
-    static void saveAtomic(String name, byte[] data) throws Exception {
+    public static void saveAtomic(String name, byte[] data) throws Exception {
         File dir = outDir();
         File tmp = new File(dir, name + ".tmp-" + Process.myPid()
                 + "-" + Thread.currentThread().getId());

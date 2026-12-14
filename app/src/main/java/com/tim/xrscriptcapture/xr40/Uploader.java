@@ -123,7 +123,18 @@ public class Uploader {
             if (manual) return "上传失败：" + err + "，文件已保留";
             return err.startsWith("HTTP 4") && !err.startsWith("HTTP 429") ? null : "retry";
         }
-        for (File f : files) f.delete();
+        for (File f : files) {
+            // sealed 备份对上传成功写标记，原件保留不重传。
+            if (f.getName().endsWith(".cipher")) {
+                String base = f.getName().substring(
+                        0, f.getName().length() - ".cipher".length());
+                try {
+                    Files.write(new File(sealedDir(), base + ".emitted").toPath(),
+                            "sealed-upload".getBytes("UTF-8"));
+                } catch (Exception ignored) { }
+            }
+            f.delete();
+        }
         for (File batch : batches) batch.delete();
         syncGroupNames(base);
         return manual ? "上传成功：" + files.size() + " 个文件" : null;
@@ -194,7 +205,14 @@ public class Uploader {
     }
 
     private static boolean isUploadable(String n) {
-        return (n.endsWith(".bin") || n.endsWith(".txt")) && !n.contains(".tmp");
+        return (n.endsWith(".bin") || n.endsWith(".txt")
+                || n.endsWith(".cipher") || n.endsWith(".json"))
+                && !n.contains(".tmp");
+    }
+
+    /** sealed 备份目录（与 XR40Capture 同级，CaptureStore.DIR/sealed）。 */
+    private static File sealedDir() {
+        return new File(Paths.base().getParentFile(), "XRScriptCapture/sealed");
     }
 
     /** data 里的完整文件 rename 进 queue 新批 + 已有旧批，一起上传。 */
@@ -204,13 +222,40 @@ public class Uploader {
         File[] old = queue.listFiles(f -> f.isDirectory() && f.getName().startsWith("batch-"));
         if (old != null) batches.addAll(Arrays.asList(old));
         File[] fs = Paths.dataDir().listFiles((d, n) -> isUploadable(n));
-        if (fs != null && fs.length > 0) {
+        // v2.0.70：共享模块 sealed 备份纳入上传兜底——还没合成四件套组
+        // （无 .emitted 标记，如 hostId 缺失）的 .cipher+.json 拷贝进批，
+        // 面板支持该格式拼 AAD；原件保留，上传成功后写标记防重传。
+        List<File> sealedPairs = new ArrayList<>();
+        File[] sealed = sealedDir().listFiles((d, n) -> n.endsWith(".cipher"));
+        if (sealed != null) {
+            for (File c : sealed) {
+                String base = c.getName().substring(
+                        0, c.getName().length() - ".cipher".length());
+                File side = new File(sealedDir(), base + ".json");
+                if (!new File(sealedDir(), base + ".emitted").exists()
+                        && side.exists()) {
+                    sealedPairs.add(c);
+                    sealedPairs.add(side);
+                }
+            }
+        }
+        if ((fs != null && fs.length > 0) || !sealedPairs.isEmpty()) {
             File batch = new File(queue, "batch-" + System.currentTimeMillis()
                     + "-" + Process.myPid());
             if (batch.mkdirs() || batch.exists()) {
                 int moved = 0;
-                for (File f : fs) {
-                    if (f.renameTo(new File(batch, f.getName()))) moved++;
+                if (fs != null) {
+                    for (File f : fs) {
+                        if (f.renameTo(new File(batch, f.getName()))) moved++;
+                    }
+                }
+                for (File f : sealedPairs) {
+                    try {
+                        Files.copy(f.toPath(), new File(batch, f.getName()).toPath());
+                        moved++;
+                    } catch (Exception e) {
+                        android.util.Log.e("xr40", "sealed copy: " + f.getName());
+                    }
                 }
                 if (moved > 0) batches.add(batch);
                 else batch.delete();

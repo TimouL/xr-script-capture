@@ -679,7 +679,9 @@ public final class CaptureStore {
                                               String reason, String taskId, String taskRevision,
                                               String sessionId, int cipherLen, int ivLen) {
         StringBuilder name = new StringBuilder();
-        name.append(module == null ? "" : module);
+        // v2.0.70：共享模块记录归 XR脚本分类（旧版 kind=trigger
+        // 堆在 trigger 里看不见，GameTask 等被滤在面板外）。
+        name.append("共享模块 ").append(module == null ? "" : module);
         name.append(" kind=").append(kind == null ? "?" : kind);
         if (reason != null) {
             name.append(" reason=").append(reason.length() > 200
@@ -702,7 +704,7 @@ public final class CaptureStore {
         if (ivLen >= 0) {
             name.append(" iv=").append(ivLen).append("B");
         }
-        noteSealedEvent(hookLabel, name.toString());
+        noteSealedEvent(hookLabel, name.toString(), "xrs");
     }
 
     /** r86.w 预取结果记一行（v2.0.37）：wc4 的 code/msg/symbolicCode。 */
@@ -859,12 +861,23 @@ public final class CaptureStore {
 
     /** 存一份密封密文备份（v2.0.38）：sealed/ 目录下
      * <模块>-<revision前8>.cipher（密文本身）+ 同名 .json（taskId /
-     * taskRevision / sessionId / iv 长度与 base64 / bytecodeFormatId / 保存时间）。
-     * 每版只存一次（文件已存在即跳过）；不触发上传；只记一条 trigger 行。
-     * 密文需配合 sealed/keys/ 里的会话密钥 + tools/DecryptSealed.java
-     * 离线解密。 */
+     * taskRevision / sessionId / hostId / schemaVersion / iv 长度与
+     * base64 / bytecodeFormatId / 保存时间）。每版只存一次。
+     *
+     * v2.0.70 共享模块进面板解密链路：getSealedModule 的 payload 与
+     * executeSealed 同构（dex 实证构造顺序 schemaVersion/sessionId/
+     * hostId/taskId/taskRevision/bytecodeFormatId/iv/ciphertext），
+     * AAD 五串就是 sessionId/hostId/taskId/taskRevision/
+     * bytecodeFormatId。旧版只存 sealed/ 本地备份、不触发上传，
+     * GameTask 等共享模块被滤在面板外。现合成一组四件套
+     * （jfull_cipher/aead_iv/params）进 XR40Capture/data 走现有
+     * 上传+配组+借钥匙链路，面板验签解密入库；sealed 备份与
+     * .cipher+.json 上传格式面板侧也已支持（兜底）。
+     * 每版只合成一次（sealed/<base>.emitted 标记），旧备份下次
+     * 触发时凭 live payload 回填合成。index 归 xrs（XR脚本分类）。 */
     public static void saveSealedCipher(String module, String taskId, String taskRevision,
-                                        String sessionId, byte[] cipher, byte[] iv,
+                                        String sessionId, String hostId, int schemaVersion,
+                                        byte[] cipher, byte[] iv,
                                         String bytecodeFormatId) {
         if (cipher == null || cipher.length == 0 || !isWithinWindow()) {
             return;
@@ -875,40 +888,49 @@ public final class CaptureStore {
         File dir = new File(DIR, "sealed");
         File cipherFile = new File(dir, base + ".cipher");
         File jsonFile = new File(dir, base + ".json");
-        byte[] indexBytes;
-        byte[] jsonBytes;
+        File emittedFile = new File(dir, base + ".emitted");
+        boolean firstSave = !cipherFile.exists();
+        boolean needEmit = !emittedFile.exists();
+        if (!firstSave && !needEmit) {
+            return; // 该版已存过且已纳入上传
+        }
+        byte[] indexBytes = null;
+        byte[] jsonBytes = null;
         synchronized (CaptureStore.class) {
             try {
-                if (cipherFile.exists()) {
-                    return; // 该版已存过
-                }
-                if (!hasCapacity(cipher.length + (iv == null ? 0 : iv.length) + 2048)) {
+                if (!hasCapacity(cipher.length + (iv == null ? 0 : iv.length) + 4096)) {
                     onCapacityHit();
                     return;
                 }
-                StringBuilder js = new StringBuilder();
-                js.append("{\"module\":\"").append(esc(module == null ? "" : module)).append("\"");
-                js.append(",\"taskId\":\"").append(esc(taskId == null ? "" : taskId)).append("\"");
-                js.append(",\"taskRevision\":\"").append(esc(taskRevision == null ? "" : taskRevision)).append("\"");
-                js.append(",\"sessionId\":\"").append(esc(sessionId == null ? "" : sessionId)).append("\"");
-                js.append(",\"cipherLen\":").append(cipher.length);
-                js.append(",\"ivLen\":").append(iv == null ? 0 : iv.length);
-                // IV 不是秘密（GCM 的公开参数），存 base64 供离线解密用；
-                // 密钥绝不进 sidecar，只存 sealed/keys/。
-                if (iv != null && iv.length > 0) {
-                    js.append(",\"ivB64\":\"").append(
-                            android.util.Base64.encodeToString(iv,
-                                    android.util.Base64.NO_WRAP)).append("\"");
+                if (firstSave) {
+                    StringBuilder js = new StringBuilder();
+                    js.append("{\"module\":\"").append(esc(module == null ? "" : module)).append("\"");
+                    js.append(",\"taskId\":\"").append(esc(taskId == null ? "" : taskId)).append("\"");
+                    js.append(",\"taskRevision\":\"").append(esc(taskRevision == null ? "" : taskRevision)).append("\"");
+                    js.append(",\"sessionId\":\"").append(esc(sessionId == null ? "" : sessionId)).append("\"");
+                    js.append(",\"hostId\":\"").append(esc(hostId == null ? "" : hostId)).append("\"");
+                    js.append(",\"schemaVersion\":").append(schemaVersion);
+                    js.append(",\"cipherLen\":").append(cipher.length);
+                    js.append(",\"ivLen\":").append(iv == null ? 0 : iv.length);
+                    // IV 不是秘密（公开参数），存 base64 供离线解密用；
+                    // 密钥绝不进 sidecar，只存 sealed/keys/。
+                    if (iv != null && iv.length > 0) {
+                        js.append(",\"ivB64\":\"").append(
+                                android.util.Base64.encodeToString(iv,
+                                        android.util.Base64.NO_WRAP)).append("\"");
+                    }
+                    js.append(",\"bytecodeFormatId\":\"").append(esc(bytecodeFormatId == null ? "" : bytecodeFormatId)).append("\"");
+                    js.append(",\"savedAt\":").append(System.currentTimeMillis());
+                    js.append("}");
+                    jsonBytes = js.toString().getBytes(StandardCharsets.UTF_8);
                 }
-                js.append(",\"bytecodeFormatId\":\"").append(esc(bytecodeFormatId == null ? "" : bytecodeFormatId)).append("\"");
-                js.append(",\"savedAt\":").append(System.currentTimeMillis());
-                js.append("}");
-                jsonBytes = js.toString().getBytes(StandardCharsets.UTF_8);
-                String name = (module == null ? "" : module) + " cipher " + cipher.length
-                        + "B rev=" + shortRev + " saved";
+                String name = "共享模块 " + (module == null ? "" : module)
+                        + " cipher " + cipher.length + "B rev=" + shortRev
+                        + (firstSave ? " saved" : " 回填纳入上传");
                 indexBytes = buildIndexLineBytes("sealed-cipher", name, cipher.length,
-                        "", "trigger", "sealed/" + base + ".cipher");
-                dirBytes += cipher.length + jsonBytes.length + indexBytes.length;
+                        "", "xrs", "sealed/" + base + ".cipher");
+                dirBytes += cipher.length + (jsonBytes == null ? 0 : jsonBytes.length)
+                        + indexBytes.length;
                 capacityWarned = false;
             } catch (Throwable t) {
                 HookEntry.log("saveSealedCipher failed: " + t);
@@ -918,8 +940,50 @@ public final class CaptureStore {
         if (!dir.exists()) {
             dir.mkdirs();
         }
-        enqueueWrite(cipherFile, cipher, indexBytes);
-        enqueueWrite(jsonFile, jsonBytes, null);
+        if (firstSave) {
+            enqueueWrite(cipherFile, cipher, indexBytes);
+            enqueueWrite(jsonFile, jsonBytes, null);
+        } else {
+            enqueueWrite(null, null, indexBytes);
+        }
+        if (needEmit) {
+            emitSealedModuleGroup(module, base, emittedFile, sessionId, hostId,
+                    taskId, taskRevision, bytecodeFormatId, cipher, iv);
+        }
+    }
+
+    /** 合成共享模块四件套组进 XR40Capture/data 并触发上传。
+     * params 五串顺序与 executeSealed 实参一致；任一字段缺失不合成
+     * （AAD 拼不全，面板 TAG 必失败），留标记缺失下次触发重试。 */
+    private static void emitSealedModuleGroup(String module, String base, File emittedFile,
+                                              String sessionId, String hostId, String taskId,
+                                              String taskRevision, String bytecodeFormatId,
+                                              byte[] cipher, byte[] iv) {
+        try {
+            if (sessionId == null || hostId == null || taskId == null
+                    || taskRevision == null || bytecodeFormatId == null
+                    || iv == null || iv.length == 0) {
+                HookEntry.log("sealed module emit skipped (missing AAD field): " + module);
+                return;
+            }
+            long ts = System.currentTimeMillis();
+            String suffix = "_" + ts + "_" + android.os.Process.myTid() + "_" + ts;
+            String params = sessionId + "\n" + hostId + "\n" + taskId + "\n"
+                    + taskRevision + "\n" + bytecodeFormatId;
+            com.tim.xrscriptcapture.xr40.HookEntry4.saveAtomic(
+                    "jfull_cipher" + suffix + ".bin", cipher);
+            com.tim.xrscriptcapture.xr40.HookEntry4.saveAtomic(
+                    "aead_iv" + suffix + ".bin", iv);
+            com.tim.xrscriptcapture.xr40.HookEntry4.saveAtomic(
+                    "params" + suffix + ".txt",
+                    params.getBytes(StandardCharsets.UTF_8));
+            // 标记最后写：合成中途失败下次触发重合成，不丢模块。
+            enqueueWrite(emittedFile, suffix.getBytes(StandardCharsets.UTF_8), null);
+            HookEntry.log("sealed module group emitted: " + module + suffix);
+            com.tim.xrscriptcapture.xr40.Uploader.maybeUpload(null);
+        } catch (Throwable t) {
+            HookEntry.log("sealed module emit failed: " + module + " " + t);
+        }
     }
 
     /** 存一份密封会话密钥备份（v2.0.38）：sealed/keys/<sessionId>.key。

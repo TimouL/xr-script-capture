@@ -693,6 +693,16 @@ public class CaptureIndexDb extends SQLiteOpenHelper {
                 kind = "xrs";
                 name = humanXr40Name(name);
             }
+            // v2.0.70：共享模块（getSealedModule/sealed-cipher）旧记录
+            // kind=trigger，导入侧统一归 XR脚本，不等新模块重启。
+            boolean sealedModule = "sealed-cipher".equals(hook)
+                    || (hook != null && hook.endsWith(".getSealedModule"));
+            if (sealedModule) {
+                kind = "xrs";
+                if (name != null && !name.startsWith("共享模块")) {
+                    name = "共享模块 " + name;
+                }
+            }
             // v2.0.59：file 空是 index-only 记录（四件套/trigger 等，信息全在
             // name 里），不能整行丢弃——合成主键入库，查询时还原为空，
             // 点击走详情查看（MainActivity 已有 file 空分支）。
@@ -702,7 +712,7 @@ public class CaptureIndexDb extends SQLiteOpenHelper {
             }
             // v2.0：index 里有 tags 就直接读；老 index 没有时按同一规则现场推断。
             // 四件套旧 tags 里是 trigger，归类后重算。
-            String[] tags = xr40 ? null : extractTagsField(line);
+            String[] tags = (xr40 || sealedModule) ? null : extractTagsField(line);
             if (tags == null || tags.length == 0) {
                 tags = CaptureStore.tagsFor(hook, name, kind);
             }

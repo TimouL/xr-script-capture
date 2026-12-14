@@ -1107,6 +1107,8 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             String taskId = null;
             String taskRev = null;
             String sessionId = null;
+            String hostId = null;
+            int schemaVersion = -1;
             String formatId = null;
             byte[] cipher = null;
             byte[] iv = null;
@@ -1131,6 +1133,19 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                     formatId = t instanceof String ? (String) t : null;
                 } catch (Throwable ignored) {
                 }
+                // v2.0.70：hostId 是 AAD 五串第二串（旧版没读，
+                // 共享模块拼不出 AAD 被滤在面板外）；schemaVersion
+                // 一并存 sidecar。payload 构造顺序 dex 实证。
+                try {
+                    Object t = findField(payload.getClass(), "hostId").get(payload);
+                    hostId = t instanceof String ? (String) t : null;
+                } catch (Throwable ignored) {
+                }
+                try {
+                    Object t = findField(payload.getClass(), "schemaVersion").get(payload);
+                    schemaVersion = t instanceof Number ? ((Number) t).intValue() : -1;
+                } catch (Throwable ignored) {
+                }
                 try {
                     Object c = findField(payload.getClass(), "ciphertext").get(payload);
                     cipher = c instanceof byte[] ? (byte[]) c : null;
@@ -1151,7 +1166,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             }
             // 只读备份：每版存一次密文（只受 sealed 点守门）。
             CaptureStore.saveSealedCipher(module, taskId, taskRev, sessionId,
-                    cipher, iv, formatId);
+                    hostId, schemaVersion, cipher, iv, formatId);
             return null;
         } catch (Throwable ignored) {
             return null;
