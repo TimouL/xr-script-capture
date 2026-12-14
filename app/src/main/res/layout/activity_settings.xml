@@ -928,6 +928,13 @@
                     android:inputType="textUri"
                     android:textSize="15sp" />
 
+                <Button
+                    android:id="@+id/xr40_upload_now"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="立即上传待上传文件" />
+
                 <TextView
                     android:id="@+id/xr40_stat"
                     android:layout_width="match_parent"

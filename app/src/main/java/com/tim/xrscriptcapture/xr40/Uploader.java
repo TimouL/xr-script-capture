@@ -55,9 +55,25 @@ public class Uploader {
         }, 2, TimeUnit.SECONDS);
     }
 
+    public interface Callback { void onDone(String msg); }
+
+    /** 手动触发上传（设置页按钮）：不受自动上传开关/仅Wi-Fi限制，立即传待上传队列。 */
+    public static void uploadNow(Context ctx, Callback cb) {
+        if (ctx != null) appCtx = ctx.getApplicationContext();
+        EXEC.execute(() -> {
+            String msg;
+            try {
+                msg = tryUpload(true);
+            } catch (Exception e) {
+                msg = "上传失败：" + e.getClass().getSimpleName();
+            }
+            if (cb != null) cb.onDone(msg);
+        });
+    }
+
     private static void uploadOnceWithRetry() {
         for (int attempt = 1; attempt <= 3; attempt++) {
-            if (tryUpload()) return;
+            if (tryUpload(false) == null) return;
             if (attempt < 3) {
                 try { Thread.sleep(attempt * 5000L); } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
@@ -67,20 +83,20 @@ public class Uploader {
         }
     }
 
-    /** 返回 true=无需再试（已传/没东西/配置关）；false=可重试失败。 */
-    private static boolean tryUpload() {
+    /** 自动：null=无需再试，非null=可重试失败。手动：返回结果文案。 */
+    private static String tryUpload(boolean manual) {
         Context ctx = appCtx;
-        if (ctx == null) return true;
+        if (ctx == null) return manual ? "上传失败：无上下文" : null;
         Config cfg = Config.load();
-        if (!cfg.autoUpload) return true;
+        if (!manual && !cfg.autoUpload) return null;
         String base = cfg.server == null ? "" : cfg.server.trim();
-        if (base.isEmpty()) return true;
+        if (base.isEmpty()) return manual ? "未填服务地址，未上传" : null;
         while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
         if (!base.startsWith("http://") && !base.startsWith("https://")) {
             android.util.Log.e("xr40", "upload: server url invalid");
-            return true;
+            return manual ? "服务地址格式不对，未上传" : null;
         }
-        if (cfg.wifiOnly && !onWifi(ctx)) return true; // 留文件，等 Wi-Fi 时下次触发
+        if (!manual && cfg.wifiOnly && !onWifi(ctx)) return null; // 留文件，等 Wi-Fi 时下次触发
 
         List<File> batches = collectBatches();
         List<File> files = new ArrayList<>();
@@ -90,7 +106,7 @@ public class Uploader {
         }
         if (files.isEmpty()) {
             for (File batch : batches) batch.delete();
-            return true;
+            return manual ? "没有待上传文件" : null;
         }
         files.sort(Comparator.comparing(File::getName));
         String source = Process.myUid() / 100000 == 0 ? "main" : "clone";
@@ -121,13 +137,13 @@ public class Uploader {
             if (code >= 200 && code < 300) {
                 for (File f : files) f.delete();
                 for (File batch : batches) batch.delete();
-                return true;
+                return manual ? "上传成功：" + files.size() + " 个文件" : null;
             }
             android.util.Log.e("xr40", "upload HTTP " + code + ", keep " + files.size() + " files");
-            return code < 500 && code != 429 ? true : false;
+            return manual ? "上传失败：服务返回 HTTP " + code + "，文件已保留" : (code < 500 && code != 429 ? null : "retry");
         } catch (Exception e) {
             android.util.Log.e("xr40", "upload: " + e.getClass().getSimpleName() + ": " + e);
-            return false;
+            return manual ? "上传失败：" + e.getClass().getSimpleName() + "，文件已保留" : "retry";
         } finally {
             if (c != null) c.disconnect();
         }

@@ -23,6 +23,7 @@ import android.widget.Toast;
 
 import com.tim.xrscriptcapture.xr40.Config;
 import com.tim.xrscriptcapture.xr40.Paths;
+import com.tim.xrscriptcapture.xr40.Uploader;
 
 /** 设置页（v2.0.8）：Hook 配置成分层配置页——大类分组（平铺，不是卡片）
  * 下面展开 hook 点，每点一行开关 +
@@ -624,6 +625,32 @@ public class SettingsActivity extends Activity {
                 return false;
             }
         });
+        final android.widget.Button uploadNow = findViewById(R.id.xr40_upload_now);
+        if (uploadNow != null) {
+            uploadNow.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    saveXr40Server();
+                    uploadNow.setEnabled(false);
+                    uploadNow.setText("上传中…");
+                    Uploader.uploadNow(SettingsActivity.this, new Uploader.Callback() {
+                        @Override
+                        public void onDone(final String msg) {
+                            runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    uploadNow.setEnabled(true);
+                                    uploadNow.setText("立即上传待上传文件");
+                                    Toast.makeText(SettingsActivity.this, msg,
+                                            Toast.LENGTH_LONG).show();
+                                    refreshXr40StatAsync();
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+        }
         refreshXr40StatAsync();
     }
 
