@@ -103,8 +103,10 @@ public class MainActivity extends Activity {
     private final Set<String> expandedSessions = new HashSet<>();
     /** 见过的会话 id：新出现的最新会话默认展开，加载更多带出的旧会话默认折叠。 */
     private final Set<String> seenSessions = new HashSet<>();
-    /** XR脚本分类统计（已加载口径）：会话钥匙数 / 脚本组数，状态条用。 */
+    /** XR脚本分类统计（已加载口径）：有钥匙会话数 / 无钥匙会话数 /
+     * 脚本组数，状态条用。没抓到钥匙的会话不能算进「几把钥匙」。 */
     private int xrSessionCount;
+    private int xrNoKeySessionCount;
     private int xrGroupCount;
 
     private EntryListAdapter adapter;
@@ -358,6 +360,7 @@ public class MainActivity extends Activity {
     private void rebuildDisplayRows() {
         displayRows.clear();
         xrSessionCount = 0;
+        xrNoKeySessionCount = 0;
         xrGroupCount = 0;
         // 搜索时同组另一件可能被滤掉，聚合会误报缺件：搜索态不聚合，
         // 每件单独一行、只标自己是什么，不下缺件结论。
@@ -422,7 +425,10 @@ public class MainActivity extends Activity {
             g.session = s;
             s.groups.add(g);
         }
-        xrSessionCount = sessions.size();
+        for (XrKeySession s : sessions.values()) {
+            if (s.hasKey()) xrSessionCount++;
+            else xrNoKeySessionCount++;
+        }
         xrGroupCount = bySuffix.size();
         // 默认展开：新出现的最新会话展开，加载更多带出的旧会话折叠；
         // 用户手动展开/收起的状态在 expandedSessions 里保留。
@@ -1509,7 +1515,9 @@ public class MainActivity extends Activity {
         String text;
         if (isXrScriptView() && xrGroupCount > 0
                 && (searchText == null || searchText.isEmpty())) {
-            String xrNum = xrSessionCount + " 把钥匙 · " + xrGroupCount + " 组脚本";
+            String xrNum = xrSessionCount + " 把钥匙 · " + xrGroupCount + " 组脚本"
+                    + (xrNoKeySessionCount > 0
+                            ? " · " + xrNoKeySessionCount + " 个会话无钥匙" : "");
             if (entries.size() < totalMatching) {
                 xrNum = "已加载 " + xrNum + "（共 " + totalMatching + " 条记录）";
             }
