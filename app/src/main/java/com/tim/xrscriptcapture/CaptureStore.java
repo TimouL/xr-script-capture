@@ -735,17 +735,15 @@ public final class CaptureStore {
 
     // ---- 密封：强制冷 miss 开关与密文/密钥备份（v2.0.38） ----
     //
-    // 强制冷 miss 是个行为开关（默认关，见 HOOK_POINT_KEYS 末尾的
-    // sealedForceMiss 点）：开着时，getSealedModule 的 after-hook
-    // 对没逼过的脚本版本谎称 NOT_IN_SNAPSHOT，逼 XR 重新拉取解密，
-    // vo.d / nw4.r 就能抓到明文。开关即时生效（isHookPointEnabled
-    // 按 hooks.json 的 mtime 重读），不用重启支付宝；hook 本身仍由
-    // sealed 点守门安装。密文与密钥备份是只读行为，不受该开关控制，
-    // 只受 sealed 点与 isWithinWindow 约束。
+    // 强制冷 miss 已证无效、已下线（完善项9）：HookEntry 的
+    // handleSealedModuleResult 不再谎称 NOT_IN_SNAPSHOT，本节的
+    // isSealedForced/markSealedForced/noteSealedForceMiss 仅保留兼容
+    // 历史 sealed_forced.txt 与旧记录，无现行调用方。密文与密钥备份
+    // 是只读行为，不受影响，只受 sealed 点与 isWithinWindow 约束。
 
-    /** 强制冷 miss 开关是否打开（默认关）。 */
+    /** 强制冷 miss 已下线：一律关（名册键保留，见 isRetiredHookPoint）。 */
     public static boolean isSealedForceMissEnabled() {
-        return isHookPointEnabled("sealedForceMiss");
+        return false;
     }
 
     /** 已强制过的“模块|taskId|taskRevision”集合，落盘 sealed_forced.txt
@@ -2403,24 +2401,37 @@ public final class CaptureStore {
     // v2.0.46（Tim 定）：下线仅 3.7.6 的 nn4/p01、疑似废弃的 qexec（nn4 下游
     // 复述）、0 记录的 qce；h25/f14 旧名子钩删除，点改名 pw0（只挂 pw0.y）。
     // 总数一律以 HOOK_POINT_KEYS.length 为准，界面/文案不许再写死数字。
-    // sealedForceMiss 默认关；预设“全部开启”不含它（见 SettingsActivity）。
+    // XR4.0 完善项9：qj3、sealedForceMiss 已证无效，下线——保留名册键/行与
+    // 历史计数映射（不破存量 hooks.json/index/界面），但实际注册已移除、
+    // 开关强制关（见 isRetiredHookPoint），预设也不开。pw0、mtop、ii3
+    // （xlight）、m_ok（OkHttp）未证实：默认关 + 降为备用（Tier 3）+ 标注
+    // 未证实，手动开仍可用（存量 hooks.json 显式 true 不被默认值覆盖）。
     public static final String[] HOOK_POINT_KEYS = {
             "qj3", "pw0",
             "ob", "mtop", "ii3", "xs1", "es1", "ri3", "h5", "rj3",
             "m_ok", "m_ws", "m_api", "m_h5", "m_huc", "m_js", "sealed",
             "sealedForceMiss", "xr40sealed"};
-    /** 点级默认值：Tier 1/2 为 true，Tier 3（pw0/sealedForceMiss）为 false。 */
+    /** 点级默认值：Tier 1/2 为 true；Tier 3 为 false——qj3/sealedForceMiss
+     * 已证无效（强制关），pw0/mtop/ii3（xlight）/m_ok（OkHttp）未证实（默认关）。 */
     public static final boolean[] HOOK_POINT_DEFAULTS = {
-            true, false,
-            true, true, true, true, true, true, true, true,
-            true, true, true, true, true, true, true,
+            false, false,
+            true, false, false, true, true, true, true, true,
+            false, true, true, true, true, true, true,
             false, true};
     /** 1=核心 / 2=常用 / 3=备用，与 HOOK_POINT_KEYS 对齐。 */
     public static final int[] HOOK_POINT_TIERS = {
-            2, 3,
-            1, 1, 1, 1, 1, 1, 2, 2,
-            2, 2, 2, 2, 2, 2, 1,
+            3, 3,
+            1, 3, 3, 1, 1, 1, 2, 2,
+            3, 2, 2, 2, 2, 2, 1,
             3, 1};
+
+    /** 已证无效、已下线的点（完善项9）：名册键保留供历史计数与老
+     * hooks.json 兼容，但判定一律关、保存一律写 false、HookEntry 不再
+     * 注册对应 hook。qj3 的 n44.getSealedModule 不受影响（归 sealed）。 */
+    public static boolean isRetiredHookPoint(String pointKey) {
+        return "qj3".equals(pointKey) || "sealedForceMiss".equals(pointKey);
+    }
+
     /** 点所属大类 key（HOOK_KEYS 里的值），与 HOOK_POINT_KEYS 对齐。 */
     public static final String[] HOOK_POINT_CATEGORIES = {
             HOOK_SCRIPT, HOOK_SCRIPT,
@@ -2429,33 +2440,33 @@ public final class CaptureStore {
             HOOK_SCRIPT, HOOK_SCRIPT};
     /** 显示名，供 UI 用；4.0 新名优先，旧名只在说明里标注。 */
     public static final String[] HOOK_POINT_NAMES = {
-            "qj3.getModuleBytecode / n44", "pw0.y",
-            "ob.F / rd.N", "MtopService.syncRequestFastJson", "ii3.call / y24", "xs1.c / q32.c", "es1 / v22",
+            "qj3.getModuleBytecode / n44【已证无效·已下线】", "pw0.y【未证实·默认关】",
+            "ob.F / rd.N", "MtopService.syncRequestFastJson【未证实·默认关】", "ii3.call / y24【未证实·默认关】", "xs1.c / q32.c", "es1 / v22",
             "ri3.call / i34.call",
             "loadUrl / shouldInterceptRequest", "rj3.E / o44",
-            "OkHttp HTTP / WS", "Ariver WS JSAPI", "JSAPI 网络与子进程 RPC",
+            "OkHttp HTTP / WS【未证实·默认关】", "Ariver WS JSAPI", "JSAPI 网络与子进程 RPC",
             "原生 H5 传输层", "HttpURLConnection", "页内 JS 注入", "vo.d / nw4.r / executeSealed / r86.w",
-            "强制冷 miss（密封）", "XR 4.0 四件套（executeSealed/握手）"};
+            "强制冷 miss（密封）【已证无效·已下线】", "XR 4.0 四件套（executeSealed/握手）"};
     /** 用途说明，供 UI 用。守门归属写清：n44.getSealedModule 与 q32.j/l 归 sealed。 */
     public static final String[] HOOK_POINT_DESCS = {
-            "模块按名取字节码，模块加载入口；4.0 类名 n44、方法同名。n44.getSealedModule 不归本点，归 sealed 点守门",
-            "XR 4.0 解码字符串（pw0.y）；多为类名/异常/URL/SQL 噪声，默认关，专门调试再开",
+            "【已证无效·已下线】不再注册 getModuleBytecode（qj3/n44 两路），开关强制关；保留本行与历史已抓计数。原用途：模块按名取字节码；n44.getSealedModule 不归本点，归 sealed 点守门、不受下线影响",
+            "【未证实·默认关】XR 4.0 解码字符串（pw0.y）；多为类名/异常/URL/SQL 噪声，专门调试再手动开（重启支付宝后生效）",
             "XR 的共享 RPC 执行器，全部 XR RPC 的 op 与请求/响应；4.0 类名 rd、方法 N",
-            "XR 的 Mtop 调用",
-            "xlight 插件调用（id=8），广告互动；4.0 候选类名 y24，id=8 映射待真机验证",
+            "【未证实·默认关】XR 的 Mtop 调用（MtopService.syncRequestFastJson，只记 XR 的 4 个 API 家族）；需要时手动开，重启支付宝后生效",
+            "【未证实·默认关】xlight 插件调用（id=8），广告互动；4.0 候选类名 y24，id=8 映射待真机验证；需要时手动开，重启支付宝后生效",
             "XR 的厂商 HTTP 请求（gamesapi2 等）：URL、方法、请求体、请求头；4.0 类名 q32、方法 c。密封预取 q32.j/l 不归本点，归 sealed 点守门",
             "厂商 HTTP 响应，与 xs1.c/q32.c 配对；4.0 类名 v22",
             "JS 厂商 HTTP 桥入口，Http.get/post/postForm 的原生入口；xs1/q32 的上游，定性 JS 调没调 Http；4.0 候选类名 i34，方法名改从参数读",
             "WebView 加载与拦截，只记 URL，不碰 body",
             "任务触发日志；4.0 类名 o44",
-            "支付宝侧经 OkHttp 的流量，带请求/响应体",
+            "【未证实·默认关】支付宝侧经 OkHttp 的流量（RealCall/OkHttpClient，含 WS），带请求/响应体；需要时手动开，重启支付宝后生效",
             "小程序 WS 的 JSAPI 调用与回调",
             "小程序 JSAPI 的 request/上传/RPC/mtop 调用参数 + 响应",
             "H5NetworkManager / HttpManager 等，请求/响应体",
             "Unity / Cocos 原生 SDK 的 HTTP 请求/响应体",
             "WebView 内 fetch / XHR / WebSocket 的请求体 + 响应体",
             "XR 4.0 密封脚本：vo.d 解密明文、nw4.r 解密后 String、executeSealed 执行入口、n44/QuickJSContext$3 的 getSealedModule 结果与密文备份、r86.w 预取结果、q32.j/l 预取 HTTP、mw4.b 会话密钥与上下文、d52.g 响应信封、performSealedHandshake/kemHandshakeNative 的 KEM 密钥。以上全部由本点守门",
-            "强制密封脚本走冷加载：下次遇到没抓过的版本，先谎称快照里没有，逼 XR 重新拉取解密，vo.d 就能抓到明文。只对没逼过的版本生效一次，且只在最近一次预取成功（r86.w code=200）时才逼。默认关，预设“全部开启”也不开它；开它会让 XR 每个新版本脚本多一次网络拉取，开关即时生效，不用重启支付宝",
+            "【已证无效·已下线】不再谎称 NOT_IN_SNAPSHOT 逼冷加载，开关强制关，预设也不开；保留本行、历史已抓计数与 sealed_forced.txt 记录。原机制：对没逼过的版本谎称快照里没有，逼 XR 重新拉取解密",
             "XR 4.0 sealed 四件套抓取：executeSealed 全重载抓 cipher/iv 与参数组（params）、aead_key 由 native 接入 AeadKeySink 成组落盘（encKey 已证伪不作解密钥匙） XR40Capture/data 并可自动上传 Web 服务离线验签解密。受 4.0 设置页总开关、本点、手动暂停/定时窗口与容量上限共同控制；原 sealed 点的明文/预取抓取不受影响"};
     /** 点所属来源（设置页来源徽标用），与 HOOK_POINT_KEYS 对齐。 */
     public static final String[] HOOK_POINT_SOURCES = {
@@ -2496,11 +2507,15 @@ public final class CaptureStore {
      * mini 大类读作 false（升级不悄悄开新功能）；文件缺失/损坏时
      * 仍按规则 ④ 走 tier 默认值（新装机默认开，见 loadHooksLocked）。
      * 关键情形：老文件只有大类键时，script:true 其余 false 解析为
-     * 脚本大类里 tier 默认开的点（qj3/sealed/xr40sealed；pw0 与
-     * sealedForceMiss tier 默认关，仍关）。老文件 points 里的已下线
-     * 点键（nn4/qexec/p01/h25/qce）直接忽略，不再出现在名册里。
+     * 脚本大类里 tier 默认开的点（sealed/xr40sealed；qj3 已下线强制关，
+     * pw0/sealedForceMiss tier 默认关，仍关）。老文件 points 里的已下线
+     * 点键（nn4/qexec/p01/h25/qce）直接忽略，不再出现在名册里；
+     * qj3/sealedForceMiss 键仍在名册里（历史计数），但显式 true 也强制关。
      */
     public static boolean isHookPointEnabled(String pointKey) {
+        if (isRetiredHookPoint(pointKey)) {
+            return false;
+        }
         synchronized (CaptureStore.class) {
             loadHooksLocked();
             for (int i = 0; i < HOOK_POINT_KEYS.length; i++) {
@@ -2516,7 +2531,13 @@ public final class CaptureStore {
     public static boolean[] readHookPointSettings() {
         synchronized (CaptureStore.class) {
             loadHooksLocked();
-            return hookPoints.clone();
+            boolean[] out = hookPoints.clone();
+            for (int i = 0; i < HOOK_POINT_KEYS.length && i < out.length; i++) {
+                if (isRetiredHookPoint(HOOK_POINT_KEYS[i])) {
+                    out[i] = false;
+                }
+            }
+            return out;
         }
     }
 
@@ -2636,7 +2657,9 @@ public final class CaptureStore {
                 ensureDir();
                 boolean[] pts = new boolean[HOOK_POINT_KEYS.length];
                 for (int i = 0; i < pts.length; i++) {
-                    pts[i] = values != null && i < values.length && values[i];
+                    // 已下线点（qj3/sealedForceMiss）保存一律写 false。
+                    pts[i] = values != null && i < values.length && values[i]
+                            && !isRetiredHookPoint(HOOK_POINT_KEYS[i]);
                 }
                 boolean[] cats = deriveCategoriesFromPoints(pts);
                 writeHooksFileLocked(cats, pts);
@@ -3030,6 +3053,9 @@ public final class CaptureStore {
                 int c = categoryIndexForPoint(i);
                 boolean cat = c >= 0 && c < hooksEnabled.length && hooksEnabled[c];
                 pts[i] = cat && HOOK_POINT_DEFAULTS[i];
+            }
+            if (isRetiredHookPoint(HOOK_POINT_KEYS[i])) {
+                pts[i] = false; // 已下线：显式 true 也不开
             }
         }
         hookPoints = pts;
