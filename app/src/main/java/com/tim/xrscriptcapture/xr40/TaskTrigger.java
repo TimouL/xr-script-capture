@@ -223,12 +223,18 @@ public class TaskTrigger {
 
     /** 发强制执行广播。返回发送的任务数（0=没发）。 */
     public static int sendForce(Context ctx, long[] ids) {
+        return sendForce(ctx, ids, TriggerLog.KIND_MANUAL);
+    }
+
+    /** 带来源的强制触发，发出后插件自记一条（完善项11）。 */
+    public static int sendForce(Context ctx, long[] ids, String kind) {
         if (ctx == null || ids == null || ids.length == 0) return 0;
         Intent intent = new Intent(ACTION_EXECUTE);
         intent.setPackage(ALIPAY_PACKAGE);
         intent.putExtra("taskIds", ids);
         intent.putExtra("isForce", true);
         ctx.sendBroadcast(intent);
+        TriggerLog.record(kind, ids);
         android.util.Log.i("xr40", "force trigger sent, tasks=" + ids.length);
         return ids.length;
     }

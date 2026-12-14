@@ -24,6 +24,7 @@ import android.widget.Toast;
 import com.tim.xrscriptcapture.xr40.Config;
 import com.tim.xrscriptcapture.xr40.Paths;
 import com.tim.xrscriptcapture.xr40.TaskTrigger;
+import com.tim.xrscriptcapture.xr40.TriggerLog;
 import com.tim.xrscriptcapture.xr40.Uploader;
 
 /** 设置页（v2.0.8）：Hook 配置成分层配置页——大类分组（平铺，不是卡片）
@@ -42,9 +43,9 @@ public class SettingsActivity extends Activity {
             "script", "rpc", "mtop", "xlight", "http", "h5", "trigger", "mini"};
     private static final String[] CATEGORY_NAMES = {
             "脚本", "RPC", "Mtop", "xlight", "厂商 HTTP", "H5", "触发", "小程序"};
-    /** 只抓脚本预设开的点：qj3（模块字节码）+ sealed（密封明文/预取）
-     * + xr40sealed（四件套，含 cipher/iv/params/aead_key）。文案须明说含四件套。 */
-    private static final String[] SCRIPT_ONLY_KEYS = {"qj3", "sealed", "xr40sealed"};
+    /** 只抓脚本预设开的点：sealed（密封明文/预取）+ xr40sealed（四件套，
+     * 含 cipher/iv/params/aead_key）。qj3 已证无效下线，不再含。文案须明说含四件套。 */
+    private static final String[] SCRIPT_ONLY_KEYS = {"sealed", "xr40sealed"};
     /** 自动上传仓库名默认值（§6.5；用户可改，不写死在上传逻辑里）。 */
     private static final String DEFAULT_UPLOAD_REPO = "TimouL/xr-reverse-research";
 
@@ -244,10 +245,14 @@ public class SettingsActivity extends Activity {
             public void onClick(View v) {
                 boolean[] preset = new boolean[CaptureStore.HOOK_POINT_KEYS.length];
                 java.util.Arrays.fill(preset, true);
-                // v2.0.46：“全部开启”不含强制冷 miss（会改 XR 行为，须单独开）
-                int fm = indexOfPointKey("sealedForceMiss");
-                if (fm >= 0) preset[fm] = false;
-                applyHookPreset(preset, "全部开启（不含强制冷 miss）");
+                // 完善项9：“全部开启”不含已证无效下线点（qj3/强制冷 miss）；
+                // 未证实点（pw0/mtop/ii3/m_ok）是用户显式全开，包含在内。
+                for (int i = 0; i < preset.length; i++) {
+                    if (CaptureStore.isRetiredHookPoint(CaptureStore.HOOK_POINT_KEYS[i])) {
+                        preset[i] = false;
+                    }
+                }
+                applyHookPreset(preset, "全部开启（不含已下线点）");
             }
         });
         findViewById(R.id.preset_script).setOnClickListener(new View.OnClickListener() {
@@ -718,13 +723,22 @@ public class SettingsActivity extends Activity {
         new Thread(new Runnable() {
             @Override public void run() {
                 final TaskTrigger.TodayStats st = TaskTrigger.todayStats();
+                final TriggerLog.Today self = TriggerLog.today();
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
                         if (isFinishing()) return;
-                        tv.setText(st.logFound
-                                ? "今日触发：自动 " + st.autoRounds + " 轮 · 手动 "
-                                        + st.manualCount + " 次（XR 日志统计）"
-                                : "今日触发：读不到 XR 日志");
+                        // 完善项11：手动以插件自记为准，日志手动含插件触发，
+                        // 差值=web 面板等外部触发；自动轮次插件看不到仍靠日志。
+                        int external = Math.max(0, st.manualCount
+                                - self.manualCount - self.handshakeAutoCount);
+                        int manual = self.manualCount + external;
+                        tv.setText("今日触发：自动 " + st.autoRounds
+                                + " 轮 · 手动 " + manual + " 次（插件自记 "
+                                + self.manualCount + " · 面板等 " + external
+                                + (self.handshakeAutoCount > 0
+                                        ? " · 握手自动 " + self.handshakeAutoCount : "")
+                                + "）"
+                                + (st.logFound ? "" : "（读不到 XR 日志，自动/面板数缺）"));
                     }
                 });
             }
@@ -737,6 +751,7 @@ public class SettingsActivity extends Activity {
                 final java.util.List<TaskTrigger.Task> tasks =
                         TaskTrigger.loadTasks(SettingsActivity.this);
                 final TaskTrigger.TodayStats stats = TaskTrigger.todayStats();
+                final TriggerLog.Today selfLog = TriggerLog.today();
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
                         if (isFinishing()) return;
@@ -751,7 +766,9 @@ public class SettingsActivity extends Activity {
                         for (int i = 0; i < tasks.size(); i++) {
                             TaskTrigger.Task t = tasks.get(i);
                             int auto = stats.autoFor(t.menuId);
-                            int manual = stats.manualFor(t.name);
+                            Integer selfN = selfLog.manualById.get(t.id);
+                            int manual = Math.max(stats.manualFor(t.name),
+                                    selfN == null ? 0 : selfN);
                             labels[i] = t.name + "（" + t.id + "）· 今日自动 "
                                     + auto + " · 手动 " + manual;
                         }
@@ -1301,6 +1318,11 @@ public class SettingsActivity extends Activity {
         Switch sw = new Switch(this);
         sw.setChecked(idx < pointEnabled.length && pointEnabled[idx]);
         setSwitchGreen(sw);
+        // 已证无效下线点（qj3/强制冷 miss）：行与历史计数保留，开关禁用强制关。
+        if (CaptureStore.isRetiredHookPoint(CaptureStore.HOOK_POINT_KEYS[idx])) {
+            sw.setChecked(false);
+            sw.setEnabled(false);
+        }
         sw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
@@ -1446,7 +1468,7 @@ public class SettingsActivity extends Activity {
     }
 
     /** 预设分段药丸：当前开关状态与哪个预设一致，就把哪个标成浅蓝药丸底。
-     * 除强制冷 miss 外全开→全部开启；仅 qj3/sealed/xr40sealed 开→只抓脚本；全关→全部关闭。 */
+     * 除已下线点（qj3/强制冷 miss）外全开→全部开启；仅 sealed/xr40sealed 开→只抓脚本；全关→全部关闭。 */
     private void updatePresetButtons() {
         int n = CaptureStore.HOOK_POINT_KEYS.length;
         boolean allOn = true;
@@ -1457,9 +1479,9 @@ public class SettingsActivity extends Activity {
             if (on) {
                 allOff = false;
             }
-            // “全部开启”预设不含 sealedForceMiss：它关着不影响 allOn 判定，
-            // 它开着则不算命中该预设。
-            if ("sealedForceMiss".equals(CaptureStore.HOOK_POINT_KEYS[i])) {
+            // “全部开启”预设不含已下线点：它们关着不影响 allOn 判定，
+            // 开着（不应发生，保存层强制关）则不算命中该预设。
+            if (CaptureStore.isRetiredHookPoint(CaptureStore.HOOK_POINT_KEYS[i])) {
                 if (on) allOn = false;
             } else if (!on) {
                 allOn = false;
