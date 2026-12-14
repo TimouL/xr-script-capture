@@ -371,10 +371,17 @@ public class HookEntry4 implements IXposedHookLoadPackage {
                 @Override public void run() {
                     try {
                         Thread.sleep(20000);
-                        java.util.List<TaskTrigger.Task> tasks =
-                                TaskTrigger.loadTasks(ctx);
-                        int n = TaskTrigger.sendForce(ctx, TaskTrigger.allIds(tasks));
+                        // 完善项12：握手后 XR 本地库可能还没写好任务清单，
+                        // 空清单重试几轮，别一次 0 就把本进程机会用掉。
+                        int n = 0;
+                        for (int attempt = 1; attempt <= 4 && n == 0; attempt++) {
+                            java.util.List<TaskTrigger.Task> tasks =
+                                    TaskTrigger.loadTasks(ctx);
+                            n = TaskTrigger.sendForce(ctx, TaskTrigger.allIds(tasks));
+                            if (n == 0 && attempt < 4) Thread.sleep(15000);
+                        }
                         XposedBridge.log("xr40 auto trigger after handshake, tasks=" + n);
+                        if (n == 0) autoTriggered.set(false); // 下次握手再试
                     } catch (Throwable t) {
                         XposedBridge.log("xr40 auto trigger: "
                                 + t.getClass().getSimpleName() + ": " + t);
