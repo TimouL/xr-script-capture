@@ -106,7 +106,11 @@ public class Uploader {
         }
         if (files.isEmpty()) {
             for (File batch : batches) batch.delete();
-            return manual ? "没有待上传文件" : null;
+            // 手动点上传但没文件时也同步一次脚本名映射，回填旧组标题。
+            int backfilled = manual ? syncGroupNames(base) : 0;
+            return manual ? (backfilled > 0
+                    ? "没有待上传文件，已回填 " + backfilled + " 个旧组脚本名"
+                    : "没有待上传文件") : null;
         }
         files.sort(Comparator.comparing(File::getName));
         String source = Process.myUid() / 100000 == 0 ? "main" : "clone";
@@ -121,6 +125,7 @@ public class Uploader {
         }
         for (File f : files) f.delete();
         for (File batch : batches) batch.delete();
+        syncGroupNames(base);
         return manual ? "上传成功：" + files.size() + " 个文件" : null;
     }
 
@@ -164,6 +169,25 @@ public class Uploader {
             String detail = e.getMessage();
             return e.getClass().getSimpleName()
                     + (detail == null || detail.isEmpty() ? "" : "（" + detail + "）");
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** 拉面板全量组->脚本名映射回填旧组标题（完善项13）。
+     *  旧面板无此接口时静默返回 0，不影响上传成败。 */
+    private static int syncGroupNames(String base) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(base + "/api/group-names").openConnection();
+            c.setConnectTimeout(10000);
+            c.setReadTimeout(30000);
+            if (c.getResponseCode() != 200) return 0;
+            return ScriptNames.recordFromGroupNames(readBody(c));
+        } catch (Exception e) {
+            android.util.Log.e("xr40", "group names sync: "
+                    + e.getClass().getSimpleName());
+            return 0;
         } finally {
             if (c != null) c.disconnect();
         }
