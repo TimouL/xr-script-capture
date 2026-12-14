@@ -470,8 +470,22 @@ public class MainActivity extends Activity {
         return label + " ✓" + (size > 0 ? formatSize(size) : "");
     }
 
+    /** v2.0.65：组脚本名（面板解密后经上传响应回填），没回填返回 null。 */
+    private String xr40ScriptName(Xr40Group g) {
+        return com.tim.xrscriptcapture.xr40.ScriptNames.get(g.suffix);
+    }
+
+    /** 组行标题：有脚本名用脚本名（如 GameTask.js），没有退回组时间。 */
+    private String xr40GroupTitle(Xr40Group g) {
+        String name = xr40ScriptName(g);
+        if (name != null) return name;
+        String gt = formatLocalTime(g.time());
+        return "密封脚本组 " + (gt.length() >= 19 ? gt.substring(5, 19) : gt);
+    }
+
     /** 组行副标题：cipher/iv/params 逐件标签，缺件标红。钥匙不在组行
-     * 重复说——它归属会话钥匙卡（XR脚本分类），组行只说密文三件。 */
+     * 重复说——它归属会话钥匙卡（XR脚本分类），组行只说密文三件。
+     * v2.0.65：标题是脚本名时，原组标题/时间降到副标题首行。 */
     private CharSequence xr40GroupSub(Xr40Group g) {
         String[] parts = {
             xr40PieceLabel("cipher 密文", g.groupEntry != null, g.cipherSize),
@@ -482,6 +496,12 @@ public class MainActivity extends Activity {
                 g.groupEntry != null};
         android.text.SpannableStringBuilder sb =
                 new android.text.SpannableStringBuilder();
+        if (xr40ScriptName(g) != null) {
+            String gt = formatLocalTime(g.time());
+            sb.append("密封脚本组 ")
+              .append(gt.length() >= 19 ? gt.substring(5, 19) : gt)
+              .append("\n");
+        }
         for (int i = 0; i < parts.length; i++) {
             if (i > 0) sb.append(" · ");
             int start = sb.length();
@@ -550,7 +570,14 @@ public class MainActivity extends Activity {
               .append(formatSize(g.aadEntry.size))
               .append("  aad").append(g.suffix).append(".bin\n");
         }
-        sb.append("\n脚本名要等 Web 面板验签解密后才知道，插件侧只有组时间。\n");
+        String scriptName = xr40ScriptName(g);
+        if (scriptName != null) {
+            sb.append("\n脚本名：").append(scriptName)
+              .append("（Web 面板验签解密后回填）\n");
+        } else {
+            sb.append("\n脚本名要等 Web 面板验签解密后才知道，"
+                    + "上传成功后经响应回填到组行标题；暂无回填记录。\n");
+        }
         sb.append(g.decryptable()
                 ? "密文三件齐、会话钥匙在：上传后可在面板验签解密入库。"
                 : (g.groupEntry == null
@@ -722,7 +749,9 @@ public class MainActivity extends Activity {
                 }
                 if (rowObj instanceof Xr40Group) {
                     Xr40Group g = (Xr40Group) rowObj;
-                    openTextViewer("密封脚本组 " + formatLocalTime(g.time()),
+                    String scriptName = xr40ScriptName(g);
+                    openTextViewer(scriptName != null ? scriptName
+                                    : "密封脚本组 " + formatLocalTime(g.time()),
                             xr40GroupDetail(g));
                     return;
                 }
@@ -2139,8 +2168,9 @@ public class MainActivity extends Activity {
                 return row;
             }
             if (rowObj instanceof Xr40Group) {
-                // 脚本组行：徽标说能不能解，标题组时间，副标题
-                // cipher/iv/params 逐件标签（缺件标红）；钥匙在卡片层。
+                // 脚本组行：徽标说能不能解，标题脚本名（无回填退回
+                // 组时间），副标题 cipher/iv/params 逐件标签（缺件
+                // 标红）；钥匙在卡片层。
                 Xr40Group g = (Xr40Group) rowObj;
                 boolean ok = g.decryptable();
                 if (g.session != null) {
@@ -2160,8 +2190,7 @@ public class MainActivity extends Activity {
                         : (unknownKey ? 0xFFECEFF1 : 0xFFFFEBEE));
                 gb.setCornerRadius(4 * density);
                 badge.setBackground(gb);
-                String gt = formatLocalTime(g.time());
-                title.setText("密封脚本组 " + (gt.length() >= 19 ? gt.substring(5, 19) : gt));
+                title.setText(xr40GroupTitle(g));
                 sub.setText(xr40GroupSub(g));
                 return row;
             }
@@ -2179,14 +2208,22 @@ public class MainActivity extends Activity {
                 pb.setColor(0xFFE8F5E9);
                 pb.setCornerRadius(4 * density);
                 badge.setBackground(pb);
+                // v2.0.65：搜索态 group 单件行查到回填脚本名也用脚本名当标题。
+                String pieceScriptName = "group".equals(piece)
+                        ? com.tim.xrscriptcapture.xr40.ScriptNames
+                                .getForEntryName(e.name)
+                        : null;
                 title.setText("key".equals(piece)
                         ? "aead_key 会话钥匙（本会话脚本共用）"
                         : ("group".equals(piece)
-                                ? "密封脚本组（cipher/iv/params）"
+                                ? (pieceScriptName != null ? pieceScriptName
+                                        : "密封脚本组（cipher/iv/params）")
                                 : "aad 原文（可选）"));
                 String pt = displayTime(e);
                 if (pt.length() >= 19) pt = pt.substring(11, 19);
                 sub.setText(pt + " · " + formatSize(e.size)
+                        + (pieceScriptName != null
+                                ? " · 密封脚本组（cipher/iv/params）" : "")
                         + " · 搜索态单件显示，齐缺看 XR脚本分类");
                 return row;
             }

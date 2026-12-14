@@ -149,8 +149,15 @@ public class Uploader {
                 o.write(("--" + boundary + "--\r\n").getBytes("UTF-8"));
             }
             int code = c.getResponseCode();
+            if (code >= 200 && code < 300) {
+                // v2.0.65：响应 results[] 带脚本名回填（group/tid/ts
+                // + name），记进 script_names.json 给组行当标题。
+                // 旧面板无 group 字段时 ScriptNames 内部跳过不报错；
+                // 记名失败也不影响上传成败判定。
+                ScriptNames.recordFromUploadResponse(readBody(c));
+                return null;
+            }
             drain(c);
-            if (code >= 200 && code < 300) return null;
             return "HTTP " + code;
         } catch (Exception e) {
             android.util.Log.e("xr40", "upload: " + e.getClass().getSimpleName() + ": " + e);
@@ -186,6 +193,26 @@ public class Uploader {
             }
         }
         return batches;
+    }
+
+    /** 读成功响应体（上限 1MB，results 清单远小于此）；读不到返回空串。 */
+    private static String readBody(HttpURLConnection c) {
+        try {
+            InputStream in = c.getInputStream();
+            if (in == null) return "";
+            java.io.ByteArrayOutputStream bos =
+                    new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                bos.write(buf, 0, n);
+                if (bos.size() > 1024 * 1024) break;
+            }
+            in.close();
+            return new String(bos.toByteArray(), "UTF-8");
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     private static void drain(HttpURLConnection c) {
