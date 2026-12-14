@@ -339,7 +339,8 @@ public class MainActivity extends Activity {
     private CharSequence xr40GroupSub(Xr40Group g) {
         String[] parts = {
             xr40PieceLabel("aead_key 钥匙", g.keyEntry != null,
-                    g.keyEntry == null ? -1 : g.keyEntry.size),
+                    g.keyEntry == null ? -1
+                            : (g.keyEntry.size > 0 ? g.keyEntry.size : 32)),
             xr40PieceLabel("cipher 密文", g.groupEntry != null, g.cipherSize),
             xr40PieceLabel("iv", g.groupEntry != null, g.ivSize),
             xr40PieceLabel("params 参数", g.groupEntry != null, g.paramsSize),
@@ -361,9 +362,11 @@ public class MainActivity extends Activity {
         if (g.aadEntry != null) {
             sb.append(" · aad 原文 ✓").append(formatSize(g.aadEntry.size));
         }
-        sb.append("\n组 ").append(shortGroupId(g.groupId))
-          .append(" · 共 ").append(formatSize(g.totalSize()))
-          .append(g.complete() ? " · 四件齐，可验签解密" : " · 缺件，暂不能解密");
+        sb.append("\n组 ").append(shortGroupId(g.groupId));
+        if (g.totalSize() > 0) {
+            sb.append(" · 共 ").append(formatSize(g.totalSize()));
+        }
+        sb.append(g.complete() ? " · 四件齐，可验签解密" : " · 缺件，暂不能解密");
         return sb;
     }
 
@@ -383,7 +386,7 @@ public class MainActivity extends Activity {
         sb.append("对应关系（四件同后缀，缺一不可解密）：\n");
         sb.append("· aead_key 钥匙：")
           .append(g.keyEntry == null ? "✗ 缺（native 未命中或旧组）"
-                  : "✓ " + formatSize(g.keyEntry.size))
+                  : "✓ " + formatSize(g.keyEntry.size > 0 ? g.keyEntry.size : 32))
           .append("  aead_key").append(g.suffix).append(".bin\n");
         sb.append("· cipher 密文：")
           .append(g.groupEntry == null ? "✗ 缺"
@@ -1923,7 +1926,7 @@ public class MainActivity extends Activity {
                 gb.setCornerRadius(4 * getResources().getDisplayMetrics().density);
                 badge.setBackground(gb);
                 String gt = formatLocalTime(g.time());
-                title.setText("密封脚本组 " + (gt.length() >= 16 ? gt.substring(5, 16) : gt));
+                title.setText("密封脚本组 " + (gt.length() >= 19 ? gt.substring(5, 19) : gt));
                 sub.setText(xr40GroupSub(g));
                 return row;
             }
