@@ -1086,6 +1086,7 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
                                         ? (String) param.args[0] : null;
                                 Object override = handleSealedModuleResult(
                                         "n44.getSealedModule", module, param.getResult());
+                                probeManifestNames(param.thisObject);
                                 if (override != null) {
                                     param.setResult(override);
                                 }
@@ -1136,6 +1137,146 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         } catch (Throwable t) {
             log("hook qjs3.getSealedModule failed: " + t);
             hooked.remove(CLS_QJS3);
+        }
+    }
+
+    // ---- 清单只读探针（v2.0.72） ----
+    // 目的只有一个：SportRecord.js 在不在当前会话清单里。12-11 的
+    // manifest 244 里 AntSports 依赖表写着它、模块清单却没它那一行；
+    // 补配置强制跑之前先看当前清单，免得宿主自己都拿不到还真报名。
+    //
+    // 链路（XR 4.0.0 dex 实证）：n44.a=o44，o44.u=rz3 闭包。
+    // rz3.h=10 时 j 直接是 kk4 快照；h=8 时 j=yk4，快照在它的静态
+    // 缓存 d 里（after-hook 时宿主自然调用已经把缓存填好，探针自己
+    // 不触发任何加载）。kk4：b=manifestVersion、c=任务表（按 id，
+    // 值 el4：e=scriptDependencies、f=scriptUnresolvedDependencies）、
+    // d=模块表（按规范化模块名）、e=取数时刻。
+    //
+    // 只记名字：版本号、模块表键名、依赖名。零网络请求，不取密文、
+    // 不解密、不执行模块、不调宿主任何方法（Map/List 只读迭代除外）。
+    // 类名不写死——只认字段形状，XR 升级改了混淆名探针还能活；
+    // 形状对不上记一行 miss 就安静失效，绝不带崩宿主。同清单进程内
+    // 只记一次，免得每轮刷屏。
+    private static final Set<String> manifestProbeSeen =
+            Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+
+    private static Object fieldOrNull(Object o, String name) {
+        try {
+            return findField(o.getClass(), name).get(o);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** kk4 形状：b/e 是 long、c/d 是 Map、模块表至少一个 .js 键。 */
+    private static boolean looksLikeSnapshot(Object o) {
+        if (o == null) return false;
+        if (!(fieldOrNull(o, "b") instanceof Number)) return false;
+        if (!(fieldOrNull(o, "e") instanceof Number)) return false;
+        Object c = fieldOrNull(o, "c");
+        Object d = fieldOrNull(o, "d");
+        if (!(c instanceof java.util.Map) || !(d instanceof java.util.Map)) return false;
+        for (Object k : ((java.util.Map<?, ?>) d).keySet()) {
+            if (k instanceof String && ((String) k).endsWith(".js")) return true;
+        }
+        return false;
+    }
+
+    /** 依赖列表元素只取文件名形状的字符串（元素是 String 或带名字
+     *  字段的小对象都认），其余一概不记。 */
+    private static void collectDepNames(Object list, java.util.TreeSet<String> out) {
+        if (!(list instanceof Iterable)) return;
+        for (Object item : (Iterable<?>) list) {
+            if (item instanceof String) {
+                String s = (String) item;
+                if (s.matches("[\\w.\\-]{1,80}")) out.add(s);
+            } else if (item != null) {
+                try {
+                    for (java.lang.reflect.Field f : item.getClass().getDeclaredFields()) {
+                        if (f.getType() != String.class) continue;
+                        f.setAccessible(true);
+                        Object v = f.get(item);
+                        if (v instanceof String && ((String) v).endsWith(".js")
+                                && ((String) v).length() <= 80) {
+                            out.add((String) v);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static void probeManifestNames(Object loader) {
+        try {
+            Object o44 = fieldOrNull(loader, "a");
+            Object rz3 = o44 == null ? null : fieldOrNull(o44, "u");
+            Object j = rz3 == null ? null : fieldOrNull(rz3, "j");
+            Object snap = null;
+            if (looksLikeSnapshot(j)) {
+                snap = j;                       // h=10：快照直接在闭包里
+            } else if (j != null) {
+                // h=8：j=yk4，静态缓存 d 的值是 kk4。只读缓存，不调它的
+                // 取数方法（那条路可能联网）。
+                try {
+                    java.lang.reflect.Field fd = findField(j.getClass(), "d");
+                    if (java.lang.reflect.Modifier.isStatic(fd.getModifiers())) {
+                        Object cache = fd.get(null);
+                        if (cache instanceof java.util.Map) {
+                            for (Object v : ((java.util.Map<?, ?>) cache).values()) {
+                                if (looksLikeSnapshot(v)) { snap = v; break; }
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (snap == null) {
+                if (manifestProbeSeen.add("miss")) {
+                    CaptureStore.status("manifest-probe: no snapshot shape found"
+                            + " (closure=" + (rz3 == null ? "null"
+                            : rz3.getClass().getName() + " h=" + fieldOrNull(rz3, "h"))
+                            + ", j=" + (j == null ? "null" : j.getClass().getName()) + ")");
+                }
+                return;
+            }
+            long manifest = ((Number) fieldOrNull(snap, "b")).longValue();
+            java.util.Map<?, ?> tasks = (java.util.Map<?, ?>) fieldOrNull(snap, "c");
+            java.util.Map<?, ?> modules = (java.util.Map<?, ?>) fieldOrNull(snap, "d");
+            java.util.TreeSet<String> moduleNames = new java.util.TreeSet<>();
+            for (Object k : modules.keySet()) {
+                if (k instanceof String) moduleNames.add((String) k);
+            }
+            // 任务表按 id 索引、值里没脚本名，所以 AntSports 靠它引用的
+            // SportRecord.js 反认；同时记全部依赖名并集，看清单全貌。
+            java.util.TreeSet<String> allDeps = new java.util.TreeSet<>();
+            StringBuilder sport = new StringBuilder();
+            for (java.util.Map.Entry<?, ?> en : tasks.entrySet()) {
+                java.util.TreeSet<String> deps = new java.util.TreeSet<>();
+                java.util.TreeSet<String> unresolved = new java.util.TreeSet<>();
+                collectDepNames(fieldOrNull(en.getValue(), "e"), deps);
+                collectDepNames(fieldOrNull(en.getValue(), "f"), unresolved);
+                allDeps.addAll(deps);
+                allDeps.addAll(unresolved);
+                if (deps.contains("SportRecord.js") || unresolved.contains("SportRecord.js")
+                        || deps.toString().contains("SportRecord")
+                        || unresolved.toString().contains("SportRecord")) {
+                    sport.append(" taskId=").append(en.getKey())
+                            .append(" deps=").append(deps)
+                            .append(" unresolved=").append(unresolved).append(';');
+                }
+            }
+            String line = "manifest-probe: manifestVersion=" + manifest
+                    + " modules(" + moduleNames.size() + ")=" + moduleNames
+                    + " tasks=" + tasks.size()
+                    + " sportRecordInModules=" + moduleNames.contains("SportRecord.js")
+                    + " antSportsLike=[" + (sport.length() == 0 ? "none" : sport) + "]"
+                    + " allDepNames=" + allDeps;
+            if (manifestProbeSeen.add(line)) {
+                CaptureStore.status(line);
+            }
+        } catch (Throwable ignored) {
+            // 探针失败安静失效，宿主照常跑。
         }
     }
 
