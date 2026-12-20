@@ -78,35 +78,120 @@ public final class CaptureStore {
     /** Re-entry guard: file I/O inside a class-load hook must not re-log. */
     private static final ThreadLocal<Boolean> writingStatus = new ThreadLocal<>();
 
-    /** Append one diagnostics line ("HH:mm:ss msg") to status.log. Never throws. */
+    /** status 队列满时丢掉的行数（下一行成功入队时补记一行说明）。 */
+    private static final java.util.concurrent.atomic.AtomicLong droppedStatusLines =
+            new java.util.concurrent.atomic.AtomicLong();
+
+    /**
+     * Append one diagnostics line to status.log. Never throws, never blocks.
+     *
+     * 2026-12-20 ANR 修（根因二）：旧版在这里 synchronized 后同步写文件，
+     * 而它常在 maybeHookClass 的类加载锁里被调（log()）——写盘卡在
+     * openat 时，全进程类加载都堵在后面。抓包内容 2.0.2 就改后台队列了，
+     * status 没跟上。现在 status 只在调用线程拼一行文本、非阻塞丢进与
+     * 抓包同一条写盘队列就返回，锁里不碰文件、不等队列：
+     * - 顺序：同一条 FIFO 队列，status 行与抓包记录保持入队先后。
+     * - 进程刚起来：队列是静态初始化的，永远「就绪」；status 只入队、
+     *   不拉写盘线程（2026-12-20 审计）。initZygote 的 log() 曾顺着这里
+     *   把 writer 拉起来，:push/:tools 等从不抓包的子进程于是全跑一遍
+     *   writerInit（读索引、同步上传哈希、排全量校准）。线程改由两个
+     *   正当启动点拉：主进程 handleLoadPackage（startWriterForMainProcess）
+     *   和第一次真抓包（enqueueTask/awaitIndexLoaded）；线程没起来之前
+     *   行就躺在队列里，起来后按序落盘，不崩、不回退同步写。代价是
+     *   工具 App 自己读设置记的那行 status 没人写（它不抓包、也不是
+     *   宿主主进程）——同一行支付宝进程重读设置时还会记，不丢信息。
+     * - 队列满（写盘线程被磁盘拖住）：offer 立刻失败，这行丢掉并计数，
+     *   下一行成功入队时补一行「丢了 N 行」——诊断日志宁可丢，不许
+     *   反过来堵住调用线程（抓包记录的入队策略不变，仍是等 + 兜底，
+     *   不丢记录；两者策略不同是故意的）。
+     */
     public static void status(String msg) {
         if (msg == null || Boolean.TRUE.equals(writingStatus.get())) {
             return;
         }
         writingStatus.set(Boolean.TRUE);
-        synchronized (CaptureStore.class) {
-            try {
-                if (!DIR.exists() && !DIR.mkdirs() && !DIR.exists()) {
-                    return; // not writable from this process (e.g. not Alipay)
-                }
-                String line = formatTime(System.currentTimeMillis()) + " " + msg + "\n";
-                // Cap the file: rewrite with only the tail when it grows past the limit.
-                if (STATUS.exists() && STATUS.length() > 64 * 1024) {
-                    String tail = readTail(STATUS, MAX_STATUS_LINES / 2);
-                    try (OutputStreamWriter w = new OutputStreamWriter(
-                            new FileOutputStream(STATUS, false), StandardCharsets.UTF_8)) {
-                        w.write(tail);
-                    }
-                }
-                try (OutputStreamWriter w = new OutputStreamWriter(
-                        new FileOutputStream(STATUS, true), StandardCharsets.UTF_8)) {
-                    w.write(line);
-                }
-            } catch (Throwable ignored) {
-            } finally {
-                writingStatus.set(Boolean.FALSE);
+        try {
+            String stamp = formatTime(System.currentTimeMillis());
+            long dropped = droppedStatusLines.getAndSet(0);
+            String line = (dropped > 0
+                    ? stamp + " (status 写盘队列满，丢了 " + dropped + " 行诊断日志)\n"
+                    : "") + stamp + " " + msg + "\n";
+            if (!writeQueue.offer(WriteTask.status(line))) {
+                droppedStatusLines.addAndGet(dropped + 1);
             }
+            // 不拉写盘线程：见方法注释（子进程不许因一行诊断跑 writerInit）。
+        } catch (Throwable ignored) {
+        } finally {
+            writingStatus.set(Boolean.FALSE);
         }
+    }
+
+    /** 写盘线程专用：把一条 status 行落盘（旧 status() 的文件部分原样，
+     * 只去掉了锁——本进程内只有写盘线程写 status.log，跨进程的竞态与
+     * 旧版相同，旧版的进程内锁本来也管不了别的进程）。 */
+    private static void writeStatusLine(String line) {
+        try {
+            if (!DIR.exists() && !DIR.mkdirs() && !DIR.exists()) {
+                return; // not writable from this process (e.g. not Alipay)
+            }
+            // Cap the file: rewrite with only the tail when it grows past the limit.
+            if (STATUS.exists() && STATUS.length() > 64 * 1024) {
+                String tail = readTail(STATUS, MAX_STATUS_LINES / 2);
+                try (OutputStreamWriter w = new OutputStreamWriter(
+                        new FileOutputStream(STATUS, false), StandardCharsets.UTF_8)) {
+                    w.write(tail);
+                }
+            }
+            try (OutputStreamWriter w = new OutputStreamWriter(
+                    new FileOutputStream(STATUS, true), StandardCharsets.UTF_8)) {
+                w.write(line);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static final String HOST_PKG = "com.eg.android.AlipayGphone";
+    /** 只缓存「是」：cmdline 还没就绪时（zygote 阶段/进程刚 fork）读到的
+     * 「否」一旦缓存就永久生效，宿主进程会一辈子被当外人——HookEntry 的
+     * isHostProcess 早就是这个规矩（v1.3 教训），这里原来漏了。 */
+    private static volatile boolean mainProcessYes = false;
+
+    /** /proc/self/cmdline 的进程名（第一个 NUL 之前）；读不到返回 ""。
+     * 不用 trim() 凑合：主进程判定要整串相等，参数段混进来就会误判。 */
+    private static String processName() {
+        try {
+            java.io.FileInputStream fis = new java.io.FileInputStream("/proc/self/cmdline");
+            byte[] buf = new byte[256];
+            int n = fis.read(buf);
+            fis.close();
+            if (n <= 0) {
+                return "";
+            }
+            int end = 0;
+            while (end < n && buf[end] != 0) {
+                end++;
+            }
+            return new String(buf, 0, end, StandardCharsets.UTF_8).trim();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    /** 本进程是不是支付宝主进程（进程名恰为包名，:push/:tools 等不算；
+     * 旧 isHostProcess 的唯一调用点已收紧到主进程，函数一并删了）。
+     * 上传同步与容量全量校准只许主进程跑；只缓存「是」——cmdline 没
+     * 就绪时读到的「否」不算数、下次再读。子进程因此每次判都要重读
+     * 一次 cmdline，但调用点都在后台线程且有节流（writerInit 一次、
+     * 容量检查 10 秒节流），不进任何热路径。 */
+    private static boolean isMainProcess() {
+        if (mainProcessYes) {
+            return true;
+        }
+        boolean main = HOST_PKG.equals(processName());
+        if (main) {
+            mainProcessYes = true;
+        }
+        return main;
     }
 
     /** Last N lines of status.log for the diagnostics view ("" when none). */
@@ -155,13 +240,21 @@ public final class CaptureStore {
             new java.util.concurrent.LinkedBlockingQueue<>(WRITE_QUEUE_CAPACITY);
     private static volatile boolean writerStarted = false;
 
-    /** 一条待写盘任务：内容文件（index-only 任务为 null）+ 已拼好的 index 行。 */
+    /** 一条待写盘任务：内容文件（index-only 任务为 null）+ 已拼好的 index 行；
+     * 2026-12-20 起 status.log 行、hook_status.json 快照、sealed 追加行
+     * （contexts/vt0）也走同一条队列，调用线程一律不碰文件。 */
     private static final class WriteTask {
         final File file;
         final byte[] fileBytes;
         final byte[] indexBytes;
         /** v2.0.46：写盘成功后才跑的回调（bin 上传用，防文件还没落盘就上传）。 */
         final Runnable onWritten;
+        /** 非 null = 一行 status.log（已带时间戳与换行）。 */
+        final String statusLine;
+        /** file 用追加而不是覆盖（sealed/contexts.jsonl、vt0.jsonl）。 */
+        final boolean append;
+        /** true = 写一份 hook_status.json 最新快照（写盘时才取，见 enqueueHookStatus）。 */
+        final boolean hookStatus;
 
         WriteTask(File file, byte[] fileBytes, byte[] indexBytes) {
             this(file, fileBytes, indexBytes, null);
@@ -172,15 +265,61 @@ public final class CaptureStore {
             this.fileBytes = fileBytes;
             this.indexBytes = indexBytes;
             this.onWritten = onWritten;
+            this.statusLine = null;
+            this.append = false;
+            this.hookStatus = false;
+        }
+
+        private WriteTask(File file, byte[] fileBytes, String statusLine,
+                          boolean append, boolean hookStatus) {
+            this.file = file;
+            this.fileBytes = fileBytes;
+            this.indexBytes = null;
+            this.onWritten = null;
+            this.statusLine = statusLine;
+            this.append = append;
+            this.hookStatus = hookStatus;
+        }
+
+        static WriteTask status(String line) {
+            return new WriteTask(null, null, line, false, false);
+        }
+
+        static WriteTask appendTo(File file, byte[] bytes) {
+            return new WriteTask(file, bytes, null, true, false);
+        }
+
+        static WriteTask hookStatus() {
+            return new WriteTask(null, null, null, false, true);
         }
     }
 
-    /** 首次抓取时启动写盘线程（只启动一次；启动本身不做磁盘 I/O）。 */
+    /** 写盘线程启动专用锁：不能用 CaptureStore.class——status() 可能在
+     * 类加载锁里首次调用，启动线程若要排抓包大锁，等于把堵点挪了个位置。 */
+    private static final Object WRITER_START_LOCK = new Object();
+    /** index.jsonl 追加专用锁：写盘线程写 index 时不许持有 CaptureStore.class，
+     * 否则一次慢写盘会堵住所有 capture 入口和类加载锁里的 isHookPointEnabled。 */
+    private static final Object INDEX_LOCK = new Object();
+
+    /** HookEntry.handleLoadPackage 调：只有主进程在这里拉起写盘线程
+     * （排队中的 status/hook_status 随即落盘，writerInit 的读索引与
+     * 上传同步也趁包加载期在后台跑完）。子进程不在这里起，等第一次
+     * 真抓包——从不抓包的 :push/:tools 就此一辈子不跑 writerInit。 */
+    public static void startWriterForMainProcess() {
+        if (isMainProcess()) {
+            ensureWriterStarted();
+        }
+    }
+
+    /** 首次抓取时启动写盘线程（只启动一次；启动本身不做磁盘 I/O）。
+     * 启动点只有抓包相关那几处：主进程 handleLoadPackage、enqueueTask、
+     * awaitIndexLoaded、hasCapacityForXr40 的容量未初始化兜底；
+     * status/hook_status 这类诊断入队一律不拉线程。 */
     private static void ensureWriterStarted() {
         if (writerStarted) {
             return;
         }
-        synchronized (CaptureStore.class) {
+        synchronized (WRITER_START_LOCK) {
             if (writerStarted) {
                 return;
             }
@@ -210,24 +349,44 @@ public final class CaptureStore {
                 continue;
             }
             try {
-                if (task.file != null && task.fileBytes != null) {
-                    writeFile(task.file, task.fileBytes);
-                }
-                if (task.indexBytes != null) {
-                    appendIndexBytes(task.indexBytes);
-                }
-                if (task.onWritten != null) {
-                    try { task.onWritten.run(); } catch (Throwable ignored) { }
+                if (task.statusLine != null) {
+                    writeStatusLine(task.statusLine);
+                } else if (task.hookStatus) {
+                    writeHookStatusNow();
+                } else {
+                    if (task.file != null && task.fileBytes != null) {
+                        if (task.append) {
+                            appendFile(task.file, task.fileBytes);
+                        } else {
+                            writeFile(task.file, task.fileBytes);
+                        }
+                    }
+                    if (task.indexBytes != null) {
+                        appendIndexBytes(task.indexBytes);
+                    }
+                    if (task.onWritten != null) {
+                        try { task.onWritten.run(); } catch (Throwable ignored) { }
+                    }
                 }
             } catch (Throwable ignored) {
                 // 单条写盘失败不杀写盘线程，其余记录继续写；回调不跑（文件没落盘不上传）
             }
+            // 容量计数顺带落盘（内部按时间节流，没到点立刻返回）。
+            try {
+                persistCapacityCounterIfDue();
+            } catch (Throwable ignored) {
+            }
         }
     }
 
-    /** 写盘线程首次动作：建目录、读 index 重建去重集、扫目录算占用。
+    /** 写盘线程首次动作：建目录、读 index 重建去重集、读容量计数。
      * v2.0.8：同时数出当前索引行数（供索引轮转用）；末尾调一次
-     * RepoUploader.syncKnownHashes()（后台、尽力而为，见 §6.4）。 */
+     * RepoUploader.syncKnownHashes()（后台、尽力而为，见 §6.4）。
+     * 2026-12-20（根因三）：不再扫目录算占用。分身抓包目录 41,101 个
+     * 平铺文件、主应用 58,054 个，冷启动逐个 stat 把写盘队列和
+     * indexLoaded 一起拖住。占用改读持久化计数文件（见容量上限段）；
+     * 计数缺失或太旧时排一次延迟后台校准，避开冷启动窗口。当前
+     * index.jsonl 有轮转上限（5,000 行 / 5MB），读它不贵，保留。 */
     private static void writerInit() {
         try {
             if (!DIR.exists()) {
@@ -250,29 +409,35 @@ public final class CaptureStore {
                 } catch (Throwable ignored) {
                 }
             }
-            long total = 0;
-            try {
-                File[] files = DIR.listFiles();
-                if (files != null) {
-                    for (File f : files) {
-                        if (f.isFile()) {
-                            total += f.length();
-                        }
-                    }
-                }
-            } catch (Throwable ignored) {
-            }
-            final long scanned = total;
+            long[] counter = readCapacityCounter();
             final int scannedLines = lines;
+            synchronized (INDEX_LOCK) {
+                indexLineCount = scannedLines;
+            }
             synchronized (CaptureStore.class) {
                 seenMd5.addAll(seen);
-                indexLineCount = scannedLines;
-                // 合并不覆盖：调用线程可能已为已入队文件累加过 dirBytes
-                if (dirBytes < scanned) {
-                    dirBytes = scanned;
+                if (counter != null) {
+                    // dirBytes 此刻是初始化完成前已入队记录的增量，加在
+                    // 持久化基数上（旧版取 max，增量比基数小时会丢增量）。
+                    capacityGen = counter[1];
+                    capacityCalibratedAt = counter[2];
+                    lastSyncedDirBytes = counter[0];
+                    dirBytes += counter[0];
                 }
                 capacityInit = true;
                 indexLoaded = true;
+            }
+            if (isMainProcess() && (counter == null
+                    || System.currentTimeMillis() - counter[2] > CAPACITY_CALIBRATE_MAX_AGE_MS)) {
+                // 没计数（首次升级/目录被外部清掉）或校准太旧：延迟两分钟
+                // 在低优先级线程里全量数一次，冷启动窗口不碰目录。这两分钟
+                // 内容量按现有计数（缺失时为 0 + 本进程增量）判断，宁可
+                // 短暂多抓，不堵启动。只许主进程排（2026-12-20 审计）：
+                // 旧版每个抓包子进程冷启动都各排一次五万文件的全量扫描，
+                // 还各换一代次互相打架。子进程等主进程校准完，落盘时
+                // 读到更新代次整份采用即可；主进程一直没起来时子进程按
+                // 现有计数判断，与校准延迟那两分钟同口径。
+                scheduleCapacityCheck(CAPACITY_CALIBRATE_DELAY_MS, true);
             }
         } catch (Throwable ignored) {
             synchronized (CaptureStore.class) {
@@ -282,8 +447,16 @@ public final class CaptureStore {
         }
         // v2.0.8 §6.4：启动时同步一次仓库已知 hash 集（RepoUploader 内部
         // 自己开后台线程；这里只管调，任何异常都不得影响抓取/写盘）。
+        // 2026-12-20 先限支付宝进程（工具 App 不许顺便跑上传同步），
+        // 审计再收紧到主进程：syncKnownHashes 末尾 drainPending 会把
+        // 持久化待上传队列整个重排，队列去重集是进程内的，每个子进程
+        // 都跑一遍就是多份并发上传同一条。子进程自己新抓的 bin 仍由
+        // onNewBin 入持久化队列并当场传，不靠这次启动同步；传失败留
+        // 在队列里，等主进程下次启动 drain。
         try {
-            RepoUploader.syncKnownHashes();
+            if (isMainProcess()) {
+                RepoUploader.syncKnownHashes();
+            }
         } catch (Throwable ignored) {
         }
     }
@@ -298,8 +471,15 @@ public final class CaptureStore {
 
     private static void enqueueWrite(File file, byte[] fileBytes, byte[] indexBytes,
                                      Runnable onWritten) {
+        enqueueTask(new WriteTask(file, fileBytes, indexBytes, onWritten));
+    }
+
+    private static void enqueueTask(WriteTask task) {
         ensureWriterStarted();
-        WriteTask task = new WriteTask(file, fileBytes, indexBytes, onWritten);
+        File file = task.file;
+        byte[] fileBytes = task.fileBytes;
+        byte[] indexBytes = task.indexBytes;
+        Runnable onWritten = task.onWritten;
         long waitedMs = 0;
         for (;;) {
             try {
@@ -317,7 +497,11 @@ public final class CaptureStore {
                         DIR.mkdirs();
                     }
                     if (file != null && fileBytes != null) {
-                        writeFile(file, fileBytes);
+                        if (task.append) {
+                            appendFile(file, fileBytes);
+                        } else {
+                            writeFile(file, fileBytes);
+                        }
                     }
                     if (indexBytes != null) {
                         appendIndexBytes(indexBytes);
@@ -367,14 +551,17 @@ public final class CaptureStore {
     private static final int INDEX_MAX_LINES = 5000;
     private static final long INDEX_MAX_BYTES = 5L * 1024 * 1024;
     /** 当前索引已有的行数（writerInit 数出，之后每追加一行 +1；只在
-     * CaptureStore.class 锁内读写）。 */
+     * INDEX_LOCK 内读写，2026-12-20 起不再用抓包大锁）。 */
     private static long indexLineCount = 0;
 
     /** 后台写盘线程：把一条已拼好的 index 行追加进 index.jsonl。
      * v2.0.8：追加前先判轮转（锁内判、锁内写；enqueueWrite 的 2s 兜底
-     * 直写路径也走这里，同样受锁保护）。 */
+     * 直写路径也走这里，同样受锁保护）。
+     * 2026-12-20：锁换成 INDEX_LOCK。旧版写盘线程持 CaptureStore.class
+     * 写文件，磁盘一慢，类加载锁里的 isHookPointEnabled 和所有 capture
+     * 入口全堵在这一把锁后面——这正是 ANR 链条的中间一节。 */
     private static void appendIndexBytes(byte[] bytes) throws Exception {
-        synchronized (CaptureStore.class) {
+        synchronized (INDEX_LOCK) {
             rotateIndexIfNeededLocked();
             try (FileOutputStream out = new FileOutputStream(INDEX, true)) {
                 out.write(bytes);
@@ -518,7 +705,7 @@ public final class CaptureStore {
                 if (seenMd5.contains(md5)) {
                     return; // already captured
                 }
-                String fileName = fileNameFor(name, md5, ext);
+                String fileName = datedRelPath(fileNameFor(name, md5, ext));
                 if (!hasCapacity(data.length + 512)) {
                     onCapacityHit();
                     return;
@@ -874,7 +1061,20 @@ public final class CaptureStore {
      * 上传+配组+借钥匙链路，面板验签解密入库；sealed 备份与
      * .cipher+.json 上传格式面板侧也已支持（兜底）。
      * 每版只合成一次（sealed/<base>.emitted 标记），旧备份下次
-     * 触发时凭 live payload 回填合成。index 归 xrs（XR脚本分类）。 */
+     * 触发时凭 live payload 回填合成。index 归 xrs（XR脚本分类）。
+     *
+     * 2026-12-20 修公共模块进不了库：上一段的「每版只合成一次」是
+     * 错的——.emitted 在面板确认之前就写了，面板 tag_no_hit（旧会话
+     * 密文配不上新钥匙）后标记把 live 重合成也一起挡死。现行规则：
+     * - .emitted 只由上传方在面板逐组 ok 后写（ok1 开头，见
+     *   SealedMarks），合成只写 .pending 映射，不再「合成了就标」。
+     * - 已确认入库（ok1）的版本不重合成；旧的未确认标记先迁移掉
+     *   （sealed-upload 直接删、组后缀转 .pending），不挡任何事。
+     * - 当前会话已有完整的 .pending 组就不重合成：那组失败了也留
+     *   在上传队列里，钥匙到了自然重试，每轮重合成只是刷屏。
+     * - 换了会话、或 .pending 那组文件已不齐，才按当前 live payload
+     *   合成新组顶掉旧映射。只有当前会话的密文配得上当前钥匙，
+     *   这正是旧标记不该挡的那一步。 */
     public static void saveSealedCipher(String module, String taskId, String taskRevision,
                                         String sessionId, String hostId, int schemaVersion,
                                         byte[] cipher, byte[] iv,
@@ -888,13 +1088,36 @@ public final class CaptureStore {
         File dir = new File(DIR, "sealed");
         File cipherFile = new File(dir, base + ".cipher");
         File jsonFile = new File(dir, base + ".json");
-        File emittedFile = new File(dir, base + ".emitted");
+        // 旧未确认标记先迁移（幂等），下面的判断只看真状态。
+        com.tim.xrscriptcapture.xr40.SealedMarks.migrateOne(dir, base);
         boolean firstSave = !cipherFile.exists();
-        boolean needEmit = !emittedFile.exists();
-        if (!firstSave && !needEmit) {
-            return; // 该版已存过且已纳入上传
+        // AAD 五串或 iv 缺了合成不了（面板 TAG 必失败）；这种触发不
+        // 写 .pending、也不记 index 行，等字段齐的触发再说。
+        boolean canEmit = sessionId != null && !sessionId.isEmpty()
+                && hostId != null && !hostId.isEmpty()
+                && taskId != null && !taskId.isEmpty()
+                && taskRevision != null && !taskRevision.isEmpty()
+                && bytecodeFormatId != null && !bytecodeFormatId.isEmpty()
+                && iv != null && iv.length > 0;
+        String sessionHash =
+                com.tim.xrscriptcapture.xr40.SealedMarks.sessionHash(sessionId);
+        boolean needEmit = false;
+        if (canEmit
+                && !com.tim.xrscriptcapture.xr40.SealedMarks.isConfirmed(dir, base)) {
+            com.tim.xrscriptcapture.xr40.SealedMarks.Pending pending =
+                    com.tim.xrscriptcapture.xr40.SealedMarks.readPending(dir, base);
+            // 同会话已有完整的一组在队列里重试，就不再合成；换了会话
+            // 或那组残了，才用当前 live payload 合成新的一组。
+            boolean currentGroupWaiting = pending != null
+                    && !sessionHash.isEmpty()
+                    && sessionHash.equals(pending.sessionHash)
+                    && com.tim.xrscriptcapture.xr40.SealedMarks
+                            .groupFilesPresent(dir, pending);
+            needEmit = !currentGroupWaiting;
         }
-        byte[] indexBytes = null;
+        if (!firstSave && !needEmit) {
+            return; // 该版已存过，且已入库或当前会话那组正在队列里
+        }
         byte[] jsonBytes = null;
         synchronized (CaptureStore.class) {
             try {
@@ -924,13 +1147,11 @@ public final class CaptureStore {
                     js.append("}");
                     jsonBytes = js.toString().getBytes(StandardCharsets.UTF_8);
                 }
-                String name = "共享模块 " + (module == null ? "" : module)
-                        + " cipher " + cipher.length + "B rev=" + shortRev
-                        + (firstSave ? " saved" : " 回填纳入上传");
-                indexBytes = buildIndexLineBytes("sealed-cipher", name, cipher.length,
-                        "", "xrs", "sealed/" + base + ".cipher");
-                dirBytes += cipher.length + (jsonBytes == null ? 0 : jsonBytes.length)
-                        + indexBytes.length;
+                // index 行先不拼：合成成没成这时还不知道，先写行就会
+                // 出现「回填纳入上传」记了、上传组其实没合成出来的假
+                // 记录。容量判断上面已经带了 4096 余量，行本身放得下；
+                // 行的字节数等拼出来再补进 dirBytes。
+                dirBytes += cipher.length + (jsonBytes == null ? 0 : jsonBytes.length);
                 capacityWarned = false;
             } catch (Throwable t) {
                 HookEntry.log("saveSealedCipher failed: " + t);
@@ -941,33 +1162,68 @@ public final class CaptureStore {
             dir.mkdirs();
         }
         if (firstSave) {
-            enqueueWrite(cipherFile, cipher, indexBytes);
+            // 备份先入写盘队列，index 行等合成结果出来再入队；队列
+            // 是先来先写，行不会跑到备份前面去。
+            enqueueWrite(cipherFile, cipher, null);
             enqueueWrite(jsonFile, jsonBytes, null);
+        }
+        boolean emitted = needEmit && emitSealedModuleGroup(module, base, dir,
+                sessionId, sessionHash, hostId, taskId, taskRevision,
+                bytecodeFormatId, cipher, iv);
+        // 文案只说真发生的事：合成失败就明写失败。失败也记一行，
+        // 不然界面上只看到模块一直没进库，查不到它卡在哪一步。
+        String what;
+        if (!needEmit) {
+            what = " saved"; // 只有首存且不用合成会走到这（见上面的早返回）
+        } else if (emitted) {
+            what = firstSave ? " saved，上传组已合成" : " 回填纳入上传";
         } else {
-            enqueueWrite(null, null, indexBytes);
+            what = firstSave ? " saved，上传组没合成成" : " 回填失败，上传组没合成成";
         }
-        if (needEmit) {
-            emitSealedModuleGroup(module, base, emittedFile, sessionId, hostId,
-                    taskId, taskRevision, bytecodeFormatId, cipher, iv);
+        byte[] indexBytes;
+        synchronized (CaptureStore.class) {
+            String name = "共享模块 " + (module == null ? "" : module)
+                    + " cipher " + cipher.length + "B rev=" + shortRev + what;
+            indexBytes = buildIndexLineBytes("sealed-cipher", name, cipher.length,
+                    "", "xrs", "sealed/" + base + ".cipher");
+            dirBytes += indexBytes.length;
         }
+        enqueueWrite(null, null, indexBytes);
     }
 
+    /** 上一组合成用的毫秒数，保证同进程内组后缀不重（见下）。 */
+    private static long lastSealedEmitTs = 0;
+
     /** 合成共享模块四件套组进 XR40Capture/data 并触发上传。
-     * params 五串顺序与 executeSealed 实参一致；任一字段缺失不合成
-     * （AAD 拼不全，面板 TAG 必失败），留标记缺失下次触发重试。 */
-    private static void emitSealedModuleGroup(String module, String base, File emittedFile,
-                                              String sessionId, String hostId, String taskId,
+     * params 五串顺序与 executeSealed 实参一致；字段齐不齐调用方已判过。
+     *
+     * 2026-12-20：这里不再写 .emitted。先写 .pending 映射（后缀+会话
+     * md5）再写三件套，上传靠映射把响应里这组的 cipher_name 对回
+     * 模块，面板逐组 ok 了才由上传方写确认标记。合成中途失败会留
+     * 一份指向残组的 .pending，下次触发发现文件不齐就重合成顶掉，
+     * 不丢模块、也不假装成功。
+     * 返回三件套是不是都落盘了，调用方拿它写 index 行——行记的是
+     * 结果，不是意图。 */
+    private static boolean emitSealedModuleGroup(String module, String base, File dir,
+                                              String sessionId, String sessionHash,
+                                              String hostId, String taskId,
                                               String taskRevision, String bytecodeFormatId,
                                               byte[] cipher, byte[] iv) {
         try {
-            if (sessionId == null || hostId == null || taskId == null
-                    || taskRevision == null || bytecodeFormatId == null
-                    || iv == null || iv.length == 0) {
-                HookEntry.log("sealed module emit skipped (missing AAD field): " + module);
-                return;
+            long ts;
+            synchronized (CaptureStore.class) {
+                // 后缀就是组身份：同线程同一毫秒合成两个模块会同名
+                // 互相覆盖（旧版有这个洞），这里把毫秒数推着走。
+                ts = Math.max(System.currentTimeMillis(), lastSealedEmitTs + 1);
+                lastSealedEmitTs = ts;
             }
-            long ts = System.currentTimeMillis();
             String suffix = "_" + ts + "_" + android.os.Process.myTid() + "_" + ts;
+            if (!com.tim.xrscriptcapture.xr40.SealedMarks.writePending(
+                    dir, base, suffix, sessionHash)) {
+                // 映射写不进去就别合成：没有映射，上传成功也对不上号。
+                HookEntry.log("sealed module emit skipped (pending write failed): " + module);
+                return false;
+            }
             String params = sessionId + "\n" + hostId + "\n" + taskId + "\n"
                     + taskRevision + "\n" + bytecodeFormatId;
             com.tim.xrscriptcapture.xr40.HookEntry4.saveAtomic(
@@ -977,12 +1233,13 @@ public final class CaptureStore {
             com.tim.xrscriptcapture.xr40.HookEntry4.saveAtomic(
                     "params" + suffix + ".txt",
                     params.getBytes(StandardCharsets.UTF_8));
-            // 标记最后写：合成中途失败下次触发重合成，不丢模块。
-            enqueueWrite(emittedFile, suffix.getBytes(StandardCharsets.UTF_8), null);
-            HookEntry.log("sealed module group emitted: " + module + suffix);
+            HookEntry.log("sealed module group emitted (pending confirm): "
+                    + module + suffix);
             com.tim.xrscriptcapture.xr40.Uploader.maybeUpload(null);
+            return true;
         } catch (Throwable t) {
             HookEntry.log("sealed module emit failed: " + module + " " + t);
+            return false;
         }
     }
 
@@ -1104,18 +1361,10 @@ public final class CaptureStore {
                     return;
                 }
                 dirBytes += bytes.length;
-                try {
-                    File dir = new File(DIR, "sealed");
-                    if (!dir.exists()) {
-                        dir.mkdirs();
-                    }
-                    try (FileOutputStream out = new FileOutputStream(
-                            new File(dir, "contexts.jsonl"), true)) {
-                        out.write(bytes);
-                    }
-                } catch (Throwable ignored) {
-                }
             }
+            // 2026-12-20：追加写也进写盘队列（旧版在抓包大锁里同步写，
+            // vt0 一行密文可达 100KB+）。队列 FIFO，同文件行序不变。
+            enqueueTask(WriteTask.appendTo(new File(DIR, "sealed/contexts.jsonl"), bytes));
         } catch (Throwable t) {
             HookEntry.log("saveSealedContext failed: " + t);
         }
@@ -1148,18 +1397,10 @@ public final class CaptureStore {
                     return;
                 }
                 dirBytes += bytes.length;
-                try {
-                    File dir = new File(DIR, "sealed");
-                    if (!dir.exists()) {
-                        dir.mkdirs();
-                    }
-                    try (FileOutputStream out = new FileOutputStream(
-                            new File(dir, "vt0.jsonl"), true)) {
-                        out.write(bytes);
-                    }
-                } catch (Throwable ignored) {
-                }
             }
+            // 2026-12-20：追加写也进写盘队列（旧版在抓包大锁里同步写，
+            // vt0 一行密文可达 100KB+）。队列 FIFO，同文件行序不变。
+            enqueueTask(WriteTask.appendTo(new File(DIR, "sealed/vt0.jsonl"), bytes));
         } catch (Throwable t) {
             HookEntry.log("noteSealedVt0 failed: " + t);
         }
@@ -1202,7 +1443,7 @@ public final class CaptureStore {
                     return;
                 }
                 String md5 = md5Hex(data);
-                String fileName = rpcFileName(op);
+                String fileName = datedRelPath(rpcFileName(op));
                 indexBytes = buildIndexLineBytes(hook, op, data.length, md5, "rpc", fileName);
                 file = new File(DIR, fileName);
                 dirBytes += data.length + indexBytes.length;
@@ -1287,17 +1528,24 @@ public final class CaptureStore {
         }
         sb.append("}");
         byte[] data = sb.toString().getBytes(StandardCharsets.UTF_8);
+        File file = null;
+        byte[] indexBytes = null;
         synchronized (CaptureStore.class) {
           try {
             if (!hasCapacity(data.length + 512)) return;
-            String fileName = "skip_summary_" + RPC_TS.format(new Date())
-                    + "_" + rpcSeq.incrementAndGet() + ".js";
-            byte[] indexBytes = buildIndexLineBytes("skip_summary", "skipped counts",
+            String fileName = datedRelPath("skip_summary_" + RPC_TS.format(new Date())
+                    + "_" + rpcSeq.incrementAndGet() + ".js");
+            indexBytes = buildIndexLineBytes("skip_summary", "skipped counts",
                     data.length, md5Hex(data), "trigger", fileName);
             dirBytes += data.length + indexBytes.length;
-            enqueueWrite(new File(DIR, fileName), data, indexBytes);
+            file = new File(DIR, fileName);
           } catch (Throwable ignored) {
           }
+        }
+        // 入队在锁外（2026-12-20）：队列满时 enqueueWrite 会等 2 秒再直写，
+        // 旧版这三处在锁内入队，磁盘一堵就把抓包大锁一起堵死。
+        if (file != null) {
+            enqueueWrite(file, data, indexBytes);
         }
     }
 
@@ -1327,7 +1575,7 @@ public final class CaptureStore {
                     return;
                 }
                 String md5 = md5Hex(data);
-                String fileName = mtopFileName(api);
+                String fileName = datedRelPath(mtopFileName(api));
                 indexBytes = buildIndexLineBytes(hook, api, data.length, md5, "mtop", fileName);
                 file = new File(DIR, fileName);
                 dirBytes += data.length + indexBytes.length;
@@ -1506,6 +1754,8 @@ enqueueWrite((File) record[0], (byte[]) record[1], (byte[]) record[2]);
             sb.append(",\"args\":\"").append(jsonEsc(argsText == null ? "" : argsText)).append("\"");
             sb.append("}");
             byte[] data = sb.toString().getBytes(StandardCharsets.UTF_8);
+            File file;
+            byte[] indexBytes;
             synchronized (CaptureStore.class) {
                 if (!hasCapacity(data.length + 512)) {
                     onCapacityHit();
@@ -1514,16 +1764,16 @@ enqueueWrite((File) record[0], (byte[]) record[1], (byte[]) record[2]);
                 String md5 = md5Hex(data);
                 String safeMethod = (methodName == null || methodName.isEmpty())
                         ? "ri3" : methodName.replaceAll("[^A-Za-z0-9._-]+", "_");
-                String fileName = "ri3_" + safeMethod + "_"
+                String fileName = datedRelPath("ri3_" + safeMethod + "_"
                         + RPC_TS.format(new Date())
-                        + "_" + rpcSeq.incrementAndGet() + ".js";
-                byte[] indexBytes = buildIndexLineBytes("ri3.call",
+                        + "_" + rpcSeq.incrementAndGet() + ".js");
+                indexBytes = buildIndexLineBytes("ri3.call",
                         "ri3 " + methodName, data.length, md5, "http", fileName);
-                File file = new File(DIR, fileName);
+                file = new File(DIR, fileName);
                 dirBytes += data.length + indexBytes.length;
                 capacityWarned = false;
-                enqueueWrite(file, data, indexBytes);
             }
+            enqueueWrite(file, data, indexBytes); // 锁外入队，见 noteSkipped
             // v2.0.12 诊断：ri3 真抓到过一次就标绿（证明钩子在工作，不只看装没装上）。
             // 只在状态变化时写一次文件，避免每次捕获都写盘。
             int[] st = hookPointStates.get("ri3");
@@ -1550,6 +1800,8 @@ enqueueWrite((File) record[0], (byte[]) record[1], (byte[]) record[2]);
             sb.append(",\"response\":\"").append(jsonEsc(responseText == null ? "" : responseText)).append("\"");
             sb.append("}");
             byte[] data = sb.toString().getBytes(StandardCharsets.UTF_8);
+            File file;
+            byte[] indexBytes;
             synchronized (CaptureStore.class) {
                 if (!hasCapacity(data.length + 512)) {
                     onCapacityHit();
@@ -1558,16 +1810,16 @@ enqueueWrite((File) record[0], (byte[]) record[1], (byte[]) record[2]);
                 String md5 = md5Hex(data);
                 String safeMethod = (methodName == null || methodName.isEmpty())
                         ? "ri3" : methodName.replaceAll("[^A-Za-z0-9._-]+", "_");
-                String fileName = "ri3_" + safeMethod + "_resp_"
+                String fileName = datedRelPath("ri3_" + safeMethod + "_resp_"
                         + RPC_TS.format(new Date())
-                        + "_" + rpcSeq.incrementAndGet() + ".js";
-                byte[] indexBytes = buildIndexLineBytes("ri3.call",
+                        + "_" + rpcSeq.incrementAndGet() + ".js");
+                indexBytes = buildIndexLineBytes("ri3.call",
                         "ri3 " + methodName + " resp", data.length, md5, "http", fileName);
-                File file = new File(DIR, fileName);
+                file = new File(DIR, fileName);
                 dirBytes += data.length + indexBytes.length;
                 capacityWarned = false;
-                enqueueWrite(file, data, indexBytes);
             }
+            enqueueWrite(file, data, indexBytes); // 锁外入队，见 noteSkipped
         } catch (Throwable t) {
             HookEntry.log("noteRi3Response failed: " + t);
         }
@@ -1600,7 +1852,7 @@ enqueueWrite((File) record[0], (byte[]) record[1], (byte[]) record[2]);
                 return null;
             }
             String md5 = md5Hex(data);
-            String fileName = httpFileName(url);
+            String fileName = datedRelPath(httpFileName(url));
             String name = (method == null || method.isEmpty() ? "?" : method)
                     + " " + url;
             byte[] indexBytes = buildIndexLineBytes(
@@ -1774,7 +2026,7 @@ enqueueWrite((File) record[0], (byte[]) record[1], (byte[]) record[2]);
                 return null;
             }
             String md5 = md5Hex(data);
-            String fileName = miniHttpFileName(url);
+            String fileName = datedRelPath(miniHttpFileName(url));
             String name = (method == null || method.isEmpty() ? "?" : method)
                     + (url == null || url.isEmpty() ? "" : " " + url);
             String hook = hookName == null || hookName.isEmpty() ? "minihttp" : hookName;
@@ -2116,43 +2368,67 @@ enqueueWrite((File) record[0], (byte[]) record[1], (byte[]) record[2]);
         noteSealedEvent("xr40sealed", name, "xrs");
     }
 
-    // ---- 容量上限（v2.0） ----
+    // ---- 容量上限（v2.0；2026-12-20 改持久化计数，冷启动不扫目录） ----
 
     /**
      * 抓取目录总容量上限（MB），整个目录，不是每天。超了就停写新内容，
      * status.log 提示一句；清空后恢复。unlimited 勾上时忽略上限。
-     * dirBytes 是目录实际占用的累计值：进程启动时扫一次目录，之后每次
-     * 写文件/写 index 累加；容量将满时重扫一次校准（外部删文件会让累计值
-     * 偏大，重扫可纠正）。status.log（自限 64KB）与点名册文件（覆盖写，
-     * 几 KB）不计入累计值，但初次扫描时包含在内，误差可忽略。
+     *
+     * 占用计数（2026-12-20，根因三）：旧版冷启动在写盘线程全目录逐文件
+     * stat（分身 41,101 个、主应用 58,054 个平铺文件），更糟的是
+     * hasCapacity 只要判超限就在 CaptureStore.class 锁内重扫一遍，而且
+     * 满了之后每一条 capture 都会再扫一遍。现在：
+     * - 基数读持久化计数文件 dir_bytes.txt（一行「字节 代次 校准时间」），
+     *   之后每次写文件/写 index 在内存里累加，写盘线程每 10 秒至多落盘
+     *   一次计数。CaptureIndexDb 用不了——它在工具 App 私有目录里，
+     *   支付宝进程读不到，所以计数只能放抓取目录本身。
+     * - 计数缺失（首次升级）或校准超过 7 天：延迟两分钟、低优先级线程
+     *   全量数一次，避开冷启动；这期间按现有计数判断，宁可短暂多抓。
+     * - 判满时不扫、不碰文件，只排一个后台检查（10 秒节流）：先看计数
+     *   文件是不是被工具 App 重置过（清空/按分类删/手动重扫都会换代次
+     *   写新基数），是就直接采用；不是且距上次全量校准超过 10 分钟，
+     *   才后台全量数一次（外部手工删文件的纠正靠这条，代价是清空后
+     *   最多晚十来分钟恢复，不再拿类加载和 capture 线程去换即时）。
+     * - 多进程（主进程 + 小程序进程等）各记各的增量：落盘前先读文件，
+     *   同代次时把本进程增量加在文件基数上，不互相覆盖；代次更新说明
+     *   有人重置或校准过，整份采用文件值。进程被杀最多丢 10 秒增量，
+     *   周校准和判满校准会把误差收回来。2026-12-20 审计补三道：采用
+     *   只认更新代次（倒退的是慢进程写回的旧值）、写前再读一次发现
+     *   竞态就放弃这一轮、全量扫描（冷启动校准 + 判满）只许主进程跑，
+     *   子进程判满只查计数文件有没有被重置。
+     * - 校准口径改为递归全目录（含日期子目录与 sealed/），旧版只数顶层
+     *   文件、sealed 只在运行时累加，重启就丢；XR40Capture 是同级另一
+     *   个目录，仍只在运行时累加（与旧版一致，重启/校准后不含它）。
+     * status.log（自限 64KB）与点名册文件（覆盖写，几 KB）不计入累计值，
+     * 但校准时包含在内，误差可忽略。
      */
     private static long dirBytes = 0;
     private static boolean capacityInit = false;
     private static boolean capacityWarned = false;
+    /** 持久化容量计数（见上）。工具 App 的清空/重扫也写它，勿当抓取文件删。 */
+    static final File CAPACITY_FILE = new File(DIR, "dir_bytes.txt");
+    /** 计数代次：每次外部重置/全量校准换一个（毫秒时间戳），进程据此
+     * 区分「别人推进了计数」和「计数被重置了」。只在抓包大锁内读写。 */
+    private static long capacityGen = 0;
+    private static volatile long capacityCalibratedAt = 0;
+    /** 上次与计数文件对齐时的 dirBytes，落盘时算本进程增量用。 */
+    private static long lastSyncedDirBytes = 0;
+    private static final long CAPACITY_PERSIST_EVERY_MS = 10_000L;
+    private static final long CAPACITY_CHECK_THROTTLE_MS = 10_000L;
+    private static final long CAPACITY_SCAN_THROTTLE_MS = 10L * 60_000L;
+    private static final long CAPACITY_CALIBRATE_DELAY_MS = 2L * 60_000L;
+    private static final long CAPACITY_CALIBRATE_MAX_AGE_MS = 7L * 24 * 3600_000L;
+    /** 写盘线程专用（persist 只在写盘线程跑）。 */
+    private static long lastCapacityPersistAt = 0;
+    private static volatile long lastCapacityCheckAt = 0;
+    private static volatile long lastCapacityScanAt = 0;
+    private static final java.util.concurrent.atomic.AtomicBoolean capacityCheckScheduled =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    private static volatile boolean capacityCheckUrgent = false;
+    private static volatile boolean capacityScanWanted = false;
 
-    /** 进程启动时扫一次目录，算出当前占用；失败时按 0 计（宁可多抓，不可停抓）。 */
-    private static void ensureCapacityInit() {
-        if (capacityInit) {
-            return;
-        }
-        capacityInit = true;
-        try {
-            long total = 0;
-            File[] files = DIR.listFiles();
-            if (files != null) {
-                for (File f : files) {
-                    if (f.isFile()) {
-                        total += f.length();
-                    }
-                }
-            }
-            dirBytes = total;
-        } catch (Throwable ignored) {
-            dirBytes = 0;
-        }
-    }
-
-    /** 还能不能再写 needBytes 字节。unlimited 时永远能写。 */
+    /** 还能不能再写 needBytes 字节（调用方持有抓包大锁）。unlimited 时
+     * 永远能写。判满只排后台检查，锁内绝不扫目录、绝不读文件。 */
     private static boolean hasCapacity(long needBytes) {
         if (settingsUnlimited) {
             return true;
@@ -2160,12 +2436,414 @@ enqueueWrite((File) record[0], (byte[]) record[1], (byte[]) record[2]);
         long capMb = settingsCapacityMb <= 0 ? DEFAULT_CAPACITY_MB : settingsCapacityMb;
         long capBytes = capMb * 1024L * 1024L;
         if (dirBytes + needBytes > capBytes) {
-            // 接近上限：重扫一次目录校准，外部删文件可能腾出了空间
-            capacityInit = false;
-            ensureCapacityInit();
-            return dirBytes + needBytes <= capBytes;
+            scheduleCapacityCheck(0, false);
+            return false;
         }
         return true;
+    }
+
+    /** 读计数文件，返回 {字节, 代次, 校准时间}；缺失/损坏返回 null。 */
+    private static long[] readCapacityCounter() {
+        try {
+            if (!CAPACITY_FILE.exists()) {
+                return null;
+            }
+            String text = new String(readAllBytes(CAPACITY_FILE), StandardCharsets.UTF_8).trim();
+            String[] parts = text.split("\\s+");
+            if (parts.length < 3) {
+                return null;
+            }
+            long bytes = Long.parseLong(parts[0]);
+            if (bytes < 0) {
+                return null;
+            }
+            return new long[]{bytes, Long.parseLong(parts[1]), Long.parseLong(parts[2])};
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void writeCapacityCounterFile(long bytes, long gen, long calibratedAt) {
+        try {
+            ensureDir();
+            writeFileAtomic(CAPACITY_FILE,
+                    (bytes + " " + gen + " " + calibratedAt + "\n")
+                            .getBytes(StandardCharsets.UTF_8));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 工具 App 侧：清空/按分类删/手动重扫后把实测占用写成新一代计数，
+     * 支付宝进程下次落盘或判满检查时整份采用，不用重启。 */
+    public static void resetCapacityCounter(long bytes) {
+        long now = System.currentTimeMillis();
+        writeCapacityCounterFile(Math.max(0, bytes), now, now);
+    }
+
+    /** 计数文件里的占用字节；没有计数返回 -1（设置页显示用，免得每次扫目录）。 */
+    public static long readCapacityCounterBytes() {
+        long[] c = readCapacityCounter();
+        return c == null || c[2] == 0 ? -1 : c[0];
+    }
+
+    /** 工具 App 显示用的全目录占用：主页与设置页共用这一个口径
+     * （2026-12-20 审计，原在 SettingsActivity 里，主页走的是数据库
+     * meta 的增量累计——只加 index 行的大小、漏 index 本身与 sealed，
+     * 两页数字对不上）。先读持久化容量计数，有就不扫目录；没计数
+     * （首次升级、校准还没跑）才递归实测一次，顺带把计数写上，
+     * 所以全量扫描至多发生一次。只准后台线程调。 */
+    static long dirTotalBytes() {
+        long counted = readCapacityCounterBytes();
+        if (counted >= 0) {
+            return counted;
+        }
+        long total = scanDirBytesRecursive(DIR);
+        resetCapacityCounter(total);
+        return total;
+    }
+
+    /** 计数文件代次更新才整份采用（外部重置/别的进程校准过）；采用了
+     * 返回 true。只认「更新」不认「不同」（2026-12-20 审计）：慢进程
+     * 可能把旧代次写回文件盖掉新代次（写前再读只能收窄这个窗口、
+     * 消不掉），本进程要是把倒退的代次也整份采用，清空前的占用就
+     * 复活了。旧代次文件由 persist 当过期处理，用本进程的新代次盖回。 */
+    private static boolean adoptCapacityCounterIfReset(long[] counter) {
+        if (counter == null) {
+            return false;
+        }
+        synchronized (CaptureStore.class) {
+            if (counter[1] <= capacityGen) {
+                return false;
+            }
+            dirBytes = counter[0];
+            capacityGen = counter[1];
+            capacityCalibratedAt = counter[2];
+            lastSyncedDirBytes = counter[0];
+            capacityWarned = false;
+            return true;
+        }
+    }
+
+    /** 写盘线程：到点把计数落盘（10 秒至多一次）。先读文件再合并，
+     * 多进程增量不互相覆盖；文件 IO 全在锁外，锁内只做算术。 */
+    private static void persistCapacityCounterIfDue() {
+        long now = System.currentTimeMillis();
+        if (now - lastCapacityPersistAt < CAPACITY_PERSIST_EVERY_MS) {
+            return;
+        }
+        lastCapacityPersistAt = now;
+        long[] file = readCapacityCounter();
+        if (adoptCapacityCounterIfReset(file)) {
+            return;
+        }
+        if (file == null && capacityCalibratedAt == 0) {
+            // 还没校准过（首次升级）：别把本进程这点增量写成「计数」，
+            // 设置页会把接近 0 当真占用显示。等延迟校准写第一份。
+            return;
+        }
+        long toWrite;
+        long mergeAdjust;
+        long gen;
+        long calibratedAt;
+        synchronized (CaptureStore.class) {
+            if (!capacityInit) {
+                return;
+            }
+            // 只有同代次的文件才配当基数。文件代次更旧 = 慢进程把重置/
+            // 校准前的值写回来了，拿它合并等于让清空前的占用复活；这时
+            // 只写本进程的值，把新代次盖回去。合并先只算不落账：下面
+            // 写前再读发现竞态要放弃这一轮，提前改了 dirBytes 的话，
+            // 下一轮会把别人推进的那段再加一遍。
+            boolean sameGen = file != null && file[1] == capacityGen;
+            long merged = dirBytes;
+            if (sameGen && file[0] > lastSyncedDirBytes) {
+                // 别的进程推进过：本进程增量加在文件基数上。
+                merged = file[0] + Math.max(0, dirBytes - lastSyncedDirBytes);
+            }
+            if (sameGen && merged == lastSyncedDirBytes && merged == file[0]) {
+                return; // 没变化，不写盘
+            }
+            toWrite = merged;
+            mergeAdjust = merged - dirBytes;
+            gen = capacityGen;
+            calibratedAt = capacityCalibratedAt;
+        }
+        // 写前再读一次（2026-12-20 审计）：读—算—写之间别人可能已
+        // 重置/校准（换代次）或推进同代次，照旧值写下去就是拿旧基数
+        // 盖新事实。代次变新 → 放弃写、整份采用；同代次字节变了 →
+        // 放弃这一轮，下一轮重新合并（增量还在 dirBytes/lastSynced 的
+        // 差里，没落账就不会重复计）。再读仍消不掉竞态（两次读与写
+        // 之间总有缝），但 adopt 只认更新代次 + 旧文件不作基数，保证
+        // 被盖掉的新代次会在持有它的进程下一轮落盘时盖回来。
+        long[] latest = readCapacityCounter();
+        if (latest != null && latest[1] > gen) {
+            adoptCapacityCounterIfReset(latest);
+            return;
+        }
+        synchronized (CaptureStore.class) {
+            if (gen != capacityGen) {
+                return; // 本进程内刚校准/采用过，这一轮的基数已过期
+            }
+        }
+        if (latest != null && latest[1] == gen
+                && (file == null || file[1] != gen || latest[0] != file[0])) {
+            return;
+        }
+        writeCapacityCounterFile(toWrite, gen, calibratedAt);
+        synchronized (CaptureStore.class) {
+            if (gen == capacityGen) {
+                // 写出去了才把合并落账；算账期间新抓的增量在 dirBytes
+                // 里，只加调整量不会把它们抹掉。
+                dirBytes += mergeAdjust;
+                lastSyncedDirBytes = toWrite;
+            }
+        }
+    }
+
+    /** 排一次后台容量检查。delayMs>0 是冷启动延迟校准，期间来了判满的
+     * 立即请求会把等待打断；同一时刻至多一个检查线程。 */
+    private static void scheduleCapacityCheck(final long delayMs, boolean forceScan) {
+        if (delayMs <= 0) {
+            long now = System.currentTimeMillis();
+            if (now - lastCapacityCheckAt < CAPACITY_CHECK_THROTTLE_MS) {
+                return;
+            }
+            lastCapacityCheckAt = now;
+        }
+        if (capacityCheckScheduled.getAndSet(true)) {
+            if (delayMs <= 0) {
+                capacityCheckUrgent = true;
+            }
+            if (forceScan) {
+                capacityScanWanted = true;
+            }
+            return;
+        }
+        capacityScanWanted = forceScan;
+        capacityCheckUrgent = delayMs <= 0;
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    long deadline = System.currentTimeMillis() + Math.max(0, delayMs);
+                    while (!capacityCheckUrgent
+                            && System.currentTimeMillis() < deadline) {
+                        Thread.sleep(500);
+                    }
+                    // 先看工具 App 是不是重置过（清空/重扫）：是就不用扫。
+                    // 这半边每个进程都跑——子进程判满后靠它在清空后恢复。
+                    if (adoptCapacityCounterIfReset(readCapacityCounter())) {
+                        return;
+                    }
+                    // 全量扫描只许主进程（2026-12-20 审计，判满扫描与
+                    // 冷启动校准同一道门）：五万文件逐个 stat 不该每个
+                    // 抓包子进程各来一遍，还各换一代次。子进程判满且
+                    // 没人重置时就停在满状态，等主进程校准/用户清空后
+                    // 下次判满检查采用新代次。进程判定放后台线程里做，
+                    // hasCapacity 在抓包大锁内只排队、不读 cmdline。
+                    if (!isMainProcess()) {
+                        return;
+                    }
+                    long now = System.currentTimeMillis();
+                    if (!capacityScanWanted
+                            && now - lastCapacityScanAt < CAPACITY_SCAN_THROTTLE_MS) {
+                        return;
+                    }
+                    lastCapacityScanAt = now;
+                    long genBefore;
+                    synchronized (CaptureStore.class) {
+                        genBefore = capacityGen;
+                    }
+                    long scanned = scanDirBytesRecursive(DIR);
+                    // 扫描要跑好几秒，期间工具 App 可能清空并换了代次；
+                    // 扫到的数横跨清空前后，不能拿它盖重置值。发现更新
+                    // 代次就放弃这次扫描、整份采用。
+                    long[] latest = readCapacityCounter();
+                    if (latest != null && latest[1] > genBefore) {
+                        adoptCapacityCounterIfReset(latest);
+                        return;
+                    }
+                    long gen = System.currentTimeMillis();
+                    synchronized (CaptureStore.class) {
+                        // 扫描期间新写的记录要么已被扫到、要么差几条，
+                        // 整份采用实测值（误差由下次校准收），换代次让
+                        // 其它进程也整份采用，不再各自累加旧基数。
+                        dirBytes = scanned;
+                        capacityGen = gen;
+                        capacityCalibratedAt = gen;
+                        lastSyncedDirBytes = scanned;
+                        capacityWarned = false;
+                    }
+                    writeCapacityCounterFile(scanned, gen, gen);
+                } catch (Throwable ignored) {
+                } finally {
+                    capacityScanWanted = false;
+                    capacityCheckUrgent = false;
+                    capacityCheckScheduled.set(false);
+                }
+            }
+        }, "XRScriptCapture-capacity");
+        t.setDaemon(true);
+        t.setPriority(Thread.MIN_PRIORITY);
+        t.start();
+    }
+
+    /** 递归数目录占用（日期子目录、sealed/ 都含）。只准在后台线程调：
+     * 延迟校准、判满校准、工具 App 的重扫/清空后重算。冷启动和 capture
+     * 路径不许碰它。每数 2,000 个文件让一次 CPU，磁盘忙时不跟前台抢。 */
+    static long scanDirBytesRecursive(File dir) {
+        long[] acc = new long[]{0, 0}; // {字节, 文件数}
+        scanDirBytesRecursive(dir, 0, acc);
+        return acc[0];
+    }
+
+    private static void scanDirBytesRecursive(File dir, int depth, long[] acc) {
+        if (dir == null || depth > 4) {
+            return;
+        }
+        File[] files;
+        try {
+            files = dir.listFiles();
+        } catch (Throwable ignored) {
+            return;
+        }
+        if (files == null) {
+            return;
+        }
+        for (File f : files) {
+            if (f.isDirectory()) {
+                scanDirBytesRecursive(f, depth + 1, acc);
+            } else if (f.isFile()) {
+                acc[0] += f.length();
+                if (++acc[1] % 2000 == 0) {
+                    Thread.yield();
+                }
+            }
+        }
+    }
+
+    // ---- 日期子目录（2026-12-20）：新抓包进 yyyy-MM-dd/，旧平铺不动 ----
+
+    /**
+     * 新内容文件写进日期子目录，index 的 file 字段存相对路径
+     * （如 2026-12-20/rpc_....js）。这是兼容的关键：所有按 index 读文件
+     * 的路径本来就是 new File(DIR, e.file)，相对路径带斜杠直接成立
+     * （sealed/ 密文早就这么存了）；旧记录的 file 是平铺文件名，同样
+     * 成立，旧数据不用搬、不会重传（去重认 md5，不认路径）。只有扫目录
+     * 的几处要认子目录，统一走 listTopAndDatedFiles。
+     * 不进日期子目录的：index/status/设置/计数等顶层小文件、点名册
+     * （每天每进程一个，覆盖写）、sealed/（已有自己的目录与去重标记）、
+     * XR40Capture/data 四件套（同级另一目录，上传器按平铺配组+删文件，
+     * 量级由上传清理控制，动它收益小风险大）。
+     */
+    private static volatile String cachedDayDir = null;
+    private static volatile long cachedDayDirUntil = 0;
+    private static final Object DAY_DIR_LOCK = new Object();
+
+    /** 今天的日期子目录名（系统时区，缓存到午夜；capture 高频调，
+     * 不能每次拼 SimpleDateFormat + 反射读时区）。 */
+    static String dayDirName() {
+        long now = System.currentTimeMillis();
+        String day = cachedDayDir;
+        if (day != null && now < cachedDayDirUntil) {
+            return day;
+        }
+        synchronized (DAY_DIR_LOCK) {
+            day = cachedDayDir;
+            if (day != null && now < cachedDayDirUntil) {
+                return day;
+            }
+            return computeDayDirLocked(now);
+        }
+    }
+
+    private static String computeDayDirLocked(long now) {
+        String day;
+        java.util.Calendar cal = java.util.Calendar.getInstance(systemTimeZone());
+        cal.setTimeInMillis(now);
+        day = String.format(Locale.US, "%04d-%02d-%02d",
+                cal.get(java.util.Calendar.YEAR),
+                cal.get(java.util.Calendar.MONTH) + 1,
+                cal.get(java.util.Calendar.DAY_OF_MONTH));
+        cal.set(java.util.Calendar.HOUR_OF_DAY, 0);
+        cal.set(java.util.Calendar.MINUTE, 0);
+        cal.set(java.util.Calendar.SECOND, 0);
+        cal.set(java.util.Calendar.MILLISECOND, 0);
+        cal.add(java.util.Calendar.DAY_OF_MONTH, 1);
+        cachedDayDir = day;
+        cachedDayDirUntil = cal.getTimeInMillis();
+        return day;
+    }
+
+    /** 内容文件名 → 带日期子目录的相对路径（index 与落盘共用同一个串）。 */
+    private static String datedRelPath(String fileName) {
+        return dayDirName() + "/" + fileName;
+    }
+
+    /** 是不是日期子目录名（yyyy-MM-dd，月日范围也验，免得把别的目录当抓包目录）。 */
+    static boolean isDateDirName(String name) {
+        if (name == null || name.length() != 10
+                || name.charAt(4) != '-' || name.charAt(7) != '-') {
+            return false;
+        }
+        for (int i = 0; i < 10; i++) {
+            if (i == 4 || i == 7) {
+                continue;
+            }
+            char c = name.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        int month = (name.charAt(5) - '0') * 10 + (name.charAt(6) - '0');
+        int day = (name.charAt(8) - '0') * 10 + (name.charAt(9) - '0');
+        return month >= 1 && month <= 12 && day >= 1 && day <= 31;
+    }
+
+    /** 相对路径是不是日期子目录里的文件（如 2026-12-20/x.js）。 */
+    static boolean isDatedRelPath(String rel) {
+        return rel != null && rel.length() > 11 && rel.charAt(10) == '/'
+                && isDateDirName(rel.substring(0, 10))
+                && rel.indexOf('/', 11) < 0;
+    }
+
+    /** 列顶层文件 + 日期子目录里的文件，键是相对路径（旧平铺就是文件名）。
+     * sealed/ 不进来（它有自己的索引语义，扫目录对账本来就跳过含 / 的
+     * 记录）。只准后台线程调，目录大时这趟本身不便宜。 */
+    static java.util.LinkedHashMap<String, File> listTopAndDatedFiles(File dir) {
+        java.util.LinkedHashMap<String, File> out = new java.util.LinkedHashMap<>();
+        if (dir == null) {
+            return out;
+        }
+        File[] top = dir.listFiles();
+        if (top == null) {
+            return out;
+        }
+        for (File f : top) {
+            if (f.isFile()) {
+                out.put(f.getName(), f);
+            } else if (f.isDirectory() && isDateDirName(f.getName())) {
+                File[] inner = f.listFiles();
+                if (inner != null) {
+                    for (File g : inner) {
+                        if (g.isFile()) {
+                            out.put(f.getName() + "/" + g.getName(), g);
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    /** 文件相对抓取目录的路径（上传队列持久化用）；不在目录下退回文件名。 */
+    static String relativePath(File f) {
+        if (f == null) {
+            return "";
+        }
+        String base = DIR.getAbsolutePath() + "/";
+        String path = f.getAbsolutePath();
+        return path.startsWith(base) ? path.substring(base.length()) : f.getName();
     }
 
     /** 容量满时在 status.log 提示一句（同一次满只提示一次，写成功后复位）。 */
@@ -2555,7 +3233,10 @@ enqueueWrite((File) record[0], (byte[]) record[1], (byte[]) record[2]);
     public static final String[] HOOK_LABELS = {
             "RPC", "Mtop", "脚本", "厂商 HTTP", "xlight", "H5", "触发", "小程序"};
     public static final File HOOKS_FILE = new File(DIR, "hooks.json");
-    private static long hooksFileMtime = -2; // -2 = 从未读过
+    private static long hooksFileMtime = -2; // -2 = 从未读过/保存后强制重读
+    /** 上次真去 stat hooks.json 的时刻（nanoTime，只在抓包大锁内读写）。 */
+    private static long hooksLastStatNanos = 0;
+    private static final long HOOKS_STAT_THROTTLE_NANOS = 2_000_000_000L;
     private static boolean[] hooksEnabled = {true, true, true, true, true, true, true, true};
 
     // ---- Hook 点模型（v2.0.8，§4.2/§4.3；v2.0.46 下线 3.7.6 专用点） ----
@@ -2725,7 +3406,16 @@ enqueueWrite((File) record[0], (byte[]) record[1], (byte[]) record[2]);
     private static final java.util.Map<String, String> hookPointDetails =
             new java.util.HashMap<>();
 
-    /** hook 进程调用：更新某点的诊断状态并落盘（供 UI 读）。 */
+    /** 队列里是否已有一份待写的 hook_status 快照（合并用）。 */
+    private static final java.util.concurrent.atomic.AtomicBoolean hookStatusQueued =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    /** hook 进程调用：更新某点的诊断状态并排队落盘（供 UI 读）。
+     * 2026-12-20：旧版在抓包大锁里原子写 + fsync，而它常在类加载锁里
+     * 被调（maybeHookClass 装完一个点就标灯）——和 status() 同一条
+     * ANR 链，只是文件更小。现在只更新内存、往写盘队列丢一个「写最新
+     * 快照」的标记；队列里已有标记就合并（写盘时才取快照，取的必然是
+     * 最新状态），队列满就丢这次，心跳 60 秒后会再排。 */
     public static void setHookPointState(String pointKey, int state, String detail) {
         if (pointKey == null || pointKey.isEmpty()) {
             return;
@@ -2733,8 +3423,22 @@ enqueueWrite((File) record[0], (byte[]) record[1], (byte[]) record[2]);
         synchronized (CaptureStore.class) {
             hookPointStates.put(pointKey, new int[]{state, (int) (System.currentTimeMillis() / 1000)});
             hookPointDetails.put(pointKey, detail == null ? "" : detail);
-            writeHookStatusLocked();
         }
+        enqueueHookStatus();
+    }
+
+    private static void enqueueHookStatus() {
+        if (hookStatusQueued.getAndSet(true)) {
+            return; // 已有一份在排队，写的时候取最新快照
+        }
+        if (!writeQueue.offer(WriteTask.hookStatus())) {
+            hookStatusQueued.set(false);
+        }
+        // 与 status() 同规矩：诊断入队不拉写盘线程。否则子进程标一次灯、
+        // 或心跳 60 秒一到，writerInit 照样在 :push/:tools 里跑起来，
+        // status 那半边修了也白修。主进程在 handleLoadPackage 已拉起，
+        // 子进程的灯等它第一次真抓包时随队列落盘（没抓包的子进程本来
+        // 也没什么可上报的，整文件覆盖的 hook_status 归主进程写更对）。
     }
 
     /** 心跳（v2.0.35）：hook 进程每 60 秒调一次，只刷新 hook_status.json
@@ -2742,9 +3446,7 @@ enqueueWrite((File) record[0], (byte[]) record[1], (byte[]) record[2]);
      * LSPosed 里停用后 hook 不跑、心跳停，旧文件里的绿灯再也不会被当成
      * “已激活”。只重写文件，不改各点状态。 */
     public static void touchHookStatus() {
-        synchronized (CaptureStore.class) {
-            writeHookStatusLocked();
-        }
+        enqueueHookStatus();
     }
 
     /** hook 进程调用：读某点当前状态（没上报过返回灰灯）。v2.0.14：重试收尾
@@ -2759,10 +3461,13 @@ enqueueWrite((File) record[0], (byte[]) record[1], (byte[]) record[2]);
         }
     }
 
-    /** 把内存里的点状态写成 hook_status.json（调用方持有锁）。 */
-    private static void writeHookStatusLocked() {
-        try {
-            ensureDir();
+    /** 写盘线程专用：把内存里的点状态写成 hook_status.json。先清排队
+     * 标记再取快照——快照之后来的更新会重新排一份，不会丢。快照在锁内
+     * 拼（纯内存），写文件在锁外。 */
+    private static void writeHookStatusNow() {
+        hookStatusQueued.set(false);
+        byte[] data;
+        synchronized (CaptureStore.class) {
             StringBuilder sb = new StringBuilder();
             sb.append("{\"updated\":").append(System.currentTimeMillis());
             sb.append(",\"points\":{");
@@ -2779,7 +3484,10 @@ enqueueWrite((File) record[0], (byte[]) record[1], (byte[]) record[2]);
                 sb.append(",\"detail\":\"").append(jsonEsc(detail)).append("\"}");
             }
             sb.append("}}");
-            byte[] data = sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            data = sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        }
+        try {
+            ensureDir();
             writeFileAtomic(HOOK_STATUS_FILE, data);
         } catch (Throwable ignored) {
         }
@@ -2831,6 +3539,7 @@ enqueueWrite((File) record[0], (byte[]) record[1], (byte[]) record[2]);
                 java.util.Arrays.fill(exp, true);
                 hookPointExplicit = exp;
                 hooksFileMtime = -2; // 强制下次重读
+                hooksLastStatNanos = 0; // 强制重读不吃 2 秒节流
                 return true;
             } catch (Throwable ignored) {
                 return false;
@@ -2908,6 +3617,7 @@ enqueueWrite((File) record[0], (byte[]) record[1], (byte[]) record[2]);
                 java.util.Arrays.fill(exp, true);
                 hookPointExplicit = exp;
                 hooksFileMtime = -2; // 强制下次重读
+                hooksLastStatNanos = 0; // 强制重读不吃 2 秒节流
                 return true;
             } catch (Throwable ignored) {
                 return false;
@@ -2971,13 +3681,16 @@ enqueueWrite((File) record[0], (byte[]) record[1], (byte[]) record[2]);
             } catch (Throwable ignored) {
             }
         }
-        File[] files = DIR.listFiles();
-        if (files != null) {
-            for (File f : files) {
+        // 2026-12-20：顶层平铺 + 日期子目录一起数，indexed 里存的是
+        // 相对路径，旧记录就是文件名，两边口径一致。
+        {
+            for (java.util.Map.Entry<String, File> entry : listTopAndDatedFiles(DIR).entrySet()) {
+                File f = entry.getValue();
                 String n = f.getName();
-                if (!f.isFile() || indexed.contains(n) || n.equals("index.jsonl")
+                if (indexed.contains(entry.getKey()) || n.equals("index.jsonl")
                         || n.equals("status.log") || n.equals("capture_settings.json")
-                        || n.equals("hooks.json") || n.startsWith("rpc_census_")) {
+                        || n.equals("hooks.json") || n.equals("dir_bytes.txt")
+                        || n.startsWith("rpc_census_")) {
                     continue;
                 }
                 String kind;
@@ -3154,8 +3867,23 @@ enqueueWrite((File) record[0], (byte[]) record[1], (byte[]) record[2]);
      * 注意 "mtop" 既是大类键又是点键：大类值只从 points 对象之前的
      * 部分取（jsonBeforePoints），点值只从 points 对象内取，两边
      * 互不串——否则新文件 {"mtop":false,"points":{"mtop":true}} 会
-     * 把点值误读成大类值。 */
+     * 把点值误读成大类值。
+     * 2026-12-20 审计：连 mtime 检查一起 2 秒节流。旧版每次
+     * isHookPointEnabled 都 exists()+lastModified() 两次 stat，而它常在
+     * 类加载锁里被连着调（装一个类要问好几个点），磁盘一慢就全堵在
+     * 后面；文件损坏时更糟，mtime 不推进、每次调用都把文件重读一遍。
+     * 节流用 nanoTime（改系统时间不影响）；hooksLastStatNanos=0 表示
+     * 不节流（首次读、保存后清零强制重读），尝试过一次就记时刻，
+     * 所以首次读就碰上损坏文件也不会绕过节流反复重读。代价：外部
+     * 改 hooks.json 最多晚 2 秒生效，而开关本来就只在类加载时决定
+     * 装不装，不差这两秒。 */
     private static void loadHooksLocked() {
+        long nowNanos = System.nanoTime();
+        if (hooksLastStatNanos != 0
+                && nowNanos - hooksLastStatNanos < HOOKS_STAT_THROTTLE_NANOS) {
+            return;
+        }
+        hooksLastStatNanos = nowNanos == 0 ? 1 : nowNanos;
         long mtime = HOOKS_FILE.exists() ? HOOKS_FILE.lastModified() : -1;
         if (mtime == hooksFileMtime) {
             return;
@@ -3359,7 +4087,24 @@ enqueueWrite((File) record[0], (byte[]) record[1], (byte[]) record[2]);
     }
 
     private static void writeFile(File f, byte[] data) throws Exception {
+        // 2026-12-20：新抓包进日期子目录，父目录可能还没建（跨天第一条）。
+        // 只在写盘线程（或队列堵死 2 秒的兜底直写）里跑，调用线程不碰。
+        File parent = f.getParentFile();
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs();
+        }
         try (FileOutputStream out = new FileOutputStream(f)) {
+            out.write(data);
+        }
+    }
+
+    /** 追加写（sealed/contexts.jsonl、vt0.jsonl），写盘线程专用。 */
+    private static void appendFile(File f, byte[] data) throws Exception {
+        File parent = f.getParentFile();
+        if (parent != null && !parent.exists()) {
+            parent.mkdirs();
+        }
+        try (FileOutputStream out = new FileOutputStream(f, true)) {
             out.write(data);
         }
     }

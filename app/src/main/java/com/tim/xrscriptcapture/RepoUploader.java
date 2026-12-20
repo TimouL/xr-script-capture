@@ -123,7 +123,11 @@ public final class RepoUploader {
             if (md5Norm.isEmpty()) {
                 return;
             }
-            enqueuePending(binFile.getName(),
+            // 2026-12-20：存相对路径而不是文件名。新抓包在日期子目录里，
+            // 只存文件名的话上传时 new File(DIR, fileName) 找不到文件，
+            // 待上传队列还会把这条当「文件没了」清掉。旧队列里的平铺
+            // 文件名本身就是相对路径，照样成立；去重认 md5，不会重传。
+            enqueuePending(CaptureStore.relativePath(binFile),
                     scriptName == null ? "" : scriptName,
                     xrVersion == null ? "" : xrVersion, md5Norm);
         } catch (Throwable ignored) {

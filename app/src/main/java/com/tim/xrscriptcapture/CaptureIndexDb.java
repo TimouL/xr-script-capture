@@ -78,7 +78,7 @@ public class CaptureIndexDb extends SQLiteOpenHelper {
     private static final String[] SKIP_NAMES = {
             "index.jsonl", "status.log", "capture_settings.json", "hooks.json",
             "hook_status.json", "upload_settings.json", "sealed_forced.txt",
-            "uploaded_md5.txt", "upload_pending.txt"
+            "uploaded_md5.txt", "upload_pending.txt", "dir_bytes.txt"
     };
 
     private static volatile CaptureIndexDb instance;
@@ -247,15 +247,11 @@ public class CaptureIndexDb extends SQLiteOpenHelper {
         if (dir == null) {
             return;
         }
-        long total = 0;
-        File[] files = dir.listFiles();
-        if (files != null) {
-            for (File f : files) {
-                if (f.isFile()) {
-                    total += f.length();
-                }
-            }
-        }
+        // 2026-12-20：递归全目录（日期子目录 + sealed/），旧版只数顶层。
+        // 实测值顺带写成容量计数的新一代，支付宝进程立刻能采用，
+        // 按分类清空后不用重启、不用等校准就恢复抓取。
+        long total = CaptureStore.scanDirBytesRecursive(dir);
+        CaptureStore.resetCapacityCounter(total);
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         try {
@@ -454,18 +450,12 @@ public class CaptureIndexDb extends SQLiteOpenHelper {
         if (dir == null || !dir.exists()) {
             return null;
         }
-        File[] files = dir.listFiles();
-        if (files == null) {
-            return null;
-        }
-        Set<String> onDisk = new HashSet<>();
-        long dirBytes = 0;
-        for (File f : files) {
-            onDisk.add(f.getName());
-            if (f.isFile()) {
-                dirBytes += f.length();
-            }
-        }
+        // 2026-12-20：顶层平铺 + 日期子目录，键是相对路径，与 index 的
+        // file 字段同口径。占用走递归全目录（含 sealed/）。
+        java.util.LinkedHashMap<String, File> diskFiles =
+                CaptureStore.listTopAndDatedFiles(dir);
+        Set<String> onDisk = new HashSet<>(diskFiles.keySet());
+        long dirBytes = CaptureStore.scanDirBytesRecursive(dir);
         SQLiteDatabase db = getWritableDatabase();
         int removed = 0;
         int added = 0;
@@ -481,10 +471,14 @@ public class CaptureIndexDb extends SQLiteOpenHelper {
                     // v2.0.46：index-only 行（file 空，如 trigger/xr40sealed 事件）
                     // 与子目录文件（sealed/ 密文密钥，file 含 /）不参与顶层对账，
                     // 旧版会把它们当“文件已不存在”误删。
-                    if (file == null || file.isEmpty() || file.contains("/")) {
+                    // 2026-12-20：日期子目录的相对路径是例外——diskFiles 里
+                    // 有它们，参与对账才能清掉已删文件的脏行。
+                    if (file == null || file.isEmpty()
+                            || (file.contains("/") && !CaptureStore.isDatedRelPath(file))) {
                         continue;
                     }
-                    if (!onDisk.contains(file) || isSkipFile(file)) {
+                    if (!onDisk.contains(file)
+                            || isSkipFile(file.substring(file.lastIndexOf('/') + 1))) {
                         removed += db.delete(TABLE_ENTRIES,
                                 COL_FILE + "=? AND " + COL_INDEX_FILE + "=?",
                                 new String[]{file, indexFile});
@@ -505,13 +499,15 @@ public class CaptureIndexDb extends SQLiteOpenHelper {
             } finally {
                 c2.close();
             }
-            for (File f : files) {
+            for (Map.Entry<String, File> entry : diskFiles.entrySet()) {
+                File f = entry.getValue();
+                String rel = entry.getKey();
                 String n = f.getName();
-                if (!f.isFile() || inDb.contains(n) || isSkipFile(n)) {
+                if (inDb.contains(rel) || isSkipFile(n)) {
                     continue;
                 }
                 ContentValues v = new ContentValues();
-                v.put(COL_FILE, n);
+                v.put(COL_FILE, rel);
                 v.put(COL_INDEX_FILE, "index.jsonl");
                 v.put(COL_MD5, "");
                 v.put(COL_TIME, f.lastModified());
@@ -536,6 +532,8 @@ public class CaptureIndexDb extends SQLiteOpenHelper {
         } finally {
             db.endTransaction();
         }
+        // 实测占用同步给容量计数（新一代），支付宝进程不用等周校准。
+        CaptureStore.resetCapacityCounter(dirBytes);
         return added + "/" + removed;
     }
 

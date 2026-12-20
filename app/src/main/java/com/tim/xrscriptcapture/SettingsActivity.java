@@ -1181,7 +1181,7 @@ public class SettingsActivity extends Activity {
         new Thread(new Runnable() {
             @Override
             public void run() {
-                final long bytes = dirTotalBytes(CaptureStore.DIR);
+                final long bytes = CaptureStore.dirTotalBytes();
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
@@ -1752,22 +1752,9 @@ public class SettingsActivity extends Activity {
         }
     }
 
-    /** 目录实际占用（只在 onCreate/onResume 时算一次，见 cachedDirBytes）。 */
-    private static long dirTotalBytes(java.io.File dir) {
-        long total = 0;
-        if (dir == null) {
-            return 0;
-        }
-        java.io.File[] files = dir.listFiles();
-        if (files != null) {
-            for (java.io.File f : files) {
-                if (f.isFile()) {
-                    total += f.length();
-                }
-            }
-        }
-        return total;
-    }
+    // 目录占用口径在 CaptureStore.dirTotalBytes（2026-12-20 审计从这里
+    // 挪过去，主页与设置页共用：先读容量计数、没计数才递归实测一次；
+    // 旧版每次进设置页都把五万多个文件 stat 一遍，还只数顶层）。
 
     private static String formatSize(long bytes) {
         if (bytes < 1024) {

@@ -2,7 +2,6 @@ package com.tim.xrscriptcapture;
 
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
 
@@ -214,9 +213,15 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
             "com.uc.webview.export.WebView"
     };
 
-    private static final Set<String> hooked = new HashSet<>();
+    // 2026-12-20 ANR 修：类加载卡点在任意线程上并发触发，noteLoader /
+    // hookAlreadyLoaded 在 maybeHookClass 锁外读这两个集，原 HashSet /
+    // IdentityHashMap 并发 add 不安全（可能死循环/丢元素）。改并发集；
+    // ClassLoader 没重写 equals/hashCode，ConcurrentHashMap 的键比较与
+    // 身份比较等价。hooked 的 add 仍只在 maybeHookClass 锁内做，语义不变。
+    private static final Set<String> hooked =
+            Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
     private static final Set<ClassLoader> triedLoaders =
-            Collections.newSetFromMap(new IdentityHashMap<ClassLoader, Boolean>());
+            Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<ClassLoader, Boolean>());
     private static volatile boolean hooksInstalled = false;
     /** Set in handleLoadPackage (which always runs in the app process with
      * the correct package). Never cache a "not host" verdict: a false value
@@ -250,6 +255,10 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         log("attached to " + lpparam.packageName + " (pid " + android.os.Process.myPid()
                 + ") cmdline=" + readCmdline() + " host=" + isHostProcess());
         hostAttached = true;
+        // 写盘线程的正当启动点之一：主进程包加载（status() 只入队不拉线程，
+        // 否则 initZygote 的 log() 就会让 :push/:tools 等子进程全跑一遍
+        // writerInit）。子进程等第一次真抓包时再由 enqueueTask 拉起。
+        CaptureStore.startWriterForMainProcess();
         installChokePointHooks();
         hookAlreadyLoaded(lpparam.classLoader);
         // 注意：这里绝不能调 tryHookMtop()——它要取 LauncherApplicationAgent.getInstance()，
@@ -775,8 +784,62 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         }
     }
 
-    private static synchronized void maybeHookClass(Class<?> clazz) {
+    /**
+     * maybeHookClass 的锁外预过滤（2026-12-20 ANR 修，根因一）。
+     *
+     * 旧版 5 个类加载卡点（loadClass / findClass / loadClassBinaryName /
+     * forName / defineClass）加载完任何类都进 maybeHookClass 的全局锁，
+     * 持锁线程在锁里同步写 status.log 卡在 openat，全进程类加载全堵在
+     * 后面（Sesame 初始化、支付宝自己的线程一起堵）。现在非目标类在
+     * 锁外直接返回，连锁都不碰。
+     *
+     * 等价性（过滤条件 = 旧版「进锁后会做事」的条件，逐分支对过
+     * maybeHookClassLocked 全文与全部调用点）：
+     * - isWebViewClass：第一个分支（h5 + m_js 双通道），含 TARGETS 之外
+     *   的 APWebView / mywebview（tryResolveWebView 按名解析进来）。
+     * - MiniProgramCaptureHook.isTargetClass：第二个分支（gr 目标集，
+     *   精确类名 HashSet，无前缀/特征匹配）。
+     * - pointForClass(name) != null：覆盖其余全部有副作用的类。显式
+     *   hook 分支里 n44/q32（多点共用，point=qj3/xs1，n44.getSealedModule
+     *   在锁内单独按 sealed 守门）、rj3/o44、pw0、ob/rd、ii3/y24、
+     *   xs1、es1/v22、ri3/i34、vo/nw4/r86/QuickJSContext$3/mw4/d52、
+     *   MtopService、APWebViewClient 都有点 key；没有显式分支但有点
+     *   key 的 qj3（已下线，黑灯 + 跳过日志）与 okhttp3.RealCall
+     *   （OkHttp3 假名，在 pointKeyForClass 里
+     *   归 m_ok、却不在 gr 目标集里，旧版会落 else 摘掉 hooked 再标
+     *   黄/黑灯）也靠这一条放行，诊断副作用原样保留。
+     * - CLS_QJS 单独列：QuickJSContext 是唯一有点外显式分支的类
+     *   （sealed + xr40sealed 分开守门，pointForClass 对它返回 null，
+     *   KEM 握手与 HookEntry4.onQuickJsClass 都挂在这个分支里）。
+     * 反过来，四条全不中的类旧版进锁后只会 hooked.add → 落 else →
+     * hooked.remove，诊断段因 point==null 跳过，不写日志、不标灯、
+     * 不装 hook——与锁外直接返回可观察行为完全一致。
+     *
+     * 没有按前缀/特征动态发现类的路径：TARGETS、WEBVIEW_CLASSES、
+     * gr TARGET_CLASSES、pointForClass 全是精确类名，所以这里直接复用
+     * 原判定函数本身（不另抄一份名单，以后加目标类只改原处、过滤自动
+     * 跟上）。代价是每个非目标类要跑几十次字符串 equals（长度不同
+     * 即刻失败），比排一把可能卡在磁盘上的锁便宜几个数量级。
+     */
+    private static boolean isMaybeHookTarget(String name) {
+        return isWebViewClass(name)
+                || MiniProgramCaptureHook.isTargetClass(name)
+                || CLS_QJS.equals(name)
+                || pointForClass(name) != null;
+    }
+
+    private static void maybeHookClass(Class<?> clazz) {
+        if (clazz == null) {
+            return;
+        }
         String name = clazz.getName();
+        if (!isMaybeHookTarget(name)) {
+            return; // 非目标类：不进锁（等价性见 isMaybeHookTarget）
+        }
+        maybeHookClassLocked(clazz, name);
+    }
+
+    private static synchronized void maybeHookClassLocked(Class<?> clazz, String name) {
         if (!hooked.add(name)) {
             return; // already installed (or attempted) for this class
         }
@@ -2094,7 +2157,23 @@ public class HookEntry implements IXposedHookLoadPackage, IXposedHookZygoteInit 
         return null;
     }
 
-    private static synchronized void tryHookMtop(final ClassLoader loader) {
+    /** Mtop 解析专用锁（2026-12-20 审计）：tryHookMtop 原是 static
+     * synchronized，与 maybeHookClassLocked/installChokePointHooks 共用
+     * HookEntry.class——resolver.join(10000) 等框架初始化时能把类加载
+     * 锁占满 10 秒，全进程目标类加载都堵在后面。更糟的是 resolver 线程
+     * 自己 Class.forName 触发卡点时也要这把类锁，等于自己等自己、
+     * 10 秒超时必中。tryHookMtop 与类加载路径没有共享状态要护
+     * （hooked 是并发集，它也不碰；mtopHooked/mtopDisabledLogged 只有
+     * 这条重试路写），专用锁只防两次重试并发解析。 */
+    private static final Object MTOP_LOCK = new Object();
+
+    private static void tryHookMtop(final ClassLoader loader) {
+        synchronized (MTOP_LOCK) {
+            tryHookMtopLocked(loader);
+        }
+    }
+
+    private static void tryHookMtopLocked(final ClassLoader loader) {
         if (mtopHooked || loader == null || !isHostProcess()) {
             return;
         }

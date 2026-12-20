@@ -145,7 +145,44 @@ public class HookEntry4 implements IXposedHookLoadPackage {
         }
     }
 
+    /** 状态上报的合并标记：已有线程在跑时只置 again，不再起新线程。 */
+    private static final java.util.concurrent.atomic.AtomicBoolean reportRunning =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    private static final java.util.concurrent.atomic.AtomicBoolean reportAgain =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    /** 上报四件套点状态（2026-12-20 审计：改后台合并执行）。旧版在调用
+     * 线程上 Config.load() 读文件 + aeadKeyOnDisk() 列整个 data 目录，
+     * 而它常在 HookEntry 的类加载锁里被调（onQuickJsClass → installOnClass
+     * → reportState），磁盘一慢全进程类加载都堵着；executeSealed 每抓
+     * 一组也调一次，同样不该在 XR 的执行线程上列目录。现在调用方只置
+     * 标记就返回，daemon 线程读最新状态上报；跑期间又来的请求合并成
+     * 再跑一遍，不丢最后一次状态，也不起一堆线程。先置 again 再抢
+     * running，线程收尾时复查 again，两头都堵住丢请求的缝。 */
     static void reportStateStatic() {
+        reportAgain.set(true);
+        if (!reportRunning.compareAndSet(false, true)) {
+            return;
+        }
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    while (reportAgain.getAndSet(false)) {
+                        reportStateNow();
+                    }
+                } finally {
+                    reportRunning.set(false);
+                    if (reportAgain.get()) {
+                        reportStateStatic();
+                    }
+                }
+            }
+        }, "xr40-report-state");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static void reportStateNow() {
         try {
             boolean on = Config.load().master
                     && CaptureStore.isHookPointEnabled("xr40sealed");

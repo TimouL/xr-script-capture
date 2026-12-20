@@ -1113,7 +1113,12 @@ public class MainActivity extends Activity {
                             ? res.kindCounts.get("http").intValue() : 0;
                     res.miniHttpCount = res.kindCounts.containsKey("minihttp")
                             ? res.kindCounts.get("minihttp").intValue() : 0;
-                    res.dirBytes = indexDb.dirBytes();
+                    // 全目录占用读容量计数文件，与设置页同一口径
+                    // （2026-12-20 审计）。数据库 meta 那份是增量累计，
+                    // 只加 index 行大小、漏 index 本身与 sealed，数字
+                    // 跟设置页对不上；它现在只剩上面「没算过就重扫
+                    // 对账」的触发作用，不再拿来显示。
+                    res.dirBytes = CaptureStore.dirTotalBytes();
                     // 2.0.25 内容搜索：搜索词非空时，名字命中与内容命中走同一趟扫描，
                     // 覆盖掉上面只按名字/hook/文件名的 SQL 结果。
                     if (filter.search != null && !filter.search.trim().isEmpty()) {
@@ -1487,8 +1492,10 @@ public class MainActivity extends Activity {
     private void showArchiveDialog() {
         final List<String> names = new ArrayList<>();
         File dir = CaptureStore.DIR;
-        File[] files = dir.exists() ? dir.listFiles() : null;
-        names.addAll(listArchiveIndexes(files));
+        // 2026-12-20：只取名字（归档索引一直在顶层），不给五万多个
+        // 文件各建一个 File 对象；这是在主线程上跑的。
+        String[] namesOnDisk = dir.exists() ? dir.list() : null;
+        names.addAll(listArchiveIndexes(namesOnDisk));
         final boolean viewingArchive = isViewingArchive();
         final String[] items = new String[names.size() + (viewingArchive ? 1 : 0)];
         int i = 0;
@@ -2597,14 +2604,13 @@ public class MainActivity extends Activity {
 
     /** P1-1：DIR 下的归档索引文件（index-*.jsonl），文件名含时间戳，
      * 倒序即最新在前；用本轮 reload 共用的 listFiles() 结果，不再扫目录。 */
-    private static List<String> listArchiveIndexes(File[] files) {
+    private static List<String> listArchiveIndexes(String[] namesOnDisk) {
         List<String> out = new ArrayList<>();
-        if (files == null) {
+        if (namesOnDisk == null) {
             return out;
         }
-        for (File f : files) {
-            String n = f.getName();
-            if (n.startsWith("index-") && n.endsWith(".jsonl") && f.isFile()) {
+        for (String n : namesOnDisk) {
+            if (n.startsWith("index-") && n.endsWith(".jsonl")) {
                 out.add(n);
             }
         }
@@ -2820,6 +2826,7 @@ public class MainActivity extends Activity {
                 || "sealed_forced.txt".equals(name)
                 || "uploaded_md5.txt".equals(name)
                 || "upload_pending.txt".equals(name)
+                || "dir_bytes.txt".equals(name)
                 || name.contains(".tmp")
                 || "index.jsonl".equals(name)
                 || (name.startsWith("index-") && name.endsWith(".jsonl"));
@@ -2961,18 +2968,17 @@ public class MainActivity extends Activity {
     }
 
     private long[] dirSnapshot(File dir) {
-        long count = 0;
-        long bytes = 0;
-        File[] files = dir == null ? null : dir.listFiles();
-        if (files != null) {
-            for (File f : files) {
-                if (f.isFile()) {
-                    count++;
-                    bytes += f.length();
-                }
-            }
+        // 2026-12-20：只看 index.jsonl 的长度与 mtime。旧版全目录数文件
+        // 加字节，五万多个文件要数至多六遍，而且新抓包进日期子目录后
+        // 顶层根本看不到变化。写盘队列每条记录都是先写内容文件、再追加
+        // index，index 不再长就说明队列排空了（点名册/密封追加行不进
+        // index，量小且清空保留 sealed 语义不变，不值得为它扫目录）。
+        if (dir == null) {
+            return new long[]{0, 0};
         }
-        return new long[]{count, bytes};
+        File index = new File(dir, "index.jsonl");
+        return new long[]{index.exists() ? index.length() : 0,
+                index.exists() ? index.lastModified() : 0};
     }
 
     /** 按 kind 清空内部实现：只删勾选类型的文件与索引行。
@@ -2987,16 +2993,16 @@ public class MainActivity extends Activity {
         }
         Set<String> toDelete = new HashSet<>(dbFiles);
         // 兜底：磁盘上有、库里没有的文件，按文件名 kind 补删。
-        File[] files = dir.listFiles();
-        if (files != null) {
-            for (File f : files) {
-                String name = f.getName();
-                if (isClearPreserved(name) || toDelete.contains(name)) {
-                    continue;
-                }
-                if (kinds.contains(CaptureIndexDb.kindForFile(name))) {
-                    toDelete.add(name);
-                }
+        // 2026-12-20：顶层平铺 + 日期子目录，toDelete 里存相对路径，
+        // 与库里删出来的 file 同口径，下面的 new File(dir, name) 直接成立。
+        for (Map.Entry<String, File> entry
+                : CaptureStore.listTopAndDatedFiles(dir).entrySet()) {
+            String name = entry.getValue().getName();
+            if (isClearPreserved(name) || toDelete.contains(entry.getKey())) {
+                continue;
+            }
+            if (kinds.contains(CaptureIndexDb.kindForFile(name))) {
+                toDelete.add(entry.getKey());
             }
         }
         List<File> targets = new ArrayList<>();
@@ -3048,6 +3054,9 @@ public class MainActivity extends Activity {
             if (indexDb != null) {
                 indexDb.clearAll();
             }
+            // 容量计数随旧目录进了回收站，在新目录写一份 0 的新一代，
+            // 支付宝进程采用后立刻恢复抓取（保留文件那几 KB 由校准收）。
+            CaptureStore.resetCapacityCounter(0);
             deleteTrashInBackground(trash);
             return;
         }
@@ -3056,12 +3065,19 @@ public class MainActivity extends Activity {
             if (isDeleteAllPreserved(f.getName())) {
                 continue;
             }
-            targets.add(f);
+            if (f.isDirectory()) {
+                // 日期子目录/sealed：f.delete() 删不掉非空目录，递归删
+                // （旧版 sealed 在这条回落路上其实一直没删掉）。
+                deleteDirectoryRecursive(f);
+            } else {
+                targets.add(f);
+            }
         }
         deleteFilesParallel(targets);
         if (indexDb != null) {
             indexDb.clearAll();
         }
+        CaptureStore.resetCapacityCounter(CaptureStore.scanDirBytesRecursive(dir));
     }
 
     private static boolean isDeleteAllPreserved(String name) {
